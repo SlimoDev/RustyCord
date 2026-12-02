@@ -1,0 +1,238 @@
+diff --git a/NotDiscord-Rust/crates/app/src/controller/source_lifecycle.rs b/NotDiscord-Rust/crates/app/src/controller/source_lifecycle.rs
+index 7ebc8278..79255628 100644
+--- a/NotDiscord-Rust/crates/app/src/controller/source_lifecycle.rs
++++ b/NotDiscord-Rust/crates/app/src/controller/source_lifecycle.rs
+@@ -169,3 +169,50 @@ impl Controller {
+         if self.voice_lifecycle.share_closing.as_ref().is_some_and(|c|c.local_closed&&c.written&&c.acknowledged&&!c.failed){self.voice_lifecycle.share_closing=None;}
+     }
+ }
++
++#[cfg(test)]
++mod plan_dic02 {
++    use super::*;
++
++    #[tokio::test]
++    async fn home_and_cache_during_viewer_recovery() {
++        for kind in ["dm", "group"] {
++            for warm in [false, true] {
++                let (mut c, _, replies) = Controller::test_fixture_with_replies();
++                c.state.signed_in = true;
++                c.state.connection_phase = ConnectionPhase::Synchronized;
++                let (gateway, _wire, writer) = GatewayHandle::offline_recorder(SafetyGate::default());
++                c.gateway = Some(gateway.clone());
++                c.voice_guild = "50".into();
++                c.voice_channel = "20".into();
++                c.state.voice_connected = true;
++                c.state.selected_guild_id = "50".into();
++                c.state.direct_messages.push(NavItem { id: "42".into(), kind: kind.into(), ..Default::default() });
++                c.last_private_channel = "42".into();
++                if warm {
++                    c.cache.replace("42", vec![ChatMessage { id:"101".into(), channel_id:"42".into(), ..Default::default() }]);
++                }
++                let key = "guild:50:20:30";
++                c.voice_lifecycle.view_recovery = Some(ViewRecovery {
++                    key:key.into(), owner:"30".into(), revision:1, attempt:c.voice_attempt,
++                    deadline:Instant::now()+Duration::from_secs(45), started:true, permit:Some(gateway.try_view_recovery().unwrap()),
++                });
++                c.sync_transport_gate();
++                assert!(c.act(UiAction::id("guild","")).await.is_err());
++                assert_eq!(c.state.selected_guild_id, "50");
++                c.act(UiAction::id("channel","42")).await.unwrap();
++                assert_eq!(c.state.messages.len(), usize::from(warm));
++                let nav = c.nav;
++                c.screen_recovery_succeeded(key);
++                assert!(!c.transport_suspended());
++                assert_eq!(c.nav, nav);
++                assert!(c.loading_channel.is_empty() && replies.is_empty());
++                c.reload_deferred_view();
++                assert_ne!(c.nav, nav, "only the explicit control call consumed the deferred selection");
++                assert_eq!(c.voice_channel, "20");
++                gateway.stop();
++                writer.abort();
++            }
++        }
++    }
++}
+diff --git a/NotDiscord-Rust/crates/app/src/ui/mod.rs b/NotDiscord-Rust/crates/app/src/ui/mod.rs
+index 9db909d0..decff2c0 100644
+--- a/NotDiscord-Rust/crates/app/src/ui/mod.rs
++++ b/NotDiscord-Rust/crates/app/src/ui/mod.rs
+@@ -2506,3 +2506,45 @@ mod tests {
+         assert!(commands.try_recv().is_err());
+     }
+ }
++
++#[cfg(test)]
++mod plan_dic02 {
++    use super::*;
++
++    #[test]
++    fn same_call_header_event_neither_opens_camera_nor_requests_an_inventory() {
++        let (mut app, _, mut commands) = tests::harness();
++        app.data_update("camera-request", serde_json::json!(true));
++        assert!(app.dialog.is_none() && commands.try_recv().is_err());
++        app.data_update("sources", serde_json::json!([{"id":"screen-test"}]));
++        app.data_update("camera-request", serde_json::json!(true));
++        assert!(matches!(app.dialog,Some(Dialog::Sources)) && app.dialog_data.is_boolean());
++    }
++
++    #[test]
++    fn duplicate_inventory_after_dismiss_reopens_each_picker() {
++        for kind in ["sources", "cameras"] {
++            let (mut app, _, mut commands) = tests::harness();
++            app.data_update(kind, serde_json::json!([{"id":"fixture-a"}]));
++            app.dialog = None;
++            app.data_update(kind, serde_json::json!([{"id":"fixture-b"}]));
++            assert!(matches!((kind, &app.dialog),
++                ("sources", Some(Dialog::Sources)) | ("cameras", Some(Dialog::Cameras))));
++            assert!(commands.try_recv().is_err());
++        }
++    }
++
++    #[test]
++    fn late_inventory_replaces_newer_picker_and_clears_its_selection() {
++        for (latest, old) in [("cameras","sources"), ("sources","cameras")] {
++            let (mut app, _, mut commands) = tests::harness();
++            app.data_update(latest, serde_json::json!([{"id":"new-device"}]));
++            app.prompt = "new-device".into();
++            app.data_update(old, serde_json::json!([{"id":"old-device"}]));
++            assert!(matches!((old, &app.dialog),
++                ("sources", Some(Dialog::Sources)) | ("cameras", Some(Dialog::Cameras))));
++            assert!(app.prompt.is_empty());
++            assert!(commands.try_recv().is_err());
++        }
++    }
++}
+diff --git a/NotDiscord-Rust/crates/core/src/gateway_runtime_tests.rs b/NotDiscord-Rust/crates/core/src/gateway_runtime_tests.rs
+index 3994b1da..65ba7d19 100644
+--- a/NotDiscord-Rust/crates/core/src/gateway_runtime_tests.rs
++++ b/NotDiscord-Rust/crates/core/src/gateway_runtime_tests.rs
+@@ -953,3 +953,40 @@ async fn websocket_handshake_timeout_is_bounded_and_stops_after_one_attempt() {
+         .unwrap()
+         .unwrap();
+ }
++
++#[tokio::test]
++async fn plan_dic02_retry_offer_can_outlive_media_lease_rejection() {
++    for part in [RecoveryPart::Voice, RecoveryPart::Viewer] {
++    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
++    let recovery = Arc::new(RecoverySignal::default());
++    let (task, _, cancel, _, mut output, _commands) = runner_with_signal(
++        &listener, 32, policy(), Arc::new(GamePresencePolicy::default()), recovery.clone());
++    let mut first = tokio::time::timeout(Duration::from_secs(3), loopback(&listener)).await.unwrap();
++    handshake(&mut first, 2).await;
++    ready(&mut first).await;
++    tokio::time::timeout(Duration::from_secs(2), async {
++        while let Some(event) = output.recv().await {
++            if matches!(event, GatewayEvent::Connection(c) if c.phase == ConnectionPhase::Synchronized) {return;}
++        }
++        panic!("missing established connection");
++    }).await.unwrap();
++    let lease = recovery.budget.try_part(part, Instant::now()).unwrap();
++    first.close(Some(CloseFrame {code:CloseCode::from(4000), reason:"synthetic".into()})).await.unwrap();
++    stopped(&mut output).await;
++    recovery.request();
++    tokio::time::timeout(Duration::from_secs(2), async {
++        while recovery.requested.load(Ordering::Acquire) { tokio::task::yield_now().await; }
++    }).await.unwrap();
++    assert!(!lease.finish(false));
++    tokio::time::sleep(Duration::from_millis(90)).await;
++    assert!(tokio::time::timeout(Duration::from_millis(75),listener.accept()).await.is_err());
++    while let Ok(event) = output.try_recv() {
++        assert!(!matches!(event, GatewayEvent::Connection(c) if c.phase == ConnectionPhase::RetryAvailable));
++    }
++    recovery.request(); // Positive control, the normal UI already disabled its button.
++    let mut next = tokio::time::timeout(Duration::from_secs(2), loopback(&listener)).await.unwrap();
++    handshake(&mut next, 6).await;
++    cancel.cancel();
++    tokio::time::timeout(Duration::from_secs(3),task).await.unwrap().unwrap();
++    }
++}
+diff --git a/NotDiscord-Rust/crates/app/src/controller/source_lifecycle_tests.rs b/NotDiscord-Rust/crates/app/src/controller/source_lifecycle_tests.rs
+index 5c2523c8..6ee826b1 100644
+--- a/NotDiscord-Rust/crates/app/src/controller/source_lifecycle_tests.rs
++++ b/NotDiscord-Rust/crates/app/src/controller/source_lifecycle_tests.rs
+@@ -330,3 +330,41 @@ async fn stop_share_publishes_immediately_and_waits_for_both_native_completion_a
+         f.voice_and_camera_survive();
+     }
+ }
++
++#[tokio::test]
++async fn plan_dic02_active_private_call_header_vs_footer_inventory() {
++    for kind in ["dm", "group"] {
++        let mut f = CallFixture::new();
++        f.c.state.connection_phase = ConnectionPhase::Synchronized;
++        f.c.state.selected_channel_id = "200".into();
++        f.c.state.direct_messages.push(NavItem {id:"200".into(), kind:kind.into(), ..Default::default()});
++        f.c.api = Some(Api::new("synthetic-offline-only".into()).unwrap());
++        let mut click = UiAction::new("video-call");
++        click.channel_id = "200".into();
++        f.c.act(click).await.unwrap();
++        assert!(f.updates.try_iter().any(|u| matches!(u, UiUpdate::Data(k,v) if k=="camera-request" && v==true)));
++        assert!(f.main_calls.lock().unwrap().is_empty() && f.replies.is_empty());
++        for (action, result) in [("toggle-camera", "cameras"), ("share", "sources")] {
++            f.c.act(UiAction::new(action)).await.unwrap();
++            f.finish(result).await;
++            assert!(f.updates.try_iter().any(|u| matches!(u, UiUpdate::Data(k,_) if k==result)));
++        }
++        assert_eq!(*f.main_calls.lock().unwrap(), ["listCameras","listSources"]);
++        assert!(f.wire.try_recv().is_err());
++    }
++}
++
++#[tokio::test]
++async fn plan_dic02_old_camera_confirmation_is_attributed_to_replacement_call() {
++    let mut f = CallFixture::new();
++    f.c.state.camera_available = true;
++    let old_attempt = f.c.voice_attempt;
++    let confirmation = UiAction::id("start-camera", "old-synthetic-selection");
++    f.c.voice_attempt += 1;
++    f.c.voice_channel = "201".into();
++    f.c.state.call_channel_id = "201".into();
++    f.c.act(confirmation).await.unwrap();
++    let emitted = tokio::time::timeout(Duration::from_secs(2), f.replies.recv()).await.unwrap().unwrap();
++    assert_eq!(*f.main_calls.lock().unwrap(), ["startCamera"]);
++    assert_eq!(serde_json::from_str::<Value>(&emitted.action.extra).unwrap()["voice"],old_attempt+1);
++}
+diff --git a/NotDiscord-Rust/crates/app/src/controller/voice_recovery.rs b/NotDiscord-Rust/crates/app/src/controller/voice_recovery.rs
+index a8233412..94848261 100644
+--- a/NotDiscord-Rust/crates/app/src/controller/voice_recovery.rs
++++ b/NotDiscord-Rust/crates/app/src/controller/voice_recovery.rs
+@@ -73,6 +73,37 @@ mod tests {
+         }
+     }
+     #[tokio::test]
++    async fn plan_dic02_same_channel_join_after_failed_resume_is_accepted_without_work() {
++        let (mut c, calls, mut wire, task) = fixture();
++        c.state.selected_channel_id = "2".into();
++        c.state.direct_messages.push(NavItem {id:"2".into(), kind:"dm".into(), ..Default::default()});
++        c.api = Some(Api::new("synthetic-voice-rejoin-only".into()).unwrap());
++        c.media_event(interrupted()).await.unwrap();
++        pump(&mut c).await;
++        c.media_event(json!({"event":"voiceState","mediaSession":10,"transportGeneration":1,
++            "state":"error","closeCode":4009,"recoveryClass":"session-invalid",
++            "reason":{"code":"VOICE_SOCKET_CLOSED"}})).await.unwrap();
++        tokio::time::timeout(Duration::from_secs(2), async {
++            while c.voice_lifecycle.transport_recovery.as_ref().unwrap().phase != Phase::Stopped {
++                pump(&mut c).await;
++            }
++        }).await.unwrap();
++        assert!(!c.state.voice_connected && !c.state.voice_connecting);
++        assert!(c.voice_lifecycle.native_voice.is_none() && c.media.is_some());
++        let attempt = c.voice_attempt;
++        let ipc = calls.lock().unwrap().clone();
++        for _ in 0..10 {
++            c.act(UiAction::id("voice","2")).await.unwrap();
++        }
++        pump(&mut c).await;
++        assert_eq!(c.voice_channel, "2");
++        assert_eq!(c.voice_attempt, attempt);
++        assert!(matches!(c.voice_lifecycle.transport_recovery.as_ref().unwrap().phase, Phase::Stopped));
++        assert!(wire.try_recv().is_err());
++        assert_eq!(*calls.lock().unwrap(), ipc);
++        task.abort();
++    }
++    #[tokio::test]
+     async fn io_recovery_keeps_membership_and_requires_current_connected_after_the_queue_ack() {
+         let (mut c, calls, mut wire, task) = fixture();
+         let started = c.state.call_started_at;

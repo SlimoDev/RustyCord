@@ -21,6 +21,150 @@ impl Drop for CallFixture {
         self.writer.abort();
     }
 }
+
+fn picker_action(scope: &CallSourceScope, kind: &str, id: &str) -> UiAction {
+    let mut action = UiAction::id(kind, id);
+    action.channel_id = scope.channel.clone();
+    action.extra = serde_json::to_string(scope).unwrap();
+    action
+}
+
+#[tokio::test]
+async fn source_picker_header_and_panel_coalesce_without_capturing() {
+    for kind in ["dm", "group"] {
+        let mut f = CallFixture::new();
+        f.c.state.connection_phase = ConnectionPhase::Synchronized;
+        f.c.state.selected_channel_id = "200".into();
+        f.c.api = Some(Api::new("SYNTHETIC-OFFLINE-ONLY".into()).unwrap());
+        f.c.state.direct_messages.push(NavItem { id: "200".into(), kind: kind.into(), ..Default::default() });
+        let (bridge, calls) = MediaBridge::fake(|command, _| match command {
+            "listCameras" => Ok(json!([{"id":"synthetic-camera","name":"Camera"}])),
+            _ => panic!("Opening a picker sent {command}"),
+        });
+        f.c.media = Some(bridge);
+        let mut header = UiAction::new("video-call");
+        header.channel_id = "200".into();
+        f.c.act(header.clone()).await.unwrap();
+        let picker = f.c.state.call_source_picker.clone().unwrap();
+        assert_eq!(picker.scope.kind, CallSourceKind::Camera);
+        assert_eq!(picker.inventory, CallSourceInventory::Loading);
+        assert_eq!(f.c.latest_snapshot.lock().unwrap().as_ref().unwrap().call_source_picker.as_ref(), Some(&picker));
+        for _ in 0..10 {
+            f.c.act(header.clone()).await.unwrap();
+            f.c.act(UiAction::new("toggle-camera")).await.unwrap();
+        }
+        f.finish("call-source-picker").await;
+        let current = f.c.state.call_source_picker.as_ref().unwrap();
+        assert_eq!(current.scope, picker.scope);
+        assert!(matches!(&current.inventory, CallSourceInventory::Ready(cameras) if cameras.len() == 1));
+        assert_eq!(calls.lock().unwrap().as_slice(), ["listCameras"]);
+        assert!(f.wire.try_recv().is_err());
+    }
+}
+
+#[tokio::test]
+async fn source_picker_ignores_reordered_completion_preview_and_confirmation() {
+    for (first, last) in [(CallSourceKind::Camera, CallSourceKind::Screen), (CallSourceKind::Screen, CallSourceKind::Camera)] {
+        let mut f = CallFixture::new();
+        let (bridge, calls) = MediaBridge::fake(|command, _| match command {
+            "listCameras" | "listSources" => Ok(json!([{"id":"synthetic-source","name":"Source","pid":37}])),
+            _ => panic!("A revoked selector sent {command}"),
+        });
+        f.c.media = Some(bridge);
+        f.c.open_voice_source_picker(first).unwrap();
+        let old = f.c.state.call_source_picker.as_ref().unwrap().scope.clone();
+        let late = f.completed("call-source-picker").await;
+        f.c.open_voice_source_picker(last).unwrap();
+        f.finish("call-source-picker").await;
+        let current = f.c.state.call_source_picker.clone().unwrap();
+        f.c.complete(late.action, late.result.unwrap()).await.unwrap();
+        assert_eq!(f.c.state.call_source_picker.as_ref(), Some(&current));
+        for kind in ["call-source-preview", "start-camera", "start-share"] {
+            f.c.act(picker_action(&old, kind, "synthetic-source")).await.unwrap();
+        }
+        let scope = current.scope;
+        f.c.act(picker_action(&scope, "call-source-cancel", "")).await.unwrap();
+        f.c.act(picker_action(&scope, "call-source-preview", "synthetic-source")).await.unwrap();
+        assert!(f.c.state.call_source_picker.is_none());
+        f.c.open_voice_source_picker(last).unwrap();
+        f.finish("call-source-picker").await;
+        let scope = f.c.state.call_source_picker.as_ref().unwrap().scope.clone();
+        // Deliver old UI confirmations across a replacement voice attempt and account.
+        f.c.voice_attempt += 1;
+        f.c.voice_channel = "201".into();
+        for kind in ["start-camera", "start-share"] {
+            f.c.act(picker_action(&scope, kind, "synthetic-source")).await.unwrap();
+        }
+        f.c.voice_attempt -= 1;
+        f.c.voice_channel = "200".into();
+        f.c.generation += 1;
+        f.c.state.current_user.as_mut().unwrap().id = "101".into();
+        for kind in ["start-camera", "start-share"] {
+            f.c.act(picker_action(&scope, kind, "synthetic-source")).await.unwrap();
+        }
+        assert_eq!(calls.lock().unwrap().len(), 3);
+        assert!(f.wire.try_recv().is_err());
+    }
+}
+
+#[tokio::test]
+async fn source_picker_cancel_stops_only_its_preview_and_drops_native_callbacks() {
+    let mut f = CallFixture::new();
+    let (bridge, calls) = MediaBridge::fake(|command, _| match command {
+        "listCameras" => Ok(json!([{"id":"synthetic-camera","name":"Camera"}])),
+        "startCameraPreview" | "stopMediaPreview" => Ok(json!({})),
+        _ => panic!("Unexpected host command {command}"),
+    });
+    f.c.media = Some(bridge);
+    f.c.open_voice_source_picker(CallSourceKind::Camera).unwrap();
+    f.finish("call-source-picker").await;
+    let scope = f.c.state.call_source_picker.as_ref().unwrap().scope.clone();
+    f.c.act(picker_action(&scope, "call-source-preview", "synthetic-camera")).await.unwrap();
+    let started = f.completed("preview-start").await;
+    let token = f.c.state.call_source_picker.as_ref().unwrap().preview_token.unwrap();
+    f.c.act(picker_action(&scope, "call-source-cancel", "")).await.unwrap();
+    f.finish("preview-stop").await;
+    f.c.complete(started.action, started.result.unwrap()).await.unwrap();
+    f.c.media_event(json!({"event":"videoStream","id":99,"kind":"camera","preview":true,
+        "local":true,"previewToken":token,"sourceId":"synthetic-camera","state":"playing"})).await.unwrap();
+    assert!(f.c.state.call_source_picker.is_none());
+    assert!(f.c.state.call_videos.iter().all(|video| !video.preview));
+    assert!(f.c.state.call_videos.iter().any(|video| video.id == 40 && video.active));
+    assert_eq!(calls.lock().unwrap().as_slice(), ["listCameras", "startCameraPreview", "stopMediaPreview"]);
+}
+
+#[tokio::test]
+async fn source_picker_confirms_screen_once_using_the_owned_inventory() {
+    let mut f = CallFixture::new();
+    let args = Arc::new(Mutex::new(Value::Null));
+    let captured = args.clone();
+    let (bridge, calls) = MediaBridge::fake(move |command, value| match command {
+        "listSources" => Ok(json!([{"id":"window:1","name":"Window","type":"window","pid":37}])),
+        "startShare" => {
+            *captured.lock().unwrap() = value.clone();
+            Ok(json!({"session":502}))
+        }
+        _ => panic!("Unexpected host command {command}"),
+    });
+    f.c.media = Some(bridge);
+    f.c.act(UiAction::new("share")).await.unwrap();
+    f.finish("call-source-picker").await;
+    let scope = f.c.state.call_source_picker.as_ref().unwrap().scope.clone();
+    let mut confirm = picker_action(&scope, "start-share", "window:1");
+    confirm.text = json!({"height":720,"fps":30,"audio":false,"loopback":true,"pid":51}).to_string();
+    f.c.act(confirm.clone()).await.unwrap();
+    f.c.act(confirm).await.unwrap();
+    assert_eq!(f.payload(18).await["d"]["channel_id"], "200");
+    f.finish("share-gateway-start").await;
+    f.c.voice_dispatch("STREAM_CREATE", &json!({"stream_key":OWN_SCREEN,"rtc_server_id":"400","rtc_channel_id":"401"})).await.unwrap();
+    f.c.voice_dispatch("STREAM_SERVER_UPDATE", &json!({"stream_key":OWN_SCREEN,"endpoint":"synthetic.invalid","token":"SYNTHETIC-OFFLINE-ONLY"})).await.unwrap();
+    f.finish("start").await;
+    assert_eq!(f.payload(22).await["d"], json!({"stream_key":OWN_SCREEN,"paused":false}));
+    assert_eq!(args.lock().unwrap()["audio"], json!({"enabled":false,"loopback":false,"pid":37}));
+    assert!(f.c.state.call_source_picker.is_none());
+    assert!(f.wire.try_recv().is_err());
+    assert_eq!(calls.lock().unwrap().as_slice(), ["listSources", "startShare"]);
+}
 impl CallFixture {
     fn new() -> Self {
         let (mut c, updates, replies) = Controller::test_fixture_with_replies();
@@ -310,7 +454,7 @@ async fn stop_share_publishes_immediately_and_waits_for_both_native_completion_a
         f.c.media_action(&UiAction::new("stop-share")).await.unwrap();
         assert_eq!(f.c.voice_lifecycle.share_closing.as_ref().unwrap().token, token);
         let mut start = UiAction::id("start-share", "window:SYNTHETIC"); start.text = "{}".into();
-        assert!(f.c.media_action(&start).await.unwrap_err().contains("cierre"));
+        assert!(f.c.start_call_capture(&start).await.unwrap_err().contains("cierre"));
         let mut stale = UiAction::id("__source-close", "share"); stale.text = (token - 1).to_string();
         f.c.complete(stale, json!({"localClosed":true,"written":true})).await.unwrap();
         assert!(f.c.voice_lifecycle.share_closing.is_some());

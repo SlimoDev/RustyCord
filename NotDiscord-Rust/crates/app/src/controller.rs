@@ -9,6 +9,7 @@ mod reaction_users;
 mod attachments;
 mod channel_catalog;
 mod connection;
+mod visible_read;
 mod outgoing;
 mod read_index;
 mod emoji_policy;
@@ -25,6 +26,8 @@ mod request_policy;
 #[cfg(test)]
 mod request_policy_tests;
 mod social;
+#[cfg(test)]
+mod loopback_http;
 #[cfg(test)]
 mod tests;
 mod voice;
@@ -155,6 +158,7 @@ pub struct Controller {
     pending_deltas: VecDeque<(String, Value)>,
     pending_delta_bytes: usize,
     loading_channel: String,
+    visible_read: Option<visible_read::VisibleRead>,
     typing: HashMap<String, Instant>,
     guild_member_slots: Vec<Option<ChannelMember>>,
     member_list_id: String,
@@ -346,6 +350,7 @@ impl Controller {
             pending_deltas: VecDeque::new(),
             pending_delta_bytes: 0,
             loading_channel: String::new(),
+            visible_read: None,
             typing: HashMap::new(),
             guild_member_slots: Vec::new(),
             member_list_id: String::new(),
@@ -466,6 +471,9 @@ impl Controller {
             self.pending_deltas.clear();
             self.pending_delta_bytes = 0;
         }
+        if matches!(action.kind.as_str(), "__view-read" | "__guild" | "__messages") {
+            self.fail_visible_read();
+        }
         if action.kind == "__incoming-dm" {
             self.private_channel_loads.remove(&action.id);
             if self.private_channel_failures.len() >= 128 {
@@ -582,6 +590,8 @@ impl Controller {
         self.pending_deltas.clear();
         self.pending_delta_bytes = 0;
         self.loading_channel.clear();
+        self.visible_read = None;
+        self.state.chat_load = ChatLoad::Idle;
         self.state.focus_message_id.clear();
     }
     fn data(&self, name: &str, value: Value) {
@@ -709,7 +719,7 @@ impl Controller {
         let navigation_cancel = self.navigation_cancel.clone();
         tokio::spawn(async move {
             use futures_util::FutureExt;
-            let result = tokio::select! {_=session_cancel.cancelled()=>return,_=navigation_cancel.cancelled(),if nav.is_some()=>return,result=std::panic::AssertUnwindSafe(future).catch_unwind()=>match result{
+            let result = tokio::select! {biased;_=session_cancel.cancelled()=>return,_=navigation_cancel.cancelled(),if nav.is_some()=>return,result=std::panic::AssertUnwindSafe(future).catch_unwind()=>match result{
                 Ok(result)=>result,Err(_)=>{
                     notdiscord_core::diagnostics::record(notdiscord_core::diagnostics::Component::Controller,notdiscord_core::diagnostics::Code::TaskFailed,notdiscord_core::diagnostics::Phase::Dispatch,0);
                     Err("Una tarea de la aplicación terminó inesperadamente. Puedes consultar el diagnóstico local.".into())
@@ -884,6 +894,7 @@ impl Controller {
         // The terminal banner owns the action; the retry row would not clear it.
         self.state.connection_phase = ConnectionPhase::Idle;
         self.state.connection_retry_at = None;
+        self.state.connection_retry_offer = None;
         self.state.status = message;
         self.publish();
     }
@@ -1178,6 +1189,7 @@ impl Controller {
         if !self.state.guilds.iter().any(|g| g.id == id) {
             return Err("Servidor no disponible.".into());
         }
+        if self.same_visible_read(id, "", "") { return Ok(()); }
         self.state.guild_nicknames.clear();
         self.reset_navigation();
         self.channels.clear();
@@ -1192,25 +1204,10 @@ impl Controller {
         self.state.channel_name = "Selecciona un canal".into();
         self.state.channel_access = ChannelAccess::default();
         self.publish();
-        let api = self.api()?;
-        let id = id.to_owned();
-        let me = self.me();
-        self.guild_load.begin(&id);
-        self.launch(UiAction::id("__guild", &id), Some(self.nav), async move {
-            let guild = api
-                .get(&format!("guilds/{id}"))
-                .await
-                .map_err(|e| e.to_string())?;
-            let member = api
-                .get(&format!("guilds/{id}/members/{me}"))
-                .await
-                .map_err(|e| e.to_string())?;
-            let channels = api
-                .get(&format!("guilds/{id}/channels"))
-                .await
-                .map_err(|e| e.to_string())?;
-            Ok(json!({"guild":guild,"member":member,"channels":channels}))
-        });
+        if !self.transport_suspended() { self.api()?; }
+        self.guild_load.begin(id);
+        self.queue_visible_read("");
+        self.admit_visible_read();
         Ok(())
     }
     fn channel_access(&self, value: &Value) -> ChannelAccess {
@@ -1266,6 +1263,8 @@ impl Controller {
         if nav.is_none() {
             return Err("Esta conversación no está disponible en la lista actual.".into());
         }
+        let guild = if is_dm { "" } else { &self.state.selected_guild_id };
+        if self.same_visible_read(guild, id, anchor_extra) { return Ok(()); }
         self.retain_active_voice_permissions();
         self.reset_navigation();
         if is_dm {
@@ -1294,7 +1293,8 @@ impl Controller {
         self.state.profile_user = None;
         self.state.profile_details = None;
         self.state.channel_access = if is_dm {
-            ChannelAccess::private()
+            nav.as_ref().and_then(|entry| entry.access.clone()).filter(|access| access.known)
+                .unwrap_or_else(ChannelAccess::private)
         } else {
             self.channels
                 .get(id)
@@ -1306,64 +1306,16 @@ impl Controller {
             if let Err(error)=self.demand_private_call(id,false) {self.status(&error);}
         }
         self.state.has_older_messages = true;
-        self.loading_channel = id.into();
-        if !self.state.channel_access.can_read_history {
+        if !self.state.channel_access.can_view || !self.state.channel_access.can_read_history {
             self.state.messages.clear();
-            self.loading_channel.clear();
+            self.state.chat_load = ChatLoad::Revoked;
+            self.state.has_older_messages = false;
             self.publish();
             return Ok(());
         }
-        if self.transport_suspended() {
-            // Show what is cached and load this page once when sync returns.
-            self.loading_channel.clear();
-            self.recovery.defer_view();
-            self.publish();
-            return Ok(());
-        }
-        self.publish();
-        let api = self.api()?;
-        let id = id.to_owned();
-        let anchor = restore_anchor(anchor_extra);
-        let returning_private = is_dm && anchor_extra == "restore-private";
-        let mut done = UiAction::id("__messages", &id);
-        if returning_private { done.extra = "restore-private".into(); }
-        self.launch(
-            done,
-            Some(self.nav),
-            async move {
-                let channel = match api.get(&format!("channels/{id}")).await {
-                    Ok(channel) => channel,
-                    Err(error) if returning_private && matches!(error.status, Some(403 | 404)) => {
-                        return Ok(json!({"privateUnavailable":true}));
-                    }
-                    Err(error) => return Err(error.to_string()),
-                };
-                let endpoint = message_page_route(&id, anchor.as_deref());
-                let loaded = api.get(&endpoint).await;
-                let messages = match loaded {
-                    Ok(messages)
-                        if anchor
-                            .as_ref()
-                            .is_none_or(|a| items(&messages).iter().any(|m| s(m, "id") == *a)) =>
-                    {
-                        messages
-                    }
-                    Ok(_) => api
-                        .get(&message_page_route(&id, None))
-                        .await
-                        .map_err(|e| e.to_string())?,
-                    Err(error) if anchor.is_some() && error.status == Some(404) => api
-                        .get(&message_page_route(&id, None))
-                        .await
-                        .map_err(|e| e.to_string())?,
-                    Err(error) if returning_private && matches!(error.status, Some(403 | 404)) => {
-                        return Ok(json!({"privateUnavailable":true}));
-                    }
-                    Err(error) => return Err(error.to_string()),
-                };
-                Ok(json!({"channel":channel,"messages":messages}))
-            },
-        );
+        if !self.transport_suspended() { self.api()?; }
+        self.queue_visible_read(anchor_extra);
+        self.admit_visible_read();
         Ok(())
     }
     fn restore_navigation(&mut self) {
@@ -1413,6 +1365,9 @@ impl Controller {
     }
     fn refresh_messages(&mut self) {
         if self.state.view == "chat" {
+            if self.state.chat_load == ChatLoad::Idle && self.cache.contains_channel(&self.state.selected_channel_id) {
+                self.state.chat_load = ChatLoad::Loaded;
+            }
             self.state.messages = (if self.state.channel_access.can_read_history
                 && self.state.channel_access.can_view
             {
@@ -1575,7 +1530,7 @@ impl Controller {
                 storage::forget_session(&self.data)?;
                 return Ok(());
             }
-            "connection-retry" => return self.retry_connection(),
+            "connection-retry" => return self.retry_connection(&action.extra),
             "send-discard" => {
                 self.forget_send(&action);
                 return Ok(());
@@ -1689,6 +1644,9 @@ impl Controller {
                 );
             }
             "notification-navigate" => self.navigate_notification(action)?,
+            "chat-retry" => {
+                if self.current_navigation_action(&action) { self.retry_visible_read()?; }
+            }
             "view" => {
                 self.reset_navigation();
                 self.state.selected_guild_id.clear();
@@ -1737,7 +1695,7 @@ impl Controller {
                         || from_history && !self.cache.contains_channel(&self.state.selected_channel_id) {
                         let channel = self.state.selected_channel_id.clone();
                         self.select_channel(&channel)?;
-                    } else { self.reload_deferred_view(); }
+                    }
                 }
                 self.publish();
             }
@@ -1999,6 +1957,12 @@ impl Controller {
         // A completed preflight may already be queued when another request
         // stops the session. Invalidate voice/capture attempts before resuming it.
         self.sync_network_safety().await;
+        let (action, value) = if action.kind == "__view-read" {
+            let Some(result) = self.complete_visible_read(value)? else { return Ok(()); };
+            result
+        } else {
+            (action, value)
+        };
         match action.kind.as_str() {
             "__source-close" => self.complete_source_close(&action,&value)?,
             "__call-discovered" => self.complete_call_discovery(&action, &value),
@@ -2123,6 +2087,7 @@ impl Controller {
                 if self.discard_superseded_notification_guild() { return Ok(()); }
                 let value=self.guild_load.reconcile(&action.id,value)?;
                 self.guild_raw = value["guild"].clone();
+                self.state.chat_load = ChatLoad::Loaded;
                 self.self_member = value["member"].clone();
                 self.seed_guild_nicknames();
                 self.guild_acl = Some(GuildAccess::from_values(
@@ -2203,7 +2168,8 @@ impl Controller {
                         self.invalidate_member_context();
                     }
                 }
-                if !self.state.channel_access.can_read_history {
+                if !self.state.channel_access.can_view || !self.state.channel_access.can_read_history {
+                    self.revoke_visible_read();
                     return Err("No tienes permiso para leer el historial.".into());
                 }
                 self.recipients(&channel);
@@ -2221,6 +2187,7 @@ impl Controller {
                 self.features.filter_purged(&mut messages);
                 self.cache.replace(&action.id, messages);
                 self.loading_channel.clear();
+                self.state.chat_load = ChatLoad::Loaded;
                 self.refresh_messages();
                 self.state.has_older_messages = items(&value["messages"]).len() == 50;
                 self.save_navigation();
@@ -2254,6 +2221,7 @@ impl Controller {
                 }
                 self.cache.replace(&action.channel_id, page);
                 self.state.view = "chat".into();
+                self.state.chat_load = ChatLoad::Loaded;
                 self.refresh_messages();
                 self.state.has_older_messages = items(&value).len() == 50;
                 if action.kind == "__jump-message" {

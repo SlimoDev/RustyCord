@@ -57,6 +57,7 @@ impl Default for State {
 #[derive(Default)]
 pub(super) struct RecoveryBudget {
     state: Mutex<State>,
+    changed: tokio::sync::Notify,
 }
 impl RecoveryBudget {
     pub(super) fn configure(&self, stable: Duration, cooldown: Duration) {
@@ -167,13 +168,7 @@ impl RecoveryBudget {
     /// old clicks never reach this method and cannot reset its cooldown.
     pub(super) fn manual_gateway(self: &Arc<Self>, now: Instant) -> Option<RecoveryPermit> {
         let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
-        if state.gateway_ready
-            || state.blocked_until.is_some_and(|until| now < until)
-            || state
-                .episode
-                .as_ref()
-                .is_some_and(|episode| episode.active.is_some())
-        {
+        if Self::manual_deadline(&state, now) != Some(now) {
             return None;
         }
         state.next = state.next.checked_add(1)?;
@@ -193,6 +188,21 @@ impl RecoveryBudget {
             completed: false,
         })
     }
+    fn manual_deadline(state: &State, baseline: Instant) -> Option<Instant> {
+        if state.gateway_ready
+            || state.episode.as_ref().is_some_and(|episode| episode.active.is_some())
+        {
+            return None;
+        }
+        Some(state.blocked_until.map_or(baseline, |until| until.max(baseline)))
+    }
+    pub(super) fn manual_gateway_at(&self, baseline: Instant) -> Option<Instant> {
+        let state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        Self::manual_deadline(&state, baseline)
+    }
+    pub(super) async fn changed(&self) {
+        self.changed.notified().await;
+    }
     pub(super) fn wait(&self, now: Instant) -> Duration {
         self.state
             .lock()
@@ -211,6 +221,9 @@ impl RecoveryBudget {
         }
         let current = !episode.failed;
         episode.active = None;
+        // There is one parked owner. Notify even if this lease was invalidated
+        // by the loss: finishing it can both lift the hold and extend cooldown.
+        self.changed.notify_one();
         if !current {
             Self::fail(&mut state, now);
             return false;

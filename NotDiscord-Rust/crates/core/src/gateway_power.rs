@@ -31,17 +31,15 @@ pub(super) struct PowerSignal {
     changed: Notify,
 }
 impl PowerSignal {
+    pub(super) fn snapshot(&self) -> (u64, bool) {
+        let state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        (state.epoch, state.paused)
+    }
     pub(super) fn epoch(&self) -> u64 {
-        self.state
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .epoch
+        self.snapshot().0
     }
     pub(super) fn paused(&self) -> bool {
-        self.state
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .paused
+        self.snapshot().1
     }
     pub(super) fn is_ready(&self, ready: &AtomicBool) -> bool {
         let state = self.state.lock().unwrap_or_else(|error| error.into_inner());
@@ -119,15 +117,17 @@ mod tests {
         let signal = PowerSignal::default();
         let ready = AtomicBool::new(true);
         let epoch = signal.epoch();
+        assert_eq!(signal.snapshot(), (epoch, false));
         let writer = CancellationToken::new();
         signal.register_writer(epoch, writer.clone());
         signal.suspend(&ready);
         signal.suspend(&ready);
-        assert_eq!(signal.epoch(), epoch + 1);
+        assert_eq!(signal.snapshot(), (epoch + 1, true));
         assert!(writer.is_cancelled());
         assert!(!signal.is_ready(&ready));
         signal.resume();
         signal.resume();
+        assert_eq!(signal.snapshot(), (epoch + 1, false));
         signal.changed(epoch).await;
         assert!(!signal.is_ready(&ready));
         assert!(!signal.mark_ready(epoch, &ready));

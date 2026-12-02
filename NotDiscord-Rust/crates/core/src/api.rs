@@ -123,7 +123,7 @@ pub struct Api {
     transport: Arc<watch::Sender<TransportState>>,
     transport_ticket: Option<TransportState>,
     base: Url,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "offline-probes"))]
     test_endpoint: Option<Url>,
     #[cfg(test)]
     body_started: Option<Arc<tokio::sync::Notify>>,
@@ -141,7 +141,7 @@ impl Clone for Api {
             transport: self.transport.clone(),
             transport_ticket: Some(self.transport_ticket.unwrap_or_else(|| *self.transport.borrow())),
             base: self.base.clone(),
-            #[cfg(test)]
+            #[cfg(any(test, feature = "offline-probes"))]
             test_endpoint: self.test_endpoint.clone(),
             #[cfg(test)]
             body_started: self.body_started.clone(),
@@ -186,11 +186,26 @@ impl Api {
             transport: Arc::new(watch::channel(TransportState { generation: 0, available: true }).0),
             transport_ticket: None,
             base: Url::parse("https://discord.com/api/v9/").unwrap(),
-            #[cfg(test)]
+            #[cfg(any(test, feature = "offline-probes"))]
             test_endpoint: None,
             #[cfg(test)]
             body_started: None,
         })
+    }
+    /// A synthetic API with a fixed credential and an owned loopback listener.
+    #[cfg(feature = "offline-probes")]
+    pub fn offline_loopback(address: std::net::SocketAddr) -> Result<Self, ServiceError> {
+        if !address.ip().is_loopback() {
+            return Err(ServiceError::new("La dirección de prueba no es local."));
+        }
+        let mut api = Self::new("offline-synthetic-credential-only".into())?;
+        api.test_endpoint = Url::parse(&format!("http://{address}/api/v9/")).ok();
+        if api.test_endpoint.is_none() { return Err(ServiceError::network()); }
+        Ok(api)
+    }
+    #[cfg(feature = "offline-probes")]
+    pub fn is_offline_loopback(&self) -> bool {
+        self.test_endpoint.is_some()
     }
     pub fn gateway(
         &self,
@@ -239,10 +254,9 @@ impl Api {
     }
     fn endpoint(&self, path: &str) -> Result<Url, ServiceError> {
         let endpoint = validate_route(&self.base, path)?;
-        #[cfg(test)]
+        #[cfg(any(test, feature = "offline-probes"))]
         if let Some(test) = &self.test_endpoint {
-            // This override is private and compiled only in unit tests; normal
-            // routes are still validated first. The fixture owns its listener.
+            // Normal routes are still validated first. The fixture owns its listener.
             return test.join(path).map_err(|_| ServiceError::network());
         }
         Ok(endpoint)

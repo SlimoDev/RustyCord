@@ -250,7 +250,36 @@ impl NotDiscordUi {
             ui.label(RichText::new("Ediciones y borrados de esta sesión, sólo en RAM. Se eliminan al cerrar la aplicación o la sesión.")
                 .small().color(self.theme.muted));
         }
-        if list.is_empty() {
+        use notdiscord_core::models::ChatLoad;
+        if chat && state.chat_load != ChatLoad::Idle {
+            match state.chat_load {
+                ChatLoad::Pending => {
+                    ui.label(if state.selected_channel_id.is_empty() {
+                        "Los canales se cargarán cuando se recupere la conexión."
+                    } else {
+                        "El historial se cargará cuando se recupere la conexión."
+                    });
+                }
+                ChatLoad::Loading if list.is_empty() => {
+                    ui.label(if state.selected_channel_id.is_empty() { "Cargando canales…" } else { "Cargando mensajes…" });
+                }
+                ChatLoad::Loaded if list.is_empty() && !state.selected_channel_id.is_empty() => {
+                    ui.label("No hay mensajes para mostrar.");
+                }
+                ChatLoad::Failed => {
+                    ui.horizontal(|ui| {
+                        ui.label(if state.selected_channel_id.is_empty() { "No se pudieron cargar los canales." } else { "No se pudo cargar el historial." });
+                        if ui.button("Reintentar carga").clicked()
+                            && self.command.send(chat_navigation_action("chat-retry", state)).is_err()
+                        {
+                            self.error = "El servicio de la aplicación se cerró.".into();
+                        }
+                    });
+                }
+                ChatLoad::Revoked => { ui.label("El historial ya no está disponible para esta cuenta."); }
+                _ => {}
+            }
+        } else if list.is_empty() {
             ui.label(if state.busy {
                 "Cargando mensajes…"
             } else if state.view == "pins" {

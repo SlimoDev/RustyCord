@@ -89,6 +89,12 @@ struct Request {
     kind: String,
     args: Value,
     done: oneshot::Sender<Result<Value, String>>,
+    cancel: Option<tokio_util::sync::CancellationToken>,
+}
+impl Request {
+    fn revoked(&self) -> bool {
+        self.cancel.as_ref().is_some_and(tokio_util::sync::CancellationToken::is_cancelled)
+    }
 }
 struct ControlExit {
     code: &'static str,
@@ -335,10 +341,45 @@ impl MediaBridge {
         })
     }
     pub async fn command(&self, kind: &str, args: Value) -> Result<Value, String> {
+        self.command_scoped(kind, args, None).await
+    }
+    pub(crate) async fn command_scoped(
+        &self, kind: &str, args: Value, cancel: Option<tokio_util::sync::CancellationToken>,
+    ) -> Result<Value, String> {
         if self.close.is_cancelled() {
+            if kind == "stopMediaPreview" {
+                self.await_closed().await?;
+                return Ok(Value::Null);
+            }
             return Err("El host multimedia se cerró.".into());
         }
-        let permit=match self.commands.try_reserve() {
+        if cancel.as_ref().is_some_and(tokio_util::sync::CancellationToken::is_cancelled) {
+            return Err("Se canceló la selección multimedia.".into());
+        }
+        let permit = if kind == "stopMediaPreview" {
+            // A preview already accepted by the host keeps its owner until a
+            // stop is admitted or the host confirms that it has exited.
+            let reserve = tokio::select! {
+                result = tokio::time::timeout(Duration::from_secs(35), self.commands.reserve()) => result,
+                _ = self.close.cancelled() => {
+                    self.await_closed().await?;
+                    return Ok(Value::Null);
+                }
+            };
+            match reserve {
+                Ok(Ok(permit)) => permit,
+                Ok(Err(_)) => {
+                    self.await_closed().await?;
+                    return Ok(Value::Null);
+                }
+                Err(_) => {
+                    self.overloaded.store(true, std::sync::atomic::Ordering::Release);
+                    self.close();
+                    self.await_closed().await?;
+                    return Err("El control multimedia estaba ocupado. Se confirmó el cierre del host local.".into());
+                }
+            }
+        } else { match self.commands.try_reserve() {
             Ok(permit)=>permit,
             Err(mpsc::error::TrySendError::Closed(_))=>return Err("El host multimedia no está disponible.".into()),
             Err(mpsc::error::TrySendError::Full(_))=>{
@@ -349,10 +390,10 @@ impl MediaBridge {
                 }
                 return Err("MEDIA_CAPACITY_DEFERRED: el control local está ocupado; esta orden no se emitió.".into());
             }
-        };
+        }};
         prepare_video_request(kind,&args,Some(&self.video_frames),self.video_namespace)?;
         let (tx, rx) = oneshot::channel();
-        permit.send(Request {kind:kind.into(),args,done:tx});
+        permit.send(Request {kind:kind.into(),args,done:tx,cancel});
         rx.await
             .map_err(|_| "El host multimedia se cerró.".to_owned())?
     }
@@ -365,6 +406,12 @@ impl MediaBridge {
     #[cfg(test)]
     pub(crate) fn fake_video_id(&self)->u64 {self.video_namespace+1}
     #[cfg(test)]
+    pub(crate) fn fake_close_confirmation(&mut self) -> watch::Sender<Option<Result<(), String>>> {
+        let (sender, receiver) = watch::channel(None);
+        self.process_closed = receiver;
+        sender
+    }
+    #[cfg(test)]
     pub(crate) fn fake<F>(mut respond: F) -> (Self, Arc<std::sync::Mutex<Vec<String>>>)
     where
         F: FnMut(&str, &Value) -> Result<Value, String> + Send + 'static,
@@ -374,6 +421,10 @@ impl MediaBridge {
         let record = calls.clone();
         tokio::spawn(async move {
             while let Some(r) = rx.recv().await {
+                if r.revoked() {
+                    let _ = r.done.send(Err("Se canceló la selección multimedia.".into()));
+                    continue;
+                }
                 record.lock().unwrap().push(r.kind.clone());
                 let value = respond(&r.kind, &r.args);
                 let _ = r.done.send(value);
@@ -590,6 +641,15 @@ async fn read_video_failure(receiver:&mut Option<oneshot::Receiver<String>>)->St
     *receiver=None;
     std::future::pending().await
 }
+fn command_failure(command: &str, error: &Value) -> String {
+    let code = error["code"].as_str().unwrap_or("");
+    if matches!(command, "listCameras" | "listSources")
+        && matches!(code, "ACCESS_DENIED" | "PERMISSION_DENIED" | "E_ACCESSDENIED" | "0x80070005")
+    {
+        return "ACCESS_DENIED: El sistema denegó el inventario de fuentes.".into();
+    }
+    "No se pudo completar la operación multimedia.".into()
+}
 async fn serve_scoped<R,W>(mut reader:BufReader<R>,mut writer:W,mut requests:mpsc::Receiver<Request>,events:events::Sender,frames:Option<SharedVideoFrames>,video_namespace:u64,diagnostic_scope:u64,mut video_failure:Option<oneshot::Receiver<String>>)->ControlExit
 where R:AsyncRead+Unpin,W:AsyncWrite+Unpin {
     serve_scoped_deadline(reader,writer,requests,events,frames,video_namespace,diagnostic_scope,video_failure,Duration::from_secs(35)).await
@@ -601,7 +661,9 @@ where R:AsyncRead+Unpin,W:AsyncWrite+Unpin {
     let mut reason='serve:loop {
         tokio::select! {
          message=read_video_failure(&mut video_failure)=>break ControlExit::new("VIDEO_PIPE_FAILED",message,false),
-         request=requests.recv()=>{let Some(request)=request else{break ControlExit::new("HOST_COMMANDS_CLOSED","El canal de órdenes se cerró.",true)};sequence+=1;let id=sequence.to_string();let mut bytes=json!({"id":id,"command":request.kind,"params":request.args}).to_string().into_bytes();if bytes.len()>MAX_REQUEST{let _=request.done.send(Err("Solicitud multimedia demasiado grande.".into()));continue}
+         request=requests.recv()=>{let Some(request)=request else{break ControlExit::new("HOST_COMMANDS_CLOSED","El canal de órdenes se cerró.",true)};
+          if request.revoked() {let _=request.done.send(Err("Se canceló la selección multimedia.".into()));continue;}
+          sequence+=1;let id=sequence.to_string();let mut bytes=json!({"id":id,"command":request.kind,"params":request.args}).to_string().into_bytes();if bytes.len()>MAX_REQUEST{let _=request.done.send(Err("Solicitud multimedia demasiado grande.".into()));continue}
           // Authorize immediately before writing the enable command. The first
           // raw frame may precede its JSON response on the independent lane.
           if let Err(error)=prepare_video_request(&request.kind,&request.args,frames.as_ref(),video_namespace){let _=request.done.send(Err(error));continue}
@@ -620,7 +682,7 @@ where R:AsyncRead+Unpin,W:AsyncWrite+Unpin {
           }
           // Outer errors mean damaged transport. Inner errors are valid helper replies.
           let response=tokio::select! {
-            response=tokio::time::timeout_at(deadline,async{loop{let value=read_frame_buffered(&mut reader,&mut pending).await?.ok_or("El host multimedia se cerró.".to_owned())?;if value["id"].as_str()==Some(&id){return Ok::<_,String>(if value["ok"]==true{Ok(value["result"].clone())}else if value["ok"]==false{Err("No se pudo completar la operación multimedia.".into())}else{return Err("Respuesta multimedia no válida.".into())})}if value["event"].is_string(){emit_scoped_event(value,&events,frames.as_ref(),video_namespace,diagnostic_scope);}}})=>response,
+            response=tokio::time::timeout_at(deadline,async{loop{let value=read_frame_buffered(&mut reader,&mut pending).await?.ok_or("El host multimedia se cerró.".to_owned())?;if value["id"].as_str()==Some(&id){return Ok::<_,String>(if value["ok"]==true{Ok(value["result"].clone())}else if value["ok"]==false{Err(command_failure(&request.kind, &value["error"]))}else{return Err("Respuesta multimedia no válida.".into())})}if value["event"].is_string(){emit_scoped_event(value,&events,frames.as_ref(),video_namespace,diagnostic_scope);}}})=>response,
             message=read_video_failure(&mut video_failure)=>break 'serve ControlExit::new("VIDEO_PIPE_FAILED",message,false).with_pending(request.done),
           };
           let(terminal,result)=match response {
@@ -842,7 +904,7 @@ mod tests {
         use super::*;
         let (mut bridge,_)=MediaBridge::fake(|_,_|Ok(json!({})));
         let (tx,mut pending)=mpsc::channel(1);let (done,_)=oneshot::channel();
-        assert!(tx.try_send(Request{kind:"first".into(),args:json!({}),done}).is_ok());bridge.commands=Arc::new(tx);
+        assert!(tx.try_send(Request{kind:"first".into(),args:json!({}),done,cancel:None}).is_ok());bridge.commands=Arc::new(tx);
         let rejected=tokio::time::timeout(Duration::from_millis(100),bridge.command("setVideoStreamVisible",json!({"id":1,"visible":true}))).await.expect("Local admission cannot wait behind IPC").unwrap_err();
         assert!(rejected.starts_with("MEDIA_CAPACITY_DEFERRED:"));
         assert!(!bridge.video_frames.lock().unwrap().active_ids().contains(&1));
@@ -860,7 +922,7 @@ mod tests {
         let (requests,rx)=mpsc::channel(1);
         let (events,_)=events::channel();
         let (done,mut reply)=oneshot::channel();
-        requests.send(Request{kind:"stats".into(),args:json!({}),done}).await.unwrap();
+        requests.send(Request{kind:"stats".into(),args:json!({}),done,cancel:None}).await.unwrap();
         let mut exit=serve_scoped_deadline(BufReader::new(reader),writer,rx,events,None,0,0,None,Duration::from_millis(20)).await;
         assert_eq!(exit.code,"HOST_CONTROL_TIMEOUT");
         assert_eq!(exit.pending.len(),1);
@@ -870,6 +932,54 @@ mod tests {
         assert!(reply.await.unwrap().is_err());
     }
     use super::*;
+    #[tokio::test]
+    async fn source_picker_stop_waits_for_a_slot_and_actual_confirmation() {
+        let (mut bridge, _) = MediaBridge::fake(|_, _| Ok(json!({})));
+        let (commands, mut pending) = mpsc::channel(1);
+        let (done, _) = oneshot::channel();
+        commands.try_send(Request { kind: "first".into(), args: json!({}), done, cancel: None }).unwrap();
+        bridge.commands = Arc::new(commands);
+        let owner = bridge.clone();
+        let stop = tokio::spawn(async move { owner.command("stopMediaPreview", json!({"token":9})).await });
+        tokio::task::yield_now().await;
+        assert!(!stop.is_finished());
+        assert_eq!(pending.recv().await.unwrap().kind, "first");
+        let request = tokio::time::timeout(Duration::from_secs(1), pending.recv()).await.unwrap().unwrap();
+        assert_eq!(request.kind, "stopMediaPreview");
+        assert_eq!(request.args["token"], 9);
+        assert!(!stop.is_finished() && !bridge.close.is_cancelled());
+        request.done.send(Ok(json!({"state":"stopped"}))).unwrap();
+        assert_eq!(stop.await.unwrap().unwrap()["state"], "stopped");
+    }
+
+    #[tokio::test]
+    async fn source_picker_revocation_discards_a_queued_request_before_writing() {
+        let (pipe, mut peer) = tokio::io::duplex(4096);
+        let (reader, writer) = tokio::io::split(pipe);
+        let (commands, pending) = mpsc::channel(1);
+        let (events, _) = events::channel();
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let (done, completion) = oneshot::channel();
+        commands.send(Request { kind: "startCameraPreview".into(), args: json!({}), done, cancel: Some(cancel.clone()) }).await.unwrap();
+        cancel.cancel();
+        drop(commands);
+        let result = serve_scoped(BufReader::new(reader), writer, pending, events, None, 0, 0, None).await;
+        assert_eq!(result.code, "HOST_COMMANDS_CLOSED");
+        assert!(completion.await.unwrap().is_err());
+        let mut emitted = Vec::new();
+        peer.read_to_end(&mut emitted).await.unwrap();
+        assert!(emitted.is_empty());
+    }
+
+    #[test]
+    fn source_picker_bridge_keeps_only_the_inventory_denial_class() {
+        let error = json!({"code":"E_ACCESSDENIED","message":"synthetic private name"});
+        assert!(command_failure("listCameras", &error).starts_with("ACCESS_DENIED:"));
+        assert!(command_failure("listSources", &error).starts_with("ACCESS_DENIED:"));
+        assert!(!command_failure("listSources", &error).contains("synthetic private name"));
+        assert!(!command_failure("startCamera", &error).contains("ACCESS_DENIED"));
+    }
+
     #[tokio::test]
     async fn a_confirmed_native_exit_releases_the_capture_lease_for_the_next_host() {
         let gate=Arc::new(tokio::sync::Semaphore::new(1));

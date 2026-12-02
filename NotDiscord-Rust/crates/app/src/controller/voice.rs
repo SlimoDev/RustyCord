@@ -10,9 +10,14 @@ mod source_lifecycle;
 mod voice_recovery;
 #[path = "input_diagnostic.rs"]
 mod input_diagnostic;
+#[path = "call_source_picker.rs"]
+mod call_source_picker;
 #[cfg(test)]
 #[path = "source_lifecycle_tests.rs"]
 mod source_lifecycle_tests;
+#[cfg(test)]
+#[path = "call_reconnect_tests.rs"]
+mod call_reconnect_tests;
 fn forward_media_events(tx:mpsc::UnboundedSender<Completed>,mut rx:crate::media::events::Receiver,generation:u64,media_epoch:u64,receiver_epoch:Option<u64>) {
     tokio::spawn(async move {while let Some(delivery)=rx.recv().await {
         let (value,permit)=delivery.into_parts();let mut action=UiAction::new("__media");action.extra=media_epoch.to_string();
@@ -114,6 +119,9 @@ pub(super) struct VoiceLifecycle {
     // The native engine has one preview sink. Its lifetime is independent of
     // the two outgoing selections and the user's current local source choice.
     selector_preview: bool,
+    call_picker_sequence: u64,
+    call_picker_cancel: Option<tokio_util::sync::CancellationToken>,
+    call_picker_preview_cancel: Option<tokio_util::sync::CancellationToken>,
     local_preview: Option<LocalCallPreview>,
     video_visible: Option<bool>,
     call_panel_visible: Option<bool>,
@@ -169,6 +177,9 @@ pub(super) struct VoiceLifecycle {
     video_sessions: HashMap<u64,u64>,
     switching: Option<VoiceSwitch>,
     leaving: Option<VoiceLeave>,
+    rejoin: Option<VoiceRejoin>,
+    rejoin_permissions_changed: bool,
+    rejoin_cancel: tokio_util::sync::CancellationToken,
     leave_sequence: u64,
     closing_host: Option<MediaBridge>,
     join_wait: Option<VoiceJoinWait>,
@@ -225,6 +236,22 @@ struct VoiceSwitch {
     join_only: bool,
     instance: u64,
     deadline: Instant,
+}
+#[derive(Clone)]
+struct VoiceRejoin {
+    channel: String,
+    guild: String,
+    name: String,
+}
+fn valid_rejoin_channel(raw: &Value, guild: &str, channel: &str) -> bool {
+    s(raw, "id") == channel && s(raw, "guild_id") == guild && i(raw, "type") == 2
+}
+async fn voice_rejoin_get(api: &Api, cancel: &tokio_util::sync::CancellationToken, path: &str) -> Result<Value, String> {
+    tokio::select! {
+        biased;
+        _ = cancel.cancelled() => Err("La llamada o sus permisos cambiaron durante la comprobación.".into()),
+        result = api.get_once(path) => result.map_err(|error| error.to_string()),
+    }
 }
 #[derive(Clone)]
 struct PendingView {
@@ -517,6 +544,54 @@ impl Controller {
             account:self.me(),guild:self.voice_guild.clone(),channel:self.voice_channel.clone(),attempt:self.voice_attempt,
         });
     }
+    pub(super) fn observe_voice_rejoin_permissions(&mut self, kind: &str, value: &Value) {
+        let Some(target) = self.voice_lifecycle.rejoin.as_ref()
+            .filter(|target| self.voice_lifecycle.request_pending && !target.guild.is_empty())
+        else { return; };
+        let changed = match kind {
+            "CHANNEL_UPDATE" | "CHANNEL_DELETE" => s(value, "id") == target.channel,
+            "GUILD_CREATE" | "GUILD_UPDATE" | "GUILD_DELETE" => s(value, "id") == target.guild,
+            "GUILD_ROLE_CREATE" | "GUILD_ROLE_UPDATE" | "GUILD_ROLE_DELETE" =>
+                s(value, "guild_id") == target.guild,
+            "GUILD_MEMBER_UPDATE" | "GUILD_MEMBER_REMOVE" =>
+                s(value, "guild_id") == target.guild && s(&value["user"], "id") == self.me(),
+            _ => false,
+        };
+        if changed {
+            self.voice_lifecycle.rejoin_permissions_changed = true;
+            self.voice_lifecycle.rejoin_cancel.cancel();
+        }
+    }
+    fn verified_voice_rejoin_access(&self, info: &Value, channel: &str) -> Result<Option<(GuildAccess, Value)>, String> {
+        if info["rejoin"] != true {
+            return Ok(None);
+        }
+        if self.transport_suspended() || self.voice_lifecycle.rejoin_permissions_changed
+            || self.gateway.as_ref().is_none_or(|gateway| !gateway.is_ready() || !gateway.recovery_wait().is_zero())
+        {
+            return Err("La conexión o los permisos cambiaron mientras se comprobaba la llamada. Vuelve a intentarlo.".into());
+        }
+        let guild = s(info, "guild");
+        if guild.is_empty() {
+            if self.voice_request_item(channel, false).is_some_and(|(_, is_dm)| is_dm) {
+                return Ok(None);
+            }
+            return Err("La conversación de la llamada anterior ya no está disponible.".into());
+        }
+        let access = &info["voiceAccess"];
+        let raw = &access["channel"];
+        let member = &access["member"];
+        let me = self.me();
+        let member_id = s(&member["user"], "id");
+        let acl = GuildAccess::from_values(&access["guild"], member, &me);
+        if acl.guild_id != guild || !valid_rejoin_channel(raw, &guild, channel)
+            || !member["roles"].is_array() || (!member_id.is_empty() && member_id != me)
+            || !acl.evaluate(raw, None).can_view || acl.channel_permissions(raw) & (1 << 20) == 0
+        {
+            return Err("No se pudo confirmar el permiso para conectar al canal de voz anterior.".into());
+        }
+        Ok(Some((acl, raw.clone())))
+    }
     fn effective_voice_mute(&self) -> bool {
         self.state.self_mute || self.state.self_deaf || !self.voice_permissions().1
     }
@@ -656,6 +731,12 @@ impl Controller {
         Ok((item,is_dm))
     }
     async fn switch_voice(&mut self,id:&str,video:bool,join_only:bool,instance:u64)->Result<(),String> {
+        if self.voice_lifecycle.rejoin.as_ref().is_some_and(|target| target.channel == id) {
+            if self.voice_lifecycle.switching.is_some() || self.voice_lifecycle.request_pending {
+                return Ok(());
+            }
+            return self.retry_stopped_voice().await;
+        }
         // Validate before leaving a working call. No destination acquires audio
         // until the Gateway confirms the old membership has been removed.
         let (item,is_dm)=self.checked_voice_destination(id,video,join_only,instance)?;
@@ -664,11 +745,19 @@ impl Controller {
         // user who is switching from an existing call.
         if join_only && is_dm { self.end_incoming_invitation(id,instance,true); }
         if self.voice_channel==id {
-            if video {self.data("camera-request",json!(true));}
+            if video && self.state.voice_connected {
+                self.open_voice_source_picker(CallSourceKind::Camera)?;
+            }
             return Ok(());
+        }
+        if self.transport_suspended() || self.voice_lifecycle.rejoin.is_some()
+            && self.voice_rejoin_state() == VoiceRejoinState::Cooldown
+        {
+            return Err(super::connection::OFFLINE.into());
         }
         if let Some(next)=self.voice_lifecycle.switching.as_mut() {
             if next.channel!=id {self.voice_lifecycle.pending_views.clear();self.voice_lifecycle.view_intents.clear();}
+            self.voice_lifecycle.rejoin = None;
             next.channel=id.into();next.video=video;next.join_only=join_only;next.instance=instance;
             self.state.call_channel_name=item.name;
             self.refresh_call();
@@ -681,6 +770,7 @@ impl Controller {
             if previous.write_failed || requested_at.elapsed() >= Duration::from_secs(8) && !previous.write_pending {
                 return Err("La salida anterior sigue sin confirmar. Espera su evento de salida antes de abrir otra llamada.".into());
             }
+            self.voice_lifecycle.rejoin = None;
             self.voice_lifecycle.switching=Some(VoiceSwitch {channel:id.into(),video,join_only,instance,deadline:requested_at+Duration::from_secs(8)});
             self.state.voice_connecting=true;
             self.state.call_channel_name=item.name;
@@ -693,6 +783,7 @@ impl Controller {
                 if self.voice_lifecycle.request_channel==id {return Ok(());}
                 self.stop_voice_internal(false).await;
             }
+            self.voice_lifecycle.rejoin = None;
             if self.voice_lifecycle.leaving.is_some() {
                 self.voice_lifecycle.switching=Some(VoiceSwitch {channel:id.into(),video,join_only,instance,deadline:Instant::now()+Duration::from_secs(8)});
                 self.state.voice_connecting=true;self.state.call_channel_name=item.name;
@@ -702,12 +793,60 @@ impl Controller {
             return self.request_voice_scoped(id,video,join_only,instance);
         }
         self.stop_voice().await;
+        if self.voice_lifecycle.leaving.is_none() {
+            return self.request_voice_scoped(id,video,join_only,instance);
+        }
         self.voice_lifecycle.switching=Some(VoiceSwitch {channel:id.into(),video,join_only,instance,deadline:Instant::now()+Duration::from_secs(8)});
         self.state.voice_connecting=true;
         self.state.call_channel_name=item.name;
         self.state.call_status_label="Cerrando la llamada anterior…".into();
         self.refresh_call();
         Ok(())
+    }
+
+    async fn retry_stopped_voice(&mut self) -> Result<(), String> {
+        let Some(target) = self.voice_lifecycle.rejoin.clone() else {
+            return Ok(());
+        };
+        match self.voice_rejoin_state() {
+            VoiceRejoinState::Ready => {}
+            VoiceRejoinState::Inactive => return Ok(()),
+            VoiceRejoinState::Closing => return Err("Espera a que termine el motor de voz anterior.".into()),
+            VoiceRejoinState::Leaving => return Err("Espera a que Discord confirme la salida anterior.".into()),
+            VoiceRejoinState::WaitingForGateway => return Err(super::connection::OFFLINE.into()),
+            VoiceRejoinState::Cooldown => return Err("La conexión aún espera el plazo de recuperación de voz.".into()),
+        }
+        self.api()?.safety().check().map_err(|error| error.to_string())?;
+        if self.voice_lifecycle.mic_prior_deaf.is_some() {
+            return Err("Detén la prueba de micrófono antes de volver a la llamada.".into());
+        }
+        if target.guild.is_empty() {
+            self.checked_voice_destination(&target.channel, false, false, 0)?;
+        }
+        if !self.voice_channel.is_empty() {
+            // Preserve the target while the existing leave owner confirms the
+            // old local process and remote membership are both finished.
+            self.stop_voice().await;
+            self.voice_lifecycle.rejoin = Some(target.clone());
+        }
+        if let Some(previous) = &self.voice_lifecycle.leaving {
+            self.voice_lifecycle.switching = Some(VoiceSwitch {
+                channel: target.channel,
+                video: false,
+                join_only: false,
+                instance: 0,
+                deadline: previous.requested_at + Duration::from_secs(8),
+            });
+            self.state.voice_connecting = true;
+            self.refresh_call();
+            return Ok(());
+        }
+        let result = self.request_voice_scoped(&target.channel, false, false, 0);
+        if let Err(error) = &result {
+            self.refresh_call();
+            self.report_voice_error(error);
+        }
+        result
     }
     fn request_voice_scoped(
         &mut self,
@@ -736,9 +875,6 @@ impl Controller {
             return Err("La llamada cambió, terminó o necesita actualizarse. No se inició una llamada nueva.".into());
         }
         if !self.voice_channel.is_empty() {
-            if self.voice_channel == id && video {
-                self.data("camera-request", json!(true));
-            }
             return Err("Ya hay una llamada abierta.".into());
         }
         if self.voice_lifecycle.request_pending {
@@ -749,9 +885,14 @@ impl Controller {
             .as_ref()
             .ok_or("La conexión aún no está preparada.")?;
         let api = self.api()?;
-        let (item, is_dm) = self
-            .voice_request_item(id, join_only)
-            .ok_or("Canal no disponible.")?;
+        let rejoin = self.voice_lifecycle.rejoin.as_ref().filter(|target| target.channel == id).cloned();
+        if rejoin.is_some() && self.voice_rejoin_state() != VoiceRejoinState::Ready {
+            return Err("La llamada espera que termine la recuperación para volver a conectar.".into());
+        }
+        let (item, is_dm) = match rejoin.as_ref().filter(|target| !target.guild.is_empty()) {
+            Some(target) => (NavItem {id:id.into(), name:target.name.clone(), kind:"voice".into(), ..Default::default()}, false),
+            None => self.voice_request_item(id, join_only).ok_or("Canal no disponible.")?,
+        };
         if item.kind == "stage" {
             return Err("Los escenarios siguen pendientes en la versión de referencia.".into());
         }
@@ -759,10 +900,13 @@ impl Controller {
             return Err("Selecciona un canal de voz.".into());
         }
         #[cfg(test)]
-        if is_dm&&self.voice_lifecycle.preflight_fixture.as_ref().is_none_or(|(channel,_)|channel!=id) {
-            return Err("La prueba privada requiere un preflight sintético explícito para este canal; no se permite HTTP real.".into());
+        if (is_dm || rejoin.is_some())
+            && !(rejoin.is_some() && api.is_offline_loopback())
+            && self.voice_lifecycle.preflight_fixture.as_ref().is_none_or(|(channel,_)|channel!=id)
+        {
+            return Err("La prueba requiere datos de comprobación sintéticos para el canal de voz; no se permite HTTP real.".into());
         }
-        if !is_dm {
+        if !is_dm && rejoin.is_none() {
             let permitted = self.channels.get(id).is_some_and(|v| {
                 self.channel_access(v).can_view
                     && self
@@ -783,7 +927,11 @@ impl Controller {
         self.wait_voice_join(VoiceJoinPhase::Preflight, 20);
         self.voice_lifecycle.request_pending = true;
         self.voice_lifecycle.request_channel = id.into();
-        self.voice_lifecycle.request_guild = if is_dm {String::new()} else {self.state.selected_guild_id.clone()};
+        self.voice_lifecycle.request_guild = rejoin.as_ref().map(|target| target.guild.clone())
+            .unwrap_or_else(|| if is_dm {String::new()} else {self.state.selected_guild_id.clone()});
+        self.voice_lifecycle.rejoin_permissions_changed = false;
+        self.voice_lifecycle.rejoin_cancel.cancel();
+        self.voice_lifecycle.rejoin_cancel = tokio_util::sync::CancellationToken::new();
         self.voice_lifecycle.join_only = join_only;
         self.voice_lifecycle.request_instance = if join_only {
             self.state
@@ -804,18 +952,22 @@ impl Controller {
         self.refresh_call();
         let mut action = UiAction::id("__voice-preflight", id);
         action.extra = self.voice_attempt.to_string();
-        action.text=json!({"isDm":is_dm,"guild":if is_dm{String::new()}else{self.state.selected_guild_id.clone()},"name":item.name,"joinOnly":join_only}).to_string();
+        let guild = self.voice_lifecycle.request_guild.clone();
+        let rejoining = rejoin.is_some();
+        action.text=json!({"isDm":is_dm,"guild":guild,"name":item.name,"joinOnly":join_only,"rejoin":rejoining}).to_string();
         let channel = id.to_owned();
+        let rejoin_cancel = self.voice_lifecycle.rejoin_cancel.clone();
         #[cfg(test)]
         if let Some((fixture_channel,result))=self.voice_lifecycle.preflight_fixture.take() {
             assert_eq!(fixture_channel,channel,"Synthetic preflight belongs to another destination");
             self.launch(action,None,async move {Ok(wrapped(Ok(result)))});
             return Ok(());
         }
+        let me = self.me();
         self.launch(action, None, async move {
             Ok(wrapped(
                 async {
-                    let mut call=if is_dm && !join_only {
+                    let mut call=if is_dm && !join_only && !rejoining {
                         api.get(&format!("channels/{channel}/call"))
                             .await
                             .map_err(|e| e.to_string())?
@@ -823,9 +975,27 @@ impl Controller {
                         json!({"ringable":false})
                     };
                     if is_dm {
-                        let metadata=api.get(&format!("channels/{channel}")).await.map_err(|error|error.to_string())?;
+                        let path = format!("channels/{channel}");
+                        let metadata = if rejoining {
+                            voice_rejoin_get(&api, &rejoin_cancel, &path).await?
+                        } else {
+                            api.get(&path).await.map_err(|error|error.to_string())?
+                        };
                         if s(&metadata,"id")!=channel||!matches!(i(&metadata,"type"),1|3){return Err("La conversación de la llamada privada cambió.".into());}
                         call["recipients"]=metadata["recipients"].clone();
+                    } else if rejoining {
+                        // Read just the target channel and the two permission
+                        // inputs. The current conversation is independent.
+                        let raw = voice_rejoin_get(&api, &rejoin_cancel, &format!("channels/{channel}")).await?;
+                        if !valid_rejoin_channel(&raw, &guild, &channel) {
+                            return Err("El canal de voz anterior ya no está disponible.".into());
+                        }
+                        let guild_data = voice_rejoin_get(&api, &rejoin_cancel, &format!("guilds/{guild}")).await?;
+                        if s(&guild_data, "id") != guild {
+                            return Err("El servidor de la llamada anterior cambió.".into());
+                        }
+                        let member = voice_rejoin_get(&api, &rejoin_cancel, &format!("guilds/{guild}/members/{me}")).await?;
+                        call["voiceAccess"] = json!({"channel":raw,"guild":guild_data,"member":member});
                     }
                     Ok(call)
                 }
@@ -867,9 +1037,14 @@ impl Controller {
         }
     }
     pub(super) async fn voice_failed(&mut self, action: &UiAction) {
+        if action.kind == "__voice-data" && action.id == "call-source-picker" {
+            self.complete_call_source_inventory(action, Err("Falló el inventario local.".into()));
+            return;
+        }
         if action.kind == "__voice-preflight"
             && action.extra.parse::<u64>().ok() == Some(self.voice_attempt)
         {
+            self.voice_lifecycle.rejoin_cancel.cancel();
             self.voice_lifecycle.request_pending = false;
             self.voice_lifecycle.join_wait = None;
             self.voice_lifecycle.pending_views.clear();
@@ -1100,14 +1275,23 @@ impl Controller {
                 Ok(v) => v,
                 Err(e) => {
                     self.voice_failed(&action).await;
+                    if self.voice_lifecycle.rejoin.is_some() {self.report_voice_error(&e);}
                     return Err(e);
                 }
             };
             let mut next = UiAction::id("__voice-requested", &action.id);
             next.extra = attempt.to_string();
             let mut info: Value = serde_json::from_str(&action.text).unwrap_or_default();
-            info["ringable"] = json!(b(&call, "ringable"));
+            info["ringable"] = json!(info["rejoin"] != true && b(&call, "ringable"));
             info["recipients"] = call["recipients"].clone();
+            if info["rejoin"] == true {
+                info["voiceAccess"] = call["voiceAccess"].clone();
+                if let Err(error) = self.verified_voice_rejoin_access(&info, &action.id) {
+                    self.voice_failed(&action).await;
+                    self.report_voice_error(&error);
+                    return Err(error);
+                }
+            }
             next.text = info.to_string();
             if self.media.is_none() {
                 self.wait_voice_join(VoiceJoinPhase::MediaHost, 20);
@@ -1148,11 +1332,24 @@ impl Controller {
                 );
             }
             let info: Value = serde_json::from_str(&action.text).unwrap_or_default();
-            if !s(&info, "guild").is_empty() && !self.channels.get(&action.id).is_some_and(|raw| {
-                self.state.selected_guild_id == s(&info, "guild")
-                    && self.channel_access(raw).can_view
-                    && self.guild_acl.as_ref().is_some_and(|acl| acl.channel_permissions(raw) & (1 << 20) != 0)
-            }) {
+            let guild = s(&info, "guild");
+            let rejoining = info["rejoin"] == true;
+            let verified_acl = match self.verified_voice_rejoin_access(&info, &action.id) {
+                Ok(access) => access,
+                Err(error) => {
+                    self.voice_failed(&UiAction {kind:"__voice-preflight".into(), ..action.clone()}).await;
+                    self.report_voice_error(&error);
+                    return Err(error);
+                }
+            };
+            let current_catalog = self.state.selected_guild_id == guild && !self.guild_load.is_loading(&guild)
+                && self.guild_acl.is_some();
+            if !guild.is_empty() && (!rejoining || current_catalog)
+                && !(current_catalog && self.channels.get(&action.id).is_some_and(|raw| {
+                    self.channel_access(raw).can_view
+                        && self.guild_acl.as_ref().is_some_and(|acl| acl.channel_permissions(raw) & (1 << 20) != 0)
+                }))
+            {
                 self.voice_lifecycle.request_pending = false;
                 self.voice_lifecycle.join_wait = None;
                 self.voice_lifecycle.request_channel.clear();
@@ -1162,11 +1359,20 @@ impl Controller {
             }
             self.voice_channel = action.id.clone();
             self.wait_voice_join(VoiceJoinPhase::Gateway, 15);
-            self.voice_guild = s(&info, "guild");
-            self.voice_lifecycle.active_acl=None;
-            self.voice_lifecycle.active_channel=Value::Null;
-            self.voice_lifecycle.active_acl_scope=None;
-            self.retain_active_voice_permissions();
+            self.voice_guild = guild;
+            self.voice_lifecycle.rejoin = None;
+            if let Some((acl, raw)) = verified_acl {
+                self.voice_lifecycle.active_acl=Some(acl);
+                self.voice_lifecycle.active_channel=raw;
+                self.voice_lifecycle.active_acl_scope=Some(VoicePermissionScope {
+                    account:self.me(), guild:self.voice_guild.clone(), channel:action.id.clone(), attempt,
+                });
+            } else {
+                self.voice_lifecycle.active_acl=None;
+                self.voice_lifecycle.active_channel=Value::Null;
+                self.voice_lifecycle.active_acl_scope=None;
+                self.retain_active_voice_permissions();
+            }
             self.voice_lifecycle.acl_checked_at = None;
             self.voice_lifecycle.last_permissions = None;
             self.voice_session.clear();
@@ -1176,7 +1382,7 @@ impl Controller {
             self.state.call_channel_name = s(&info, "name");
             self.state.call_status_label = "Esperando confirmación del canal y servidor de voz…".into();
             self.voice_lifecycle.pending_ring =
-                if !self.voice_lifecycle.join_only && b(&info, "ringable") {
+                if !rejoining && !self.voice_lifecycle.join_only && b(&info, "ringable") {
                     action.id.clone()
                 } else {
                     String::new()
@@ -1233,6 +1439,10 @@ impl Controller {
             return Ok(());
         }
         if meta.get("receiver").is_some() && meta["receiver"].as_u64()!=Some(self.voice_lifecycle.receiver_epoch) {return Ok(());}
+        if action.kind == "__voice-data" && action.id == "call-source-picker" {
+            self.complete_call_source_inventory(&action, unwrapped(&value));
+            return Ok(());
+        }
         if action.kind=="__voice-data"&&action.id=="input-diagnostic" {self.complete_input_diagnostic(&action,&value);return Ok(());}
         if action.kind=="__voice-data"&&action.id=="share-gateway-start" {
             if meta["share"].as_u64()!=Some(self.voice_lifecycle.share_attempt){return Ok(());}
@@ -1499,16 +1709,6 @@ impl Controller {
                         serde_json::to_value(&self.media_preferences).unwrap(),
                     );
                 }
-                "cameras" => {
-                    if !self.voice_channel.is_empty() {
-                        self.data("cameras", result);
-                    }
-                }
-                "sources" => {
-                    if !self.voice_channel.is_empty() {
-                        self.data("sources", result);
-                    }
-                }
                 "settings" => {
                     let preferences: MediaPreferences =
                         serde_json::from_str(&action.text).map_err(|_| "Ajustes no válidos.")?;
@@ -1578,6 +1778,12 @@ impl Controller {
             let present=value["voice_states"].as_array().filter(|states|states.len()<=256
                 && states.iter().all(|state|parsing::valid_id(&s(state,"user_id"))))
                 .map(|states|states.iter().map(|state|s(state,"user_id")).collect::<HashSet<_>>());
+            if self.voice_guild.is_empty()
+                && let Some(present) = &present
+                && self.record_stopped_voice_membership(!present.contains(&self.me()))
+            {
+                return Ok(());
+            }
             if let Some(present)=&present {
                 let me=self.me();
                 let removed=self.call_people.keys().cloned()
@@ -1640,6 +1846,11 @@ impl Controller {
             self.resume_pending_views().await?;
         }
         if kind == "CALL_DELETE" {
+            if !channel.is_empty() && channel == self.voice_channel && self.voice_guild.is_empty()
+                && self.record_stopped_voice_membership(true)
+            {
+                return Ok(());
+            }
             if !channel.is_empty()&&channel==self.voice_channel {self.stop_voice_internal(false).await;self.status("La llamada finalizó.");return Ok(());}
             self.voice_lifecycle.view_intents.retain(|_,view|view.channel!=channel);
             self.voice_lifecycle
@@ -1667,6 +1878,10 @@ impl Controller {
         self.stop_voice_internal(true).await;
     }
     async fn stop_voice_internal(&mut self, leave: bool) {
+        let membership_gone = self.voice_membership_gone();
+        self.voice_lifecycle.rejoin_cancel.cancel();
+        self.voice_lifecycle.rejoin = None;
+        self.close_call_source_picker();
         self.cancel_voice_transport_recovery();
         let share_request=self.voice_lifecycle.share_request.take();
         let watch_requests=self.voice_lifecycle.watch_requests.values().map(|(_,barrier)|barrier.clone()).collect::<Vec<_>>();
@@ -1778,7 +1993,7 @@ impl Controller {
         // behind StreamDelete/VoiceState wire flushes or the actor's next tick.
         self.publish();
         self.flush_snapshot(true);
-        let signal_leave=leave&&had;
+        let signal_leave=leave&&had&&!membership_gone;
         if signal_leave || closing_media.is_some() {
             self.voice_lifecycle.leave_sequence=self.voice_lifecycle.leave_sequence.wrapping_add(1).max(1);
             let token=self.voice_lifecycle.leave_sequence;
@@ -1841,8 +2056,12 @@ impl Controller {
         if !self.voice_lifecycle.leaving.as_ref().is_some_and(|previous|previous.acknowledged&&!previous.write_pending&&previous.local_closed) {return Ok(());}
         self.voice_lifecycle.leaving=None;
         self.state.voice_connecting=false;
-        if let Some(next)=self.voice_lifecycle.switching.take() {
-            self.request_voice_scoped(&next.channel,next.video,next.join_only,next.instance)?;
+        if let Some(next)=self.voice_lifecycle.switching.take().filter(|next| Instant::now() < next.deadline) {
+            if let Err(error) = self.request_voice_scoped(&next.channel,next.video,next.join_only,next.instance) {
+                self.refresh_call();
+                self.report_voice_error(&error);
+                return Err(error);
+            }
             for view in self.voice_lifecycle.pending_views.values_mut().filter(|view|view.channel==next.channel) {view.attempt=self.voice_attempt;}
             for view in self.voice_lifecycle.view_intents.values_mut().filter(|view|view.channel==next.channel) {view.attempt=self.voice_attempt;}
         }
@@ -2179,6 +2398,7 @@ impl Controller {
                 let mute=self.state.self_mute||self.voice_lifecycle.mic_prior_deaf.unwrap_or(self.state.self_deaf)||!permissions.1;
                 self.launch_media("__voice-data","permission-mute","mute",json!({"value":mute}))?;
                 if !permissions.2 {
+                    self.deny_call_source_picker();
                     if self.state.camera_enabled || self.state.camera_preparing {
                         Box::pin(self.media_action(&UiAction::new("toggle-camera"))).await?;
                     }
@@ -2277,14 +2497,134 @@ impl Controller {
         }
         Ok(())
     }
+    async fn start_call_capture(&mut self, action: &UiAction) -> Result<(), String> {
+        match action.kind.as_str() {
+            "start-camera" => {
+                self.require_voice_video()?;
+                if self.voice_channel.is_empty() {
+                    return Err("La llamada terminó. No se activó la cámara.".into());
+                }
+                if action.id.is_empty()
+                    || action.id.len() > 1024
+                    || action.id.chars().any(char::is_control)
+                {
+                    return Err("Selecciona una cámara disponible.".into());
+                }
+                if !self.state.voice_encryption_ready {
+                    self.voice_lifecycle.selected_camera=action.id.clone();
+                    self.voice_lifecycle.camera_attempt += 1;
+                    self.voice_lifecycle.pending_camera = Some((action.id.clone(), Instant::now()));
+                    self.state.camera_preparing = true;
+                    self.remember_local_capture_view("camera");
+                    self.reconcile_local_call_preview().await?;
+                    self.status("Vista previa local · la cámara sólo se enviará al terminar la conexión cifrada.");
+                    self.refresh_call();
+                    return Ok(());
+                }
+                if !self.state.camera_available {
+                    return Err(
+                        "Esta llamada no negoció vídeo de cámara. Vuelve a entrar para intentarlo."
+                            .into(),
+                    );
+                }
+                if self.state.camera_preparing {
+                    return Err("La cámara todavía se está preparando.".into());
+                }
+                self.voice_lifecycle.camera_attempt += 1;
+                self.voice_lifecycle.selected_camera=action.id.clone();
+                self.state.camera_preparing = true;
+                self.refresh_call();
+                self.launch_media(
+                    "__voice-camera",
+                    &action.id,
+                    "startCamera",
+                    json!({"deviceId":action.id,"token":self.voice_lifecycle.camera_attempt}),
+                )?;
+            }
+            "start-share" => {
+                self.require_voice_video()?;
+                if self.voice_lifecycle.share_closing.is_some(){return Err("Espera la confirmación del cierre de la pantalla anterior.".into());}
+                if self.voice_channel.is_empty() {
+                    return Err("La llamada terminó. No se compartió la pantalla.".into());
+                }
+                if self.voice_lifecycle.mic_prior_deaf.is_some() {
+                    return Err("Detén la prueba local antes de compartir pantalla o audio.".into());
+                }
+                let quality: Value = serde_json::from_str(&action.text)
+                    .map_err(|_| "Selección de pantalla no válida.")?;
+                let height = i(&quality, "height");
+                let fps = i(&quality, "fps");
+                if ![480, 720, 1080, 1440].contains(&height)
+                    || ![15, 30, 60].contains(&fps)
+                    || action.id.len() > 512
+                    || action.id.is_empty()
+                {
+                    return Err("Selecciona una fuente y calidad disponibles.".into());
+                }
+                if !self.stream_key.is_empty() {
+                    self.stop_share().await?;
+                    self.voice_lifecycle.pending_share=Some((action.clone(),Instant::now()));
+                    self.voice_lifecycle.selected_share=Some(action.clone());
+                    self.state.screen_preparing=true;
+                    self.status("Cerrando la publicación anterior antes de cambiar la fuente de pantalla.");
+                    return Ok(());
+                }
+                if !self.state.voice_encryption_ready {
+                    self.voice_lifecycle.selected_share=Some(action.clone());
+                    self.voice_lifecycle.share_attempt += 1;
+                    self.voice_lifecycle.pending_share = Some((action.clone(), Instant::now()));
+                    self.state.screen_preparing = true;
+                    self.remember_local_capture_view("screen");
+                    self.reconcile_local_call_preview().await?;
+                    self.status("Vista previa local · la pantalla sólo se enviará al terminar la conexión cifrada.");
+                    self.refresh_call();
+                    return Ok(());
+                }
+                self.voice_lifecycle.share_attempt += 1;
+                self.voice_lifecycle.selected_share=Some(action.clone());
+                self.voice_lifecycle.native_share = None;
+                self.voice_lifecycle.early_share = None;
+                self.stream_source = action.id.clone();
+                self.stream_quality = quality;
+                self.stream_key = self.expected_stream();
+                self.stream_server.clear();
+                self.stream_endpoint.clear();
+                self.stream_token.clear();
+                self.stream_started = false;
+                self.state.screen_preparing = true;
+                self.refresh_call();
+                let gateway = self.gateway.clone().ok_or("Gateway no disponible.")?;
+                let guild_id=(!self.voice_guild.is_empty()).then(||self.voice_guild.clone());let channel_id=self.voice_channel.clone();
+                let (finished,barrier)=tokio::sync::watch::channel(false);self.voice_lifecycle.share_request=Some(barrier);
+                let mut done=UiAction::id("__voice-data","share-gateway-start");done.extra=self.meta().to_string();
+                let cancelled=self.session_cancel.clone();
+                self.launch_owned_close(done,async move {
+                    if cancelled.is_cancelled(){let _=finished.send(true);return Ok(wrapped(Err("La sesión cambió antes de solicitar pantalla.".into())));}
+                    let result=gateway.send(GatewayCommand::StreamCreate {guild_id,channel_id}).await.map(|_|json!({})).map_err(|e|e.to_string());
+                    let _=finished.send(true);Ok(wrapped(result))
+                });
+            }
+            _ => unreachable!("only camera and screen are capture sources"),
+        }
+        Ok(())
+    }
     pub(super) async fn media_action(&mut self, action: &UiAction) -> Result<bool, String> {
         if self.input_diagnostic_action(action)?{return Ok(true);}
         match action.kind.as_str() {
+            "call-source-cancel" | "call-source-preview" | "call-source-preview-stop" | "start-camera" | "start-share" => {
+                self.call_source_picker_action(action).await?;
+            }
             "preview-camera"
             | "start-camera-preview"
             | "start-screen-preview"
             | "stop-camera-preview"
             | "stop-media-preview" => {
+                let scope: Value = serde_json::from_str(&action.extra).unwrap_or_default();
+                let local_call = b(&scope, "localCallPreview");
+                let stopping = matches!(action.kind.as_str(), "stop-camera-preview" | "stop-media-preview");
+                if !local_call && self.state.call_source_picker.as_ref().is_some_and(|picker| !stopping || picker.preview_token.is_some()) {
+                    return Ok(true);
+                }
                 if self.media.is_none() {
                     if !matches!(
                         action.kind.as_str(),
@@ -2315,30 +2655,11 @@ impl Controller {
                         {
                             return Err("Selecciona una cámara disponible.".into());
                         }
-                        let scope:Value=serde_json::from_str(&action.extra).unwrap_or_default();
-                        let local_call=scope["localCallPreview"]==true;
                         let kind=if action.kind=="start-camera-preview" {"camera"} else {"screen"};
                         if local_call&&(scope["voiceAttempt"].as_u64()!=Some(self.voice_attempt)||self.voice_channel.is_empty()
                             ||self.local_pending_source(kind).as_deref()!=Some(action.id.as_str())||!self.viewing_source(&self.me(),kind)) {return Ok(true);}
-                        self.voice_lifecycle.preview_attempt += 1;
-                        let camera = action.kind == "start-camera-preview";
-                        self.voice_lifecycle.selector_preview=!local_call;
-                        self.voice_lifecycle.local_preview=local_call.then(||LocalCallPreview {attempt:self.voice_attempt,token:self.voice_lifecycle.preview_attempt,kind:if camera {"camera"}else{"screen"}.into(),source:action.id.clone(),started:Instant::now(),failed:false});
-                        self.state.call_videos.retain(|video| !video.preview);
-                        self.state.call_videos.push(CallVideo {
-                            id: u64::MAX / 2 + self.voice_lifecycle.preview_attempt,
-                            user_id: self.me(),
-                            label: "Vista previa".into(),
-                            kind: if camera { "camera" } else { "screen" }.into(),
-                            local: true,
-                            preview: true,
-                            source_id: action.id.clone(),
-                            view_requested: local_call,
-                            status: "loading".into(),
-                            ..Default::default()
-                        });
-                        self.publish();
-                        self.launch_media("__voice-data","preview-start",if camera{"startCameraPreview"}else{"startScreenPreview"},json!({"deviceId":action.id,"sourceId":action.id,"userId":self.me(),"token":self.voice_lifecycle.preview_attempt}))?;
+                        let kind = if kind == "camera" { CallSourceKind::Camera } else { CallSourceKind::Screen };
+                        self.start_media_preview(kind, &action.id, local_call, false)?;
                     }
                     _ => {
                         self.voice_lifecycle.selector_preview=false;
@@ -2509,6 +2830,9 @@ impl Controller {
             }
             "call-dm" | "call-dm-video" | "voice" => {
                 let id = if action.id.is_empty() {
+                    if !action.channel_id.is_empty() && action.channel_id != self.state.selected_channel_id {
+                        return Ok(true);
+                    }
                     self.state.selected_channel_id.clone()
                 } else {
                     action.id.clone()
@@ -2523,6 +2847,14 @@ impl Controller {
                     true,
                     extra["instanceId"].as_u64().unwrap_or(0),
                 ).await?;
+            }
+            "retry-voice" => {
+                if action.extra.parse::<u64>().ok() == Some(self.voice_attempt)
+                    && action.channel_id.parse::<u64>().ok() == Some(self.generation)
+                    && self.voice_lifecycle.rejoin.as_ref().is_some_and(|target| target.channel == action.id)
+                {
+                    self.retry_stopped_voice().await?;
+                }
             }
             "disconnect-voice" => self.stop_voice().await,
             "mute" | "deafen" => {
@@ -2706,54 +3038,8 @@ impl Controller {
                         json!({"token":self.voice_lifecycle.camera_attempt}),
                     )?;
                 } else {
-                    self.require_voice_video()?;
-                    if self.voice_channel.is_empty() {
-                        return Err("Entra a una llamada para seleccionar una cámara.".into());
-                    }
-                    self.launch_media("__voice-data", "cameras", "listCameras", json!({}))?;
+                    self.open_voice_source_picker(CallSourceKind::Camera)?;
                 }
-            }
-            "start-camera" => {
-                self.require_voice_video()?;
-                if self.voice_channel.is_empty() {
-                    return Err("La llamada terminó. No se activó la cámara.".into());
-                }
-                if action.id.is_empty()
-                    || action.id.len() > 1024
-                    || action.id.chars().any(char::is_control)
-                {
-                    return Err("Selecciona una cámara disponible.".into());
-                }
-                if !self.state.voice_encryption_ready {
-                    self.voice_lifecycle.selected_camera=action.id.clone();
-                    self.voice_lifecycle.camera_attempt += 1;
-                    self.voice_lifecycle.pending_camera = Some((action.id.clone(), Instant::now()));
-                    self.state.camera_preparing = true;
-                    self.remember_local_capture_view("camera");
-                    self.reconcile_local_call_preview().await?;
-                    self.status("Vista previa local · la cámara sólo se enviará al terminar la conexión cifrada.");
-                    self.refresh_call();
-                    return Ok(true);
-                }
-                if !self.state.camera_available {
-                    return Err(
-                        "Esta llamada no negoció vídeo de cámara. Vuelve a entrar para intentarlo."
-                            .into(),
-                    );
-                }
-                if self.state.camera_preparing {
-                    return Err("La cámara todavía se está preparando.".into());
-                }
-                self.voice_lifecycle.camera_attempt += 1;
-                self.voice_lifecycle.selected_camera=action.id.clone();
-                self.state.camera_preparing = true;
-                self.refresh_call();
-                self.launch_media(
-                    "__voice-camera",
-                    &action.id,
-                    "startCamera",
-                    json!({"deviceId":action.id,"token":self.voice_lifecycle.camera_attempt}),
-                )?;
             }
             "share" | "stop-share" => {
                 if self.state.screen_sharing
@@ -2764,75 +3050,8 @@ impl Controller {
                     self.voice_lifecycle.selected_share=None;
                     self.stop_share().await?;
                 } else {
-                    self.require_voice_video()?;
-                    if self.voice_channel.is_empty() {
-                        return Err("Entra a una llamada para seleccionar una pantalla.".into());
-                    }
-                    self.launch_media("__voice-data", "sources", "listSources", json!({}))?;
+                    self.open_voice_source_picker(CallSourceKind::Screen)?;
                 }
-            }
-            "start-share" => {
-                self.require_voice_video()?;
-                if self.voice_lifecycle.share_closing.is_some(){return Err("Espera la confirmación del cierre de la pantalla anterior.".into());}
-                if self.voice_channel.is_empty() {
-                    return Err("La llamada terminó. No se compartió la pantalla.".into());
-                }
-                if self.voice_lifecycle.mic_prior_deaf.is_some() {
-                    return Err("Detén la prueba local antes de compartir pantalla o audio.".into());
-                }
-                let quality: Value = serde_json::from_str(&action.text)
-                    .map_err(|_| "Selección de pantalla no válida.")?;
-                let height = i(&quality, "height");
-                let fps = i(&quality, "fps");
-                if ![480, 720, 1080, 1440].contains(&height)
-                    || ![15, 30, 60].contains(&fps)
-                    || action.id.len() > 512
-                    || action.id.is_empty()
-                {
-                    return Err("Selecciona una fuente y calidad disponibles.".into());
-                }
-                if !self.stream_key.is_empty() {
-                    self.stop_share().await?;
-                    self.voice_lifecycle.pending_share=Some((action.clone(),Instant::now()));
-                    self.voice_lifecycle.selected_share=Some(action.clone());
-                    self.state.screen_preparing=true;
-                    self.status("Cerrando la publicación anterior antes de cambiar la fuente de pantalla.");
-                    return Ok(true);
-                }
-                if !self.state.voice_encryption_ready {
-                    self.voice_lifecycle.selected_share=Some(action.clone());
-                    self.voice_lifecycle.share_attempt += 1;
-                    self.voice_lifecycle.pending_share = Some((action.clone(), Instant::now()));
-                    self.state.screen_preparing = true;
-                    self.remember_local_capture_view("screen");
-                    self.reconcile_local_call_preview().await?;
-                    self.status("Vista previa local · la pantalla sólo se enviará al terminar la conexión cifrada.");
-                    self.refresh_call();
-                    return Ok(true);
-                }
-                self.voice_lifecycle.share_attempt += 1;
-                self.voice_lifecycle.selected_share=Some(action.clone());
-                self.voice_lifecycle.native_share = None;
-                self.voice_lifecycle.early_share = None;
-                self.stream_source = action.id.clone();
-                self.stream_quality = quality;
-                self.stream_key = self.expected_stream();
-                self.stream_server.clear();
-                self.stream_endpoint.clear();
-                self.stream_token.clear();
-                self.stream_started = false;
-                self.state.screen_preparing = true;
-                self.refresh_call();
-                let gateway = self.gateway.clone().ok_or("Gateway no disponible.")?;
-                let guild_id=(!self.voice_guild.is_empty()).then(||self.voice_guild.clone());let channel_id=self.voice_channel.clone();
-                let (finished,barrier)=tokio::sync::watch::channel(false);self.voice_lifecycle.share_request=Some(barrier);
-                let mut done=UiAction::id("__voice-data","share-gateway-start");done.extra=self.meta().to_string();
-                let cancelled=self.session_cancel.clone();
-                self.launch_owned_close(done,async move {
-                    if cancelled.is_cancelled(){let _=finished.send(true);return Ok(wrapped(Err("La sesión cambió antes de solicitar pantalla.".into())));}
-                    let result=gateway.send(GatewayCommand::StreamCreate {guild_id,channel_id}).await.map(|_|json!({})).map_err(|e|e.to_string());
-                    let _=finished.send(true);Ok(wrapped(result))
-                });
             }
             "set-volume" => {
                 let args: Value =
@@ -2896,6 +3115,7 @@ impl Controller {
         }
     }
     async fn voice_gateway(&self) -> Result<(), String> {
+        if self.voice_lifecycle.rejoin.is_some() {return Ok(());}
         if let Some(g) = &self.gateway {
             g.send(self.voice_state_update(self.state.camera_enabled))
                 .await
@@ -2916,6 +3136,16 @@ impl Controller {
                     return Ok(());
                 }
                 let event_guild = s(value, "guild_id");
+                if s(value, "user_id") == self.me() && event_guild == self.voice_guild
+                    && value.get("channel_id").is_some()
+                {
+                    let reported = s(value, "channel_id");
+                    if (value["channel_id"].is_null() || reported == self.voice_channel)
+                        && self.record_stopped_voice_membership(value["channel_id"].is_null())
+                    {
+                        return Ok(());
+                    }
+                }
                 if !event_guild.is_empty() && event_guild != self.voice_guild {
                     // Keep the observed seed, but a different guild must not
                     // remove participants from the current private/guild call.
@@ -3586,6 +3816,7 @@ impl Controller {
                         stream_key: s(&value, "streamKey"),
                         status,
                         preview: b(&value, "preview"),
+                        preview_token: value["previewToken"].as_u64(),
                         source_id: if requested_screen {format!("{}:{}",s(&value,"streamKey"),watch.and_then(|watch|watch["attempt"].as_u64()).unwrap_or(0))}else{s(&value,"sourceId")},
                         error: s(&value, "message"),
                     };
@@ -3721,7 +3952,7 @@ impl Controller {
                     self.report_voice_error(&format!("{reason} Puedes volver a unirte para abrir una sesión nueva."));
                 } else if self.pending_video && self.state.voice_connected {
                     self.pending_video = false;
-                    self.launch_media("__voice-data", "cameras", "listCameras", json!({}))?;
+                    self.open_voice_source_picker(CallSourceKind::Camera)?;
                 }
                 if self.state.voice_encryption_ready {
                     self.resume_explicit_capture().await?;
@@ -3885,6 +4116,10 @@ impl Controller {
                 }
             }
             "fatal" => {
+                if self.voice_lifecycle.rejoin.is_some() && !self.voice_channel.is_empty() {
+                    // The process owner supplies closure confirmation separately.
+                    return Ok(());
+                }
                 self.stop_voice().await;
                 self.state.voice_available = MediaBridge::is_available(&self.root);
                 self.report_voice_error("El servicio multimedia se detuvo. Puedes volver a unirte para abrir una sesión nueva.");
@@ -3903,7 +4138,7 @@ impl Controller {
             self.state.camera_preparing = false;
             if selected.elapsed() <= Duration::from_secs(90) {
                 if let Err(error) =
-                    Box::pin(self.media_action(&UiAction::id("start-camera", &device))).await
+                    self.start_call_capture(&UiAction::id("start-camera", &device)).await
                 {
                     self.status(&error);
                 }
@@ -3915,7 +4150,7 @@ impl Controller {
         if let Some((action, selected)) = self.voice_lifecycle.pending_share.take() {
             self.state.screen_preparing = false;
             if selected.elapsed() <= Duration::from_secs(90) {
-                if let Err(error) = Box::pin(self.media_action(&action)).await {
+                if let Err(error) = self.start_call_capture(&action).await {
                     self.status(&error);
                 }
             } else {
@@ -3975,8 +4210,15 @@ impl Controller {
         self.data("voice-permissions", json!({"connect":connect,"speak":speak,"video":video}));
         self.state.camera_available &= video;
         self.state.screen_available &= video;
-        self.state.call_channel_id = if let Some(next)=&self.voice_lifecycle.switching {next.channel.clone()} else if self.voice_channel.is_empty() && self.voice_lifecycle.request_pending {self.voice_lifecycle.request_channel.clone()} else {self.voice_channel.clone()};
-        self.state.call_guild_id = if let Some(next)=&self.voice_lifecycle.switching {self.state.channels.iter().find(|item|item.id==next.channel).map(|_|self.state.selected_guild_id.clone()).unwrap_or_default()} else if self.voice_channel.is_empty() && self.voice_lifecycle.request_pending {self.voice_lifecycle.request_guild.clone()} else {self.voice_guild.clone()};
+        self.state.voice_rejoin = self.voice_rejoin_state();
+        if let Some(target) = &self.voice_lifecycle.rejoin {
+            self.state.call_channel_id = target.channel.clone();
+            self.state.call_guild_id = target.guild.clone();
+            self.state.call_channel_name = target.name.clone();
+        } else {
+            self.state.call_channel_id = if let Some(next)=&self.voice_lifecycle.switching {next.channel.clone()} else if self.voice_channel.is_empty() && self.voice_lifecycle.request_pending {self.voice_lifecycle.request_channel.clone()} else {self.voice_channel.clone()};
+            self.state.call_guild_id = if let Some(next)=&self.voice_lifecycle.switching {self.state.channels.iter().find(|item|item.id==next.channel).map(|_|self.state.selected_guild_id.clone()).unwrap_or_default()} else if self.voice_channel.is_empty() && self.voice_lifecycle.request_pending {self.voice_lifecycle.request_guild.clone()} else {self.voice_guild.clone()};
+        }
         self.state.call_instance_id = if self.state.call_channel_id.is_empty() {
             0
         } else {
@@ -5285,12 +5527,12 @@ mod tests {
         let (bridge, calls) = MediaBridge::fake(|_, _| Ok(json!({})));
         c.media = Some(bridge);
         c.state.voice_connected = true;
-        c.media_action(&UiAction::id("start-camera", "synthetic-camera"))
+        c.start_call_capture(&UiAction::id("start-camera", "synthetic-camera"))
             .await
             .unwrap();
         let mut screen = UiAction::id("start-share", "window:123");
         screen.text = json!({"height":720,"fps":30}).to_string();
-        c.media_action(&screen).await.unwrap();
+        c.start_call_capture(&screen).await.unwrap();
         assert!(c.state.camera_preparing && c.state.screen_preparing);
         wait_calls(&calls, 2).await;
         assert!(
@@ -5333,7 +5575,7 @@ mod tests {
             });
             c.media = Some(bridge);
             c.state.voice_connected = true;
-            c.media_action(&UiAction::id("start-camera", "synthetic-camera"))
+            c.start_call_capture(&UiAction::id("start-camera", "synthetic-camera"))
                 .await
                 .unwrap();
             reply(&mut c, &mut rx).await.unwrap();
@@ -6147,7 +6389,7 @@ mod tests {
             });c.media=Some(media.clone());
             let camera=UiAction::id("start-camera","synthetic-camera");
             let mut screen=UiAction::id("start-share","window:123");screen.text=json!({"height":720,"fps":30}).to_string();
-            for action in if screen_first {[&screen,&camera]}else{[&camera,&screen]} {c.media_action(action).await.unwrap();}
+            for action in if screen_first {[&screen,&camera]}else{[&camera,&screen]} {c.start_call_capture(action).await.unwrap();}
             let selected=if screen_first {"camera"}else{"screen"};
             assert_eq!(c.voice_lifecycle.local_preview.as_ref().unwrap().kind,selected);
             assert!(c.view_source_available("200","100","camera")&&c.view_source_available("200","100","screen"));
@@ -6184,7 +6426,7 @@ mod tests {
     async fn local_preview_failure_requires_explicit_retry_and_modal_preview_has_priority() {
         let (mut c,_,_)=target();c.state.voice_connected=true;
         let (media,_)=MediaBridge::fake(|_,_|Ok(json!({"state":"active"})));c.media=Some(media);
-        c.media_action(&UiAction::id("start-camera","synthetic-camera")).await.unwrap();
+        c.start_call_capture(&UiAction::id("start-camera","synthetic-camera")).await.unwrap();
         let token=c.voice_lifecycle.preview_attempt;
         c.media_event(json!({"event":"videoStream","id":99,"userId":"100","kind":"camera","local":true,"preview":true,"previewToken":token,"state":"removed"})).await.unwrap();
         assert!(c.voice_lifecycle.local_preview.as_ref().unwrap().failed);
@@ -6214,7 +6456,7 @@ mod tests {
                 _=>panic!("Promotion restarted voice/audio: {command}"),
             });c.media=Some(media.clone());
             let camera=UiAction::id("start-camera","synthetic-camera");let mut screen=UiAction::id("start-share","window:123");screen.text=json!({"height":720,"fps":30}).to_string();
-            for action in if screen_first {[&screen,&camera]}else{[&camera,&screen]} {c.media_action(action).await.unwrap();}
+            for action in if screen_first {[&screen,&camera]}else{[&camera,&screen]} {c.start_call_capture(action).await.unwrap();}
             let selected=if screen_first {"camera"}else{"screen"};
             c.media_event(json!({"event":"voiceState","state":"connected","transportReady":true,"encryptionReady":true,"cameraAvailable":true})).await.unwrap();
             assert!(c.voice_lifecycle.pending_camera.is_none()&&c.voice_lifecycle.pending_share.is_none());

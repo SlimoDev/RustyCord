@@ -132,15 +132,7 @@ impl RateLimits {
         let reset = reset_after.or_else(|| {
             header(headers, "x-ratelimit-reset").and_then(|value| absolute_delay(value, headers))
         });
-        let retry_header = header(headers, "retry-after").and_then(|s| {
-            seconds(s).or_else(|| {
-                chrono::DateTime::parse_from_rfc2822(s).ok().map(|at| {
-                    (at.with_timezone(&chrono::Utc) - reference_time(headers))
-                        .to_std()
-                        .unwrap_or_default()
-                })
-            })
-        });
+        let retry_header = retry_after(headers);
         let retry_body = body
             .and_then(|v| v["retry_after"].as_f64())
             .and_then(duration);
@@ -231,6 +223,16 @@ fn reference_time(headers: &HeaderMap) -> chrono::DateTime<chrono::Utc> {
         .and_then(|value| chrono::DateTime::parse_from_rfc2822(value).ok())
         .map(|date| date.with_timezone(&chrono::Utc))
         .unwrap_or_else(chrono::Utc::now)
+}
+pub(crate) fn retry_after(headers: &HeaderMap) -> Option<Duration> {
+    let value = header(headers, "retry-after")?;
+    seconds(value).or_else(|| {
+        chrono::DateTime::parse_from_rfc2822(value).ok().map(|at| {
+            (at.with_timezone(&chrono::Utc) - reference_time(headers))
+                .to_std()
+                .unwrap_or_default()
+        })
+    })
 }
 fn absolute_delay(value: &str, headers: &HeaderMap) -> Option<Duration> {
     let reset = value.parse::<f64>().ok()?;

@@ -348,6 +348,9 @@ pub struct NotDiscordUi {
     prompt: String,
     dialog_data: Value,
     dialog_error: String,
+    call_picker_seen: Option<CallSourceScope>,
+    call_picker_choice: Option<String>,
+    call_picker_preview_paused: bool,
     picker: Option<Picker>,
     time_picker: Option<timestamps::Picker>,
     picker_history: PickerHistory,
@@ -539,6 +542,9 @@ impl NotDiscordUi {
             prompt: String::new(),
             dialog_data: Value::Null,
             dialog_error: String::new(),
+            call_picker_seen: None,
+            call_picker_choice: None,
+            call_picker_preview_paused: false,
             picker: None,
             time_picker: None,
             picker_history: PickerHistory::default(),
@@ -1004,6 +1010,7 @@ impl NotDiscordUi {
                     self.latest_scroll_version = snapshot.latest_messages_version;
                     self_presence::project_snapshot(ctx, &mut snapshot);
                     self.state = snapshot;
+                    self.sync_call_source_picker();
                     if latest_scroll && self.state.view == "chat" {
                         self.prepare_latest_scroll();
                     }
@@ -1215,20 +1222,6 @@ impl NotDiscordUi {
             "devices" => {
                 self.devices = data;
                 self.ctx.data_mut(|state| state.insert_temp(egui::Id::new("devices-loading"), false));
-            }
-            "sources" => {
-                self.dialog_data = data;
-                self.prompt.clear();
-                self.share_height = 720;
-                self.share_fps = 30;
-                self.share_audio = false;
-                self.share_loopback = false;
-                self.dialog = Some(Dialog::Sources);
-            }
-            "cameras" => {
-                self.dialog_data = data;
-                self.prompt.clear();
-                self.dialog = Some(Dialog::Cameras);
             }
             "media-settings" => self.media_settings = data,
             "mic-test" => self
@@ -1694,6 +1687,8 @@ impl eframe::App for NotDiscordUi {
             }
         }
         self.check_selection_preview_closed();
+        self.sync_call_source_picker();
+        self.set_call_picker_preview_suspended(minimized);
         self.set_selection_preview_suspended(minimized);
         if !minimized && !self.background_blocked() {
             self.poll_clipboard_attachments();
@@ -1920,7 +1915,7 @@ mod tests {
     fn dates_use_local_day_and_spanish_months_without_changing_host_timezone() {
         let fixture: Value = serde_json::from_str(include_str!(concat!(
             env!("CARGO_MANIFEST_DIR"),
-            "/../../evidence/ui-date-fixture.json"
+            "/tests/fixtures/ui-date.json"
         )))
         .unwrap();
         let timestamp: Timestamp = fixture["timestamp"].as_str().unwrap().parse().unwrap();
@@ -2001,6 +1996,49 @@ mod tests {
             view: "chat".into(),
             selected_channel_id: "channel".into(),
             ..AppSnapshot::welcome()
+        }
+    }
+
+    impl NotDiscordUi {
+        /// Exercise the dialog drawn from the actor's actual post-recovery snapshot.
+        pub(crate) fn confirm_fixture_camera(state: &AppSnapshot, source: &str) -> Vec<UiAction> {
+            let (mut app, _, mut commands) = harness();
+            app.state = state.clone();
+            app.sync_call_source_picker();
+            let ctx = app.ctx.clone();
+            let mut frame = |events| ctx.run(egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1360., 860.))),
+                events, ..Default::default()
+            }, |ctx| { app.draw_camera_selector(ctx, state, false); });
+            for _ in 0..3 { frame(Vec::new()); }
+            for label in [source, "Encender la cámara seleccionada"] {
+                let output = frame(Vec::new());
+                let point = output.shapes.iter().find_map(|shape| match &shape.shape {
+                    egui::Shape::Text(text) if text.galley.job.text.ends_with(label) =>
+                        Some(text.pos + text.galley.size() / 2.),
+                    _ => None,
+                }).unwrap_or_else(|| panic!("missing camera control: {label}"));
+                for pressed in [true, false] {
+                    frame(vec![egui::Event::PointerMoved(point), egui::Event::PointerButton {
+                        pos: point, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+                    }]);
+                }
+            }
+            std::iter::from_fn(|| commands.try_recv().ok()).collect()
+        }
+    }
+    pub(super) fn call_picker_snapshot(kind: CallSourceKind, opening: u64, inventory: CallSourceInventory) -> AppSnapshot {
+        AppSnapshot {
+            voice_connected: true,
+            call_instance_id: 7,
+            call_channel_id: "200".into(),
+            notification_generation: 3,
+            call_source_picker: Some(CallSourcePicker {
+                scope: CallSourceScope { account: "100".into(), generation: 3, channel: "200".into(), attempt: 7, opening, kind },
+                inventory,
+                preview_token: None,
+            }),
+            ..signed_in("100")
         }
     }
     #[test]
@@ -2109,20 +2147,47 @@ mod tests {
     }
     #[test]
     fn opening_source_or_camera_picker_does_not_start_capture() {
-        let (mut app, _, mut commands) = harness();
-        app.data_update(
-            "sources",
-            serde_json::json!([{"id":"screen-handle:1","name":"Test","type":"screen"}]),
-        );
+        let (mut app, updates, mut commands) = harness();
+        let ctx = app.ctx.clone();
+        let screen = call_picker_snapshot(CallSourceKind::Screen, 1, CallSourceInventory::Loading);
+        updates.send(UiUpdate::Snapshot(screen)).unwrap();
+        app.process_updates(&ctx);
         assert!(matches!(app.dialog, Some(Dialog::Sources)));
-        assert!(app.prompt.is_empty());
+        assert_eq!(app.call_picker_choice.as_deref(), Some(""));
         assert!(!app.share_audio);
         assert!(commands.try_recv().is_err());
-        app.data_update(
-            "cameras",
-            serde_json::json!([{"id":"camera-guid","name":"Test"}]),
-        );
+        let cameras = call_picker_snapshot(CallSourceKind::Camera, 2, CallSourceInventory::Loading);
+        updates.send(UiUpdate::Snapshot(cameras)).unwrap();
+        app.process_updates(&ctx);
         assert!(matches!(app.dialog, Some(Dialog::Cameras)));
+        assert!(commands.try_recv().is_err());
+    }
+    #[test]
+    fn old_inventory_cannot_change_current_selection_or_reopen_after_dismissal() {
+        let (mut app, updates, mut commands) = harness();
+        let ctx = app.ctx.clone();
+        let mut state = call_picker_snapshot(CallSourceKind::Screen, 2, CallSourceInventory::Loading);
+        updates.send(UiUpdate::Snapshot(state.clone())).unwrap();
+        app.process_updates(&ctx);
+        let picker = state.call_source_picker.as_mut().unwrap();
+        picker.inventory = CallSourceInventory::Ready(vec![serde_json::json!({"id":"window:1","name":"Test"})].into());
+        let expected = picker.scope.clone();
+        updates.send(UiUpdate::Snapshot(state.clone())).unwrap();
+        app.process_updates(&ctx);
+        app.call_picker_choice = Some("window:1".into());
+        app.data_update("cameras", serde_json::json!([{"id":"old"}]));
+        app.data_update("camera-request", serde_json::json!(true));
+        assert!(matches!(app.dialog, Some(Dialog::Sources)));
+        assert_eq!(app.call_picker_choice.as_deref(), Some("window:1"));
+        app.dialog = None;
+        app.sync_call_source_picker();
+        let cancel = commands.try_recv().unwrap();
+        assert_eq!(cancel.kind, "call-source-cancel");
+        assert_eq!(serde_json::from_str::<CallSourceScope>(&cancel.extra).unwrap(), expected);
+        updates.send(UiUpdate::Snapshot(state)).unwrap();
+        app.process_updates(&ctx);
+        assert!(app.dialog.is_none());
+        assert!(app.call_picker_choice.is_none());
         assert!(commands.try_recv().is_err());
     }
     #[test]
@@ -2191,7 +2256,7 @@ mod tests {
     fn visual_fixture_decodes_without_private_state() {
         let bytes = include_str!(concat!(
             env!("CARGO_MANIFEST_DIR"),
-            "/../../evidence/ui-fixture.json"
+            "/tests/fixtures/ui-chat.json"
         ));
         let state: AppSnapshot =
             serde_json::from_str(bytes.trim_start_matches('\u{feff}')).unwrap();
@@ -2353,7 +2418,7 @@ mod tests {
         let fixture: AppSnapshot = serde_json::from_str(
             include_str!(concat!(
                 env!("CARGO_MANIFEST_DIR"),
-                "/../../evidence/ui-fixture.json"
+                "/tests/fixtures/ui-chat.json"
             ))
             .trim_start_matches('\u{feff}'),
         )

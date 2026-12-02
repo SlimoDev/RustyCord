@@ -553,7 +553,7 @@ impl NotDiscordUi {
             ui.separator();ui.strong("Vista previa local");
             if let Some((kind, source)) = ctx.data(|data|data.get_temp::<(String,String)>(egui::Id::new("selected-media-preview"))) {
                 let list = if kind=="camera" {&cameras} else {&sources};
-                if list.iter().any(|item|s(item,"id")==source) { self.draw_selection_preview(ui,state,&kind,&source,200.); }
+                if list.iter().any(|item|s(item,"id")==source) { self.draw_selection_preview(ui,state,&kind,&source,200.,None); }
                 else if !loading { self.stop_selection_preview(); ui.label("La fuente seleccionada dejó de estar disponible."); }
             } else { ui.label("Selecciona una cámara, pantalla o ventana para ver su vista previa."); }
             if ui.add_enabled(state.voice_connected,egui::Button::new("Seleccionar cámara para la llamada")).clicked() {self.simple("toggle-camera");}
@@ -647,7 +647,7 @@ impl NotDiscordUi {
                 && self.state.signed_in && owner == account
                 && generation == self.state.notification_generation
                 && selection.as_ref().is_some_and(|choice| choice.0 == kind && choice.1 == source)
-                && matches!(self.dialog, Some(Dialog::Sources | Dialog::Cameras | Dialog::CamerasPreview | Dialog::Media))
+                && matches!(self.dialog, Some(Dialog::CamerasPreview | Dialog::Media))
             {
                 // Resume only the already selected local preview. Publication
                 // remains owned by the call and is never toggled here.
@@ -659,9 +659,66 @@ impl NotDiscordUi {
     pub(super) fn check_selection_preview_closed(&mut self) {
         if !matches!(
             self.dialog,
-            Some(Dialog::Sources | Dialog::Cameras | Dialog::CamerasPreview | Dialog::Media)
+            Some(Dialog::CamerasPreview | Dialog::Media)
         ) {
             self.stop_selection_preview();
+        }
+    }
+    pub(super) fn sync_call_source_picker(&mut self) {
+        let current = self.state.call_source_picker.as_ref().map(|picker| &picker.scope).filter(|scope| {
+            self.state.signed_in && self.state.voice_connected
+                && self.state.current_user.as_ref().is_some_and(|user| user.id == scope.account)
+                && self.state.notification_generation == scope.generation
+                && self.state.call_channel_id == scope.channel && self.state.call_instance_id == scope.attempt
+        }).cloned();
+        if current == self.call_picker_seen {
+            if self.call_picker_choice.is_some()
+                && !matches!(self.dialog, Some(Dialog::Sources | Dialog::Cameras))
+                && let Some(scope) = current.as_ref()
+            {
+                self.cancel_call_picker(scope);
+            }
+            return;
+        }
+        self.call_picker_seen = current.clone();
+        self.call_picker_preview_paused = false;
+        self.call_picker_choice = None;
+        match current.map(|scope| scope.kind) {
+            Some(kind) => {
+                self.stop_selection_preview();
+                self.call_picker_choice = Some(String::new());
+                self.dialog = Some(match kind {
+                    CallSourceKind::Camera => Dialog::Cameras,
+                    CallSourceKind::Screen => {
+                        self.share_height = 720;
+                        self.share_fps = 30;
+                        self.share_audio = false;
+                        self.share_loopback = false;
+                        Dialog::Sources
+                    }
+                });
+            }
+            None if matches!(self.dialog, Some(Dialog::Sources | Dialog::Cameras)) => self.dialog = None,
+            None => {}
+        }
+    }
+    fn send_call_picker_action(&mut self, kind: &str, scope: &CallSourceScope, source: &str, options: String) {
+        self.send(kind, source, options, serde_json::to_string(scope).unwrap(), &scope.channel);
+    }
+    fn cancel_call_picker(&mut self, scope: &CallSourceScope) {
+        self.send_call_picker_action("call-source-cancel", scope, "", String::new());
+        self.call_picker_choice = None;
+    }
+    pub(super) fn set_call_picker_preview_suspended(&mut self, suspended: bool) {
+        if self.call_picker_preview_paused == suspended { return; }
+        self.call_picker_preview_paused = suspended;
+        if let (Some(scope), Some(choice)) = (self.call_picker_seen.clone(), self.call_picker_choice.clone())
+            && !choice.is_empty()
+        {
+            self.send_call_picker_action(
+                if suspended { "call-source-preview-stop" } else { "call-source-preview" },
+                &scope, &choice, String::new(),
+            );
         }
     }
     pub(super) fn draw_selection_preview(
@@ -671,11 +728,13 @@ impl NotDiscordUi {
         kind: &str,
         source: &str,
         max_height: f32,
+        picker: Option<&CallSourcePicker>,
     ) -> egui::Rect {
         let video = state
             .call_videos
             .iter()
-            .filter(|video| video.preview && video.kind == kind && video.source_id == source)
+            .filter(|video| video.preview && video.kind == kind && video.source_id == source
+                && picker.is_none_or(|picker| picker.preview_token.is_some() && picker.preview_token == video.preview_token))
             .max_by_key(|video| video.id);
         let width = ui.available_width().max(1.);
         let size = egui::vec2(width, (width * 9. / 16.).min(max_height).max(32.));
@@ -688,7 +747,7 @@ impl NotDiscordUi {
             painter.image(texture.id(), egui::Rect::from_center_size(rect.center(), natural * scale),
                 egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1., 1.)), Color32::WHITE);
         } else {
-            let selected = self
+            let selected = picker.is_some() && !source.is_empty() || self
                 .ctx
                 .data(|data| {
                     data.get_temp::<(String, String)>(egui::Id::new("selected-media-preview"))
@@ -724,12 +783,19 @@ impl NotDiscordUi {
         if video.is_some_and(|video| video.status == "error")
             && ui.button("Reintentar vista previa").clicked()
         {
-            self.stop_selection_preview();
-            self.select_media_preview(kind, source);
+            self.preview_picker_choice(kind, source, picker);
         }
         rect
     }
-    fn draw_media_source_choices(&mut self, ui: &mut egui::Ui, state: &AppSnapshot, kind: &str, sources: &[Value]) {
+    fn preview_picker_choice(&mut self, kind: &str, source: &str, picker: Option<&CallSourcePicker>) {
+        if let Some(picker) = picker {
+            self.send_call_picker_action("call-source-preview", &picker.scope, source, String::new());
+        } else {
+            self.stop_selection_preview();
+            self.select_media_preview(kind, source);
+        }
+    }
+    fn draw_media_source_choices(&mut self, ui: &mut egui::Ui, state: &AppSnapshot, kind: &str, sources: &[Value], picker: Option<&CallSourcePicker>) {
         let list_height = if ui.available_width() >= 520. { 220. } else { 136. };
         let draw_list = |app: &mut Self, ui: &mut egui::Ui| {
             theme::vertical_scroll(ui).id_salt(("media-source-list", kind))
@@ -740,32 +806,34 @@ impl NotDiscordUi {
                         let label = if kind == "screen" {
                             format!("{} {}", if s(source, "type") == "screen" { "▣" } else { "□" }, s(source, "name"))
                         } else { s(source, "name").to_owned() };
+                        let choice = if picker.is_some() { app.call_picker_choice.as_mut().unwrap() } else { &mut app.prompt };
                         let response = ui.add_sized([ui.available_width(), 32.],
-                            egui::Button::new(label).selected(app.prompt == id).truncate());
-                        if response.on_hover_text(s(source, "name")).clicked() { app.prompt = id.to_owned(); }
+                            egui::Button::new(label).selected(*choice == id).truncate());
+                        if response.on_hover_text(s(source, "name")).clicked() { *choice = id.to_owned(); }
                     }
                 }).inner_rect
         };
-        let old = self.prompt.clone();
+        let choice = |app: &Self| if picker.is_some() { app.call_picker_choice.clone().unwrap() } else { app.prompt.clone() };
+        let old = choice(self);
+        let draw_preview = |app: &mut Self, ui: &mut egui::Ui| {
+            let choice = choice(app);
+            if choice != old { app.preview_picker_choice(kind, &choice, picker); }
+            ui.strong("Vista previa");
+            app.draw_selection_preview(ui, state, kind, &choice, 180., picker)
+        };
         let (list, preview) = if ui.available_width() >= 520. {
             let mut rectangles = (egui::Rect::NOTHING, egui::Rect::NOTHING);
             ui.columns(2, |columns| {
                 columns[0].strong(if kind=="camera" {"Cámaras"}else{"Pantallas y ventanas"});
                 rectangles.0 = draw_list(self, &mut columns[0]);
-                if self.prompt != old { let choice = self.prompt.clone(); self.select_media_preview(kind, &choice); }
-                let choice = self.prompt.clone();
-                columns[1].strong("Vista previa");
-                rectangles.1 = self.draw_selection_preview(&mut columns[1], state, kind, &choice, 180.);
+                rectangles.1 = draw_preview(self, &mut columns[1]);
             });
             rectangles
         } else {
             ui.strong(if kind=="camera" {"Cámaras"}else{"Pantallas y ventanas"});
             let list = draw_list(self, ui);
-            if self.prompt != old { let choice = self.prompt.clone(); self.select_media_preview(kind, &choice); }
             ui.add_space(8.);
-            let choice = self.prompt.clone();
-            ui.strong("Vista previa");
-            let preview = self.draw_selection_preview(ui, state, kind, &choice, 180.);
+            let preview = draw_preview(self, ui);
             (list, preview)
         };
         #[cfg(test)]
@@ -773,38 +841,8 @@ impl NotDiscordUi {
         #[cfg(not(test))]
         let _ = (list, preview);
     }
-    pub(super) fn draw_source_selector(
-        &mut self,
-        ctx: &egui::Context,
-        state: &AppSnapshot,
-    ) -> bool {
-        let mut open = true;
-        let mut done = false;
-        media_selector_window(ctx,"Compartir pantalla","share-source-selector").order(egui::Order::Foreground).open(&mut open).show(ctx,|ui| {
-            ui.label("Elige la pantalla o ventana que quieres compartir.");
-            let sources=self.dialog_data.as_array().cloned().unwrap_or_default();
-            self.draw_media_source_choices(ui,state,"screen",&sources);
-            ui.separator();
-            ui.horizontal_wrapped(|ui| {
-                egui::ComboBox::from_label("Resolución").selected_text(format!("{}p",self.share_height)).show_ui(ui,|ui|{for height in [480,720,1080,1440] {ui.selectable_value(&mut self.share_height,height,format!("{height}p"));}});
-                egui::ComboBox::from_label("Fotogramas").selected_text(format!("{} FPS",self.share_fps)).show_ui(ui,|ui|{for fps in [15,30,60] {ui.selectable_value(&mut self.share_fps,fps,format!("{fps} FPS"));}});
-            });
-            ui.checkbox(&mut self.share_audio,"Compartir audio");
-            if self.share_audio {ui.checkbox(&mut self.share_loopback,"Incluir audio del sistema completo");}
-            if !self.dialog_error.is_empty(){ui.add(egui::Label::new(&self.dialog_error).wrap());}
-            let (confirm,cancel)=media_selector_footer(ui,"Compartir la fuente seleccionada",sources.iter().any(|source|s(source,"id")==self.prompt));
-            if confirm {
-                let pid=sources.iter().find(|source|s(source,"id")==self.prompt).and_then(|source|field(source,"pid")).and_then(Value::as_u64).unwrap_or(0);
-                self.stop_selection_preview();
-                self.send("start-share",self.prompt.clone(),serde_json::json!({"height":self.share_height,"fps":self.share_fps,"audio":self.share_audio,"pid":pid,"loopback":self.share_audio&&self.share_loopback}).to_string(),"","");done=true;
-            }
-            if cancel {done=true;}
-        });
-        if done || !open {
-            self.stop_selection_preview();
-            self.dialog = None;
-        }
-        open
+    pub(super) fn draw_source_selector(&mut self, ctx: &egui::Context, state: &AppSnapshot) -> bool {
+        self.draw_call_source_picker(ctx, state, CallSourceKind::Screen)
     }
     pub(super) fn draw_camera_selector(
         &mut self,
@@ -812,54 +850,97 @@ impl NotDiscordUi {
         state: &AppSnapshot,
         settings_only: bool,
     ) -> bool {
+        if !settings_only {
+            return self.draw_call_source_picker(ctx, state, CallSourceKind::Camera);
+        }
         let mut open = true;
-        let mut done = false;
-        media_selector_window(ctx,"Seleccionar cámara","camera-picker-dialog")
-        .order(egui::Order::Foreground)
-        .open(&mut open)
-        .show(ctx, |ui| {
-            ui.label("Selecciona una cámara para ver su vista previa.");
-            let cameras = self.dialog_data.as_array().cloned().unwrap_or_default();
-            self.draw_media_source_choices(ui, state, "camera", &cameras);
-            if cameras.is_empty() {
-                ui.label("No se encontraron cámaras disponibles.");
-            }
-            if !self.dialog_error.is_empty() {
-                ui.add(egui::Label::new(&self.dialog_error).wrap());
-            }
-            let (confirm,cancel)=media_selector_footer(ui,if settings_only {
-                "Usar cámara seleccionada"
-            }else{"Encender la cámara seleccionada"},cameras.iter().any(|camera|s(camera,"id")==self.prompt));
-            if confirm {
-                self.stop_selection_preview();
-                if settings_only {
+        let cameras = self.dialog_data.as_array().cloned().unwrap_or_default();
+        media_selector_window(ctx, "Seleccionar cámara", "camera-picker-dialog")
+            .order(egui::Order::Foreground).open(&mut open).show(ctx, |ui| {
+                ui.label("Selecciona una cámara para ver su vista previa.");
+                self.draw_media_source_choices(ui, state, "camera", &cameras, None);
+                if cameras.is_empty() { ui.label("No se encontraron cámaras disponibles."); }
+                if !self.dialog_error.is_empty() { ui.add(egui::Label::new(&self.dialog_error).wrap()); }
+                let (confirm, cancel) = media_selector_footer(ui, "Usar cámara seleccionada",
+                    cameras.iter().any(|camera| s(camera, "id") == self.prompt));
+                if confirm {
+                    self.stop_selection_preview();
                     self.media_settings["CameraId"] = Value::String(self.prompt.clone());
-                    self.send(
-                        "save-media-settings",
-                        "",
-                        self.media_settings.to_string(),
-                        "",
-                        "",
-                    );
+                    self.send("save-media-settings", "", self.media_settings.to_string(), "", "");
                     self.dialog = Some(Dialog::Media);
-                } else {
-                    self.send("start-camera", self.prompt.clone(), "", "", "");
+                }
+                if cancel {
+                    self.stop_selection_preview();
                     self.dialog = None;
                 }
-                done = true;
+            });
+        if !open { self.stop_selection_preview(); }
+        open
+    }
+
+    fn draw_call_source_picker(&mut self, ctx: &egui::Context, state: &AppSnapshot, kind: CallSourceKind) -> bool {
+        let Some(picker) = state.call_source_picker.as_ref().filter(|picker| {
+            picker.scope.kind == kind && self.call_picker_seen.as_ref() == Some(&picker.scope)
+        }) else { return false };
+        if self.call_picker_choice.is_none() { return false; }
+        let (title, id, instruction, confirm_text, action, empty) = match kind {
+            CallSourceKind::Camera => ("Seleccionar cámara", "camera-picker-dialog",
+                "Selecciona una cámara para ver su vista previa.",
+                "Encender la cámara seleccionada", "start-camera", "No se encontraron cámaras disponibles."),
+            CallSourceKind::Screen => ("Compartir pantalla", "share-source-selector",
+                "Elige la pantalla o ventana que quieres compartir.",
+                "Compartir la fuente seleccionada", "start-share", "No se encontraron pantallas ni ventanas disponibles."),
+        };
+        let mut open = true;
+        let mut confirmation = None;
+        let mut cancelled = false;
+        media_selector_window(ctx, title, id).order(egui::Order::Foreground).open(&mut open).show(ctx, |ui| {
+            let mut can_confirm = false;
+            match &picker.inventory {
+                CallSourceInventory::Loading => {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label("Buscando fuentes disponibles…");
+                    });
+                }
+                CallSourceInventory::Ready(sources) if sources.is_empty() => { ui.label(empty); }
+                CallSourceInventory::Ready(sources) => {
+                    ui.label(instruction);
+                    self.draw_media_source_choices(ui, state, kind.as_str(), sources, Some(picker));
+                    can_confirm = self.call_picker_choice.as_ref().is_some_and(|choice| {
+                        !choice.is_empty() && sources.iter().any(|source| s(source, "id") == choice.as_str())
+                    });
+                    if kind == CallSourceKind::Screen {
+                        ui.separator();
+                        ui.horizontal_wrapped(|ui| {
+                            egui::ComboBox::from_label("Resolución").selected_text(format!("{}p", self.share_height)).show_ui(ui, |ui| {
+                                for height in [480, 720, 1080, 1440] { ui.selectable_value(&mut self.share_height, height, format!("{height}p")); }
+                            });
+                            egui::ComboBox::from_label("Fotogramas").selected_text(format!("{} FPS", self.share_fps)).show_ui(ui, |ui| {
+                                for fps in [15, 30, 60] { ui.selectable_value(&mut self.share_fps, fps, format!("{fps} FPS")); }
+                            });
+                        });
+                        ui.checkbox(&mut self.share_audio, "Compartir audio");
+                        if self.share_audio { ui.checkbox(&mut self.share_loopback, "Incluir audio del sistema completo"); }
+                    }
+                }
+                CallSourceInventory::Denied => { ui.label("El sistema o el canal denegó el acceso a estas fuentes."); }
+                CallSourceInventory::Failed => { ui.label("No se pudo obtener la lista de fuentes. Cierra el selector y vuelve a abrirlo para reintentar."); }
             }
-            if cancel {
-                self.stop_selection_preview();
-                self.dialog = None;
-                done = true;
-            }
+            let (confirm, cancel) = media_selector_footer(ui, confirm_text, can_confirm);
+            cancelled = cancel || ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
+            if confirm && !cancelled { confirmation = self.call_picker_choice.clone(); }
         });
-        if !open {
-            self.stop_selection_preview();
+        if let Some(source) = confirmation {
+            let options = if kind == CallSourceKind::Screen {
+                serde_json::json!({"height":self.share_height,"fps":self.share_fps,"audio":self.share_audio,"loopback":self.share_loopback}).to_string()
+            } else { String::new() };
+            self.send_call_picker_action(action, &picker.scope, &source, options);
+            self.call_picker_choice = None;
             self.dialog = None;
-        }
-        if done {
-            return true;
+        } else if cancelled || !open {
+            self.cancel_call_picker(&picker.scope);
+            self.dialog = None;
         }
         open
     }
@@ -1987,13 +2068,12 @@ mod tests {
             for (pixels, scale) in [(egui::vec2(1360., 860.), 1.), (egui::vec2(2000., 1400.), 2.), (egui::vec2(700., 1100.), 1.5)] {
                 let (mut app, _, mut actions) = super::super::tests::harness();
                 let ctx = app.ctx.clone();ctx.set_pixels_per_point(scale);
-                app.dialog_data = serde_json::Value::Array((0..50).map(|index|serde_json::json!({
+                let sources = (0..50).map(|index|serde_json::json!({
                     "id":format!("source-{index}"),"name":format!("Fuente {index} · {}", "Un título de ventana muy largo que no debe invadir la vista previa ".repeat(4)),"type":"window"
-                })).collect());
-                app.prompt = "source-0".into();
+                })).collect();
                 let texture = ctx.load_texture("synthetic-portrait-selection",egui::ColorImage::filled([20,40],Color32::GREEN),egui::TextureOptions::NEAREST);
                 let texture_id = texture.id();app.video_textures.insert(99,texture);
-                let state = AppSnapshot { call_videos:vec![CallVideo {id:99,kind:kind.into(),source_id:"source-0".into(),preview:true,status:"ready".into(),..Default::default()}],..Default::default() };
+                let state = install_test_picker(&mut app, kind, sources);
                 let frame = |app:&mut NotDiscordUi|ctx.run(egui::RawInput {
                     screen_rect:Some(egui::Rect::from_min_size(egui::Pos2::ZERO,pixels/scale)),..Default::default()
                 },|ctx| {if kind=="screen" {app.draw_source_selector(ctx,&state);} else {app.draw_camera_selector(ctx,&state,false);} });
@@ -2020,14 +2100,12 @@ mod tests {
     fn a_visible_preview_does_not_intercept_selecting_another_source() {
         for kind in ["screen","camera"] {
             let (mut app, _, mut actions)=super::super::tests::harness();let ctx=app.ctx.clone();
-            app.dialog_data=serde_json::json!([
-                {"id":"source-0","name":"Fuente 0","type":"window"},
-                {"id":"source-1","name":"Fuente 1","type":"window"},
-                {"id":"source-2","name":"Fuente 2","type":"window"}
-            ]);app.prompt="source-0".into();
+            let sources = (0..3).map(|index|serde_json::json!({
+                "id":format!("source-{index}"),"name":format!("Fuente {index}"),"type":"window"
+            })).collect();
             let texture=ctx.load_texture("selected-preview-click-test",egui::ColorImage::filled([32,18],Color32::GREEN),egui::TextureOptions::NEAREST);
             app.video_textures.insert(99,texture);
-            let state=AppSnapshot {call_videos:vec![CallVideo{id:99,kind:kind.into(),source_id:"source-0".into(),preview:true,status:"ready".into(),..Default::default()}],..Default::default()};
+            let state = install_test_picker(&mut app, kind, sources);
             let frame=|app:&mut NotDiscordUi,events|ctx.run(egui::RawInput {screen_rect:Some(egui::Rect::from_min_size(egui::Pos2::ZERO,egui::vec2(1360.,860.))),events,..Default::default()},|ctx| {
                 if kind=="screen" {app.draw_source_selector(ctx,&state);} else {app.draw_camera_selector(ctx,&state,false);}
             });
@@ -2039,10 +2117,74 @@ mod tests {
             for pressed in [true,false] {
                 frame(&mut app,vec![egui::Event::PointerMoved(point),egui::Event::PointerButton {pos:point,button:egui::PointerButton::Primary,pressed,modifiers:egui::Modifiers::NONE}]);
             }
-            assert_eq!(app.prompt,"source-1");
+            assert_eq!(app.call_picker_choice.as_deref(),Some("source-1"));
             let action=actions.try_recv().expect("selection requests exactly its preview");
-            assert_eq!(action.kind,if kind=="screen" {"start-screen-preview"} else {"start-camera-preview"});
+            assert_eq!(action.kind,"call-source-preview");
             assert_eq!(action.id,"source-1");assert!(actions.try_recv().is_err());
+            let picker = state.call_source_picker.as_ref().unwrap();
+            assert_eq!(serde_json::from_str::<CallSourceScope>(&action.extra).unwrap(), picker.scope);
+            let output = frame(&mut app, vec![]);
+            let confirm = if kind=="screen" { "Compartir la fuente seleccionada" } else { "Encender la cámara seleccionada" };
+            let point = output.shapes.iter().find_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) if text.galley.job.text == confirm => Some(text.pos + text.galley.size()/2.),
+                _ => None,
+            }).expect("confirm button remains visible");
+            for pressed in [true, false] {
+                frame(&mut app, vec![egui::Event::PointerMoved(point), egui::Event::PointerButton {
+                    pos:point, button:egui::PointerButton::Primary, pressed, modifiers:egui::Modifiers::NONE,
+                }]);
+            }
+            let action = actions.try_recv().expect("confirmation sends exactly one capture command");
+            assert_eq!(action.kind, if kind=="screen" { "start-share" } else { "start-camera" });
+            assert_eq!(action.id, "source-1");
+            assert_eq!(serde_json::from_str::<CallSourceScope>(&action.extra).unwrap(), picker.scope);
+            assert!(actions.try_recv().is_err());
+        }
+    }
+    fn install_test_picker(app: &mut NotDiscordUi, kind: &str, sources: Vec<Value>) -> AppSnapshot {
+        let mut state = super::super::tests::call_picker_snapshot(
+            if kind == "screen" { CallSourceKind::Screen } else { CallSourceKind::Camera },
+            1, CallSourceInventory::Ready(sources.into()),
+        );
+        state.call_source_picker.as_mut().unwrap().preview_token = Some(2);
+        state.call_videos.push(CallVideo { id:99, kind:kind.into(), source_id:"source-0".into(),
+            preview:true, preview_token:Some(2), status:"ready".into(), ..Default::default() });
+        app.state = state.clone();
+        app.sync_call_source_picker();
+        app.call_picker_choice = Some("source-0".into());
+        state
+    }
+    #[test]
+    fn source_picker_statuses_can_be_cancelled_with_escape() {
+        for (inventory, expected) in [
+            (CallSourceInventory::Loading, "Buscando fuentes disponibles…"),
+            (CallSourceInventory::Ready(Default::default()), "No se encontraron pantallas ni ventanas disponibles."),
+            (CallSourceInventory::Denied, "El sistema o el canal denegó el acceso a estas fuentes."),
+            (CallSourceInventory::Failed, "No se pudo obtener la lista de fuentes."),
+        ] {
+            let (mut app, _, mut actions) = super::super::tests::harness();
+            let ctx = app.ctx.clone();
+            ctx.set_pixels_per_point(1.5);
+            let state = super::super::tests::call_picker_snapshot(CallSourceKind::Screen, 1, inventory);
+            app.state = state.clone();
+            app.sync_call_source_picker();
+            let frame = |app: &mut NotDiscordUi, events| ctx.run(egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(420., 320.))),
+                events, ..Default::default()
+            }, |ctx| { app.draw_source_selector(ctx, &state); });
+            for _ in 0..3 { frame(&mut app, vec![]); }
+            let output = frame(&mut app, vec![]);
+            assert!(output.shapes.iter().any(|shape| matches!(&shape.shape,
+                egui::Shape::Text(text) if text.galley.job.text.starts_with(expected))));
+            assert!(actions.try_recv().is_err());
+            frame(&mut app, vec![egui::Event::Key {
+                key: egui::Key::Escape, physical_key: None, pressed: true,
+                repeat: false, modifiers: egui::Modifiers::NONE,
+            }]);
+            let cancel = actions.try_recv().unwrap();
+            assert_eq!(cancel.kind, "call-source-cancel");
+            assert!(app.dialog.is_none());
+            assert!(actions.try_recv().is_err());
         }
     }
     #[test]
@@ -2063,7 +2205,7 @@ mod tests {
             (action.kind.as_str(), action.id.as_str()),
             ("start-screen-preview", "window-B")
         );
-        app.dialog = Some(Dialog::Sources);
+        app.dialog = Some(Dialog::Media);
         app.check_selection_preview_closed();
         assert!(actions.try_recv().is_err());
         app.dialog = None;

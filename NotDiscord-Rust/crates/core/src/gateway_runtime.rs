@@ -180,7 +180,7 @@ impl Budget {
     }
 }
 fn connection_event(phase: ConnectionPhase, wait: Duration, resumed: bool) -> GatewayEvent {
-    GatewayEvent::Connection(ConnectionChange {phase,wait,resumed})
+    GatewayEvent::Connection(ConnectionChange::new(phase, wait, resumed))
 }
 fn finish(envelope: Envelope, result: Result<(), ServiceError>) {
     if let Some(done) = envelope.done {
@@ -606,7 +606,9 @@ pub(super) async fn run(
         drain_disconnected_clears(&mut commands, &mut status, &mut activity, &mut presence_requested,&game_policy);
         // A positive power pause never opens a replacement while suspended.
         // Continue draining only local privacy clears and bounded deliveries.
-        while recovery.power.paused() {
+        let power_epoch = loop {
+            let (epoch, paused) = recovery.power.snapshot();
+            if !paused { break epoch; }
             let output=delivery.output.clone(); let deadline=delivery.deadline();
             let far=Instant::now()+Duration::from_secs(86_400);
             tokio::select! {biased;
@@ -618,8 +620,7 @@ pub(super) async fn run(
                 _=game_policy.changed.notified()=>{synchronize_game_policy(&mut activity,&mut presence_requested,&game_policy);},
                 _=recovery.power.resumed()=>{},
             }
-        }
-        let power_epoch=recovery.power.epoch();
+        };
         if !delivery.push(GatewayEvent::Status("Conectando".into()), &safety)
             || !delivery.push(connection_event(if recovering {ConnectionPhase::Recovering} else {ConnectionPhase::Connecting},Duration::ZERO,false), &safety)
         {
@@ -801,6 +802,11 @@ pub(super) async fn run(
                 safety.block(SafetyState::AuthenticationRequired);
                 exit_reason=GatewayExitReason::Authentication;
             }
+            Some(Ok(Err(tokio_tungstenite::tungstenite::Error::Http(response)))) => {
+                cooldown = crate::rate_limits::retry_after(response.headers()).unwrap_or_default();
+                if response.status().as_u16() == 429 { cooldown = cooldown.max(policy.rate_cooldown); }
+                exit_reason = GatewayExitReason::ConnectFailed;
+            }
             Some(Err(_))=>{exit_reason=GatewayExitReason::ConnectTimeout;}
             Some(Ok(Err(_)))=>{exit_reason=GatewayExitReason::ConnectFailed;}
             None=>{if exit_reason==GatewayExitReason::Unknown {exit_reason=GatewayExitReason::PowerChanged;}}
@@ -825,7 +831,11 @@ pub(super) async fn run(
         let mut until = Instant::now()
             + policy.backoff.mul_f64(2.)
             + policy.backoff.mul_f64(rand::random::<f64>());
-        until = until.max(Instant::now() + cooldown);
+        let Some(protocol_until) = Instant::now().checked_add(cooldown) else {
+            safety.block(SafetyState::SynchronizationRequired);
+            break;
+        };
+        until = until.max(protocol_until);
         until = until.max(Instant::now() + recovery.budget.wait(Instant::now()));
         if session_id.is_none()
             && let Some(at) = identify_window.until(policy.identify_gap)
@@ -842,23 +852,57 @@ pub(super) async fn run(
         } else {
             "Esperando límite del Gateway"
         };
-        let phase = if stopped {ConnectionPhase::Cooldown} else {ConnectionPhase::Recovering};
-        if !delivery.push(GatewayEvent::Status(label.into()), &safety)
-            || !delivery.push(connection_event(phase,until.saturating_duration_since(Instant::now()),false), &safety)
-        {
+        recovery.set_not_before(until);
+        if !stopped && (!delivery.push(GatewayEvent::Status(label.into()), &safety)
+            || !delivery.push(connection_event(ConnectionPhase::Recovering,until.saturating_duration_since(Instant::now()),false), &safety)) {
             break;
         }
         let mut offered = false;
+        let mut announced_wait = None;
+        let mut parked_epoch = recovery.power.epoch();
         loop {
-            let waiting = Instant::now() < until;
-            if !waiting && !stopped {
+            let now = Instant::now();
+            let (epoch, paused) = recovery.power.snapshot();
+            if epoch != parked_epoch {
+                parked_epoch = epoch;
+                offered = false;
+                recovery.offer(None);
+            }
+            let retry_at = if !stopped {
+                Some(until)
+            } else if paused {
+                None
+            } else {
+                recovery.budget.manual_gateway_at(until)
+            };
+            let waiting = retry_at.is_none_or(|at| at > now);
+            if !stopped && !waiting {
                 break;
             }
-            if !waiting && !offered {
+            if stopped && waiting && announced_wait != Some(retry_at) {
+                announced_wait = Some(retry_at);
+                offered = false;
+                recovery.offer(None);
+                let status = if paused {
+                    "Conexión en pausa"
+                } else if retry_at.is_none() {
+                    "Esperando el cierre de la recuperación multimedia"
+                } else {
+                    label
+                };
+                let wait = retry_at.map_or(Duration::ZERO, |at| at.saturating_duration_since(now));
+                if !delivery.push(GatewayEvent::Status(status.into()), &safety)
+                    || !delivery.push(connection_event(ConnectionPhase::Cooldown, wait, false), &safety)
+                {
+                    break 'connections;
+                }
+            } else if stopped && !waiting && !offered {
+                announced_wait = None;
                 offered = true;
-                // Discard clicks made before the single attempt could be offered.
-                recovery.arm();
-                if !delivery.push(connection_event(ConnectionPhase::RetryAvailable,Duration::ZERO,false), &safety) {
+                let change = ConnectionChange::retry_available();
+                recovery.offer(change.offer);
+                if !delivery.push(GatewayEvent::Status(label.into()), &safety)
+                    || !delivery.push(GatewayEvent::Connection(change), &safety) {
                     break 'connections;
                 }
             }
@@ -874,14 +918,27 @@ pub(super) async fn run(
                 _=game_policy.changed.notified()=>{synchronize_game_policy(&mut activity,&mut presence_requested,&game_policy);},
                 envelope=commands.recv()=>match envelope {Some(envelope)=>disconnected_command(envelope,&mut status,&mut activity,&mut presence_requested,&game_policy),None=>break 'connections},
                 _=recovery.wait(),if offered=>{
-                    if let Some(attempt)=recovery.budget.manual_gateway(Instant::now()) {
-                        gateway_attempt=Some(attempt);break;
+                    if recovery.power.snapshot() == (parked_epoch, false)
+                        && let Some(attempt)=recovery.budget.manual_gateway(Instant::now()) {
+                        gateway_attempt=Some(attempt);
+                        if !delivery.push(connection_event(ConnectionPhase::Recovering, Duration::ZERO, false), &safety) {
+                            break 'connections;
+                        }
+                        break;
                     }
+                    // Admission changed while the offer was visible. This
+                    // click is consumed; re-evaluate before making a new one.
+                    offered=false;
+                    announced_wait=None;
                 },
-                _=sleep_until(until),if waiting=>{},
+                _=recovery.budget.changed(),if stopped=>{},
+                _=recovery.power.changed(parked_epoch),if stopped && !paused=>{},
+                _=recovery.power.resumed(),if stopped && paused=>{},
+                _=sleep_until(retry_at.unwrap_or(far)),if waiting && retry_at.is_some()=>{},
             }
         }
     }
+    recovery.offer(None);
     ready.store(false, Ordering::Release);
     if safety.state() != SafetyState::Allowed {
         let _ = events.try_send(GatewayEvent::Safety(safety.state()));

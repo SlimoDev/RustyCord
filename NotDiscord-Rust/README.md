@@ -1,6 +1,8 @@
-# NotDiscord Rust 0.13.0
+# NotDiscord Rust 0.14.0
 
 Versión principal para Windows en Rust, rama `NotDiscord`. NotDiscord+ conserva su versión anterior en `codex/notdiscord-plus`; esta entrega no actualiza su rama ni su paquete.
+
+0.14.0 corrige el reintento de conexión, el reingreso a una llamada detenida, la carga de chats durante la recuperación y la selección de cámara o pantalla. Al abrir un privado desde una llamada de servidor, el historial puede cargarse en cuanto vuelve la conexión, aunque la llamada siga en otro canal. El [plan y sus pruebas](docs/plan-reconexion-llamadas-chats-2026-12-02.md) documentan los escenarios reproducidos. La causa de los cortes físicos descritos después de unos quince minutos sigue abierta.
 
 0.13.0 es una actualización **Mediana publicada** de estabilidad y modularización: clasificación común de timeouts de voz, contexto de callbacks, IPC fuera del actor, eventos y recursos acotados y superficies de UI compartidas. Pasaron 1.021 pruebas del workspace, 61 del addon diagnóstico (solapadas con media), ambos probes N-API con fakes, build/check release y siete comprobaciones IPC. El [instalador Windows x64](https://github.com/SlimoDev/RustyCord/releases/download/NotDiscord-v0.13.0/NotDiscord-Setup-0.13.0.exe) se verificó en GitHub por tamaño y SHA-256, sin ejecutarlo. La [nota 0.13.0](docs/modularizacion-llamadas-0.13.0.md), el [informe T0](evidence/t0-review-0.13.0.json) y el [acta de publicación](evidence/publication-0.13.0.json) distinguen evidencia y límites. C5 y la causa de los cortes reales desde unos quince minutos siguen abiertos. El manifiesto anuncia el asset después de verificarlo; la compilación y Setup conservan `release: null`.
 

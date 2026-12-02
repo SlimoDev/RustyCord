@@ -6,6 +6,8 @@ use notdiscord_core::diagnostics::{
     self as diagnostics, Code, Component, Phase as DiagnosticPhase,
 };
 use notdiscord_core::gateway::RecoveryPermit;
+use notdiscord_core::models::VoiceRejoinState;
+use tokio::time::Instant;
 
 const WAIT_LIMIT: Duration = Duration::from_secs(90);
 const ATTEMPT_LIMIT: Duration = Duration::from_secs(45);
@@ -19,6 +21,7 @@ enum Mode {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::controller::loopback_http::LoopbackHttp;
     use notdiscord_core::safety::SafetyGate;
 
     fn fixture() -> (
@@ -27,7 +30,15 @@ mod tests {
         mpsc::Receiver<Value>,
         tokio::task::JoinHandle<()>,
     ) {
-        let (mut c, _) = Controller::test_fixture();
+        let (c, _) = Controller::test_fixture();
+        initialize_fixture(c)
+    }
+    fn initialize_fixture(mut c: Controller) -> (
+        Controller,
+        Arc<Mutex<Vec<String>>>,
+        mpsc::Receiver<Value>,
+        tokio::task::JoinHandle<()>,
+    ) {
         let (gateway, wire, task) = GatewayHandle::offline_recorder(SafetyGate::default());
         c.gateway = Some(gateway);
         c.state.current_user = Some(Person {
@@ -70,6 +81,315 @@ mod tests {
         for _ in 0..12 {
             c.tick_voice_recovery().await.unwrap();
             tokio::task::yield_now().await;
+        }
+    }
+    fn failed_resume() -> Value {
+        json!({"event":"voiceState","mediaSession":10,"transportGeneration":1,
+            "state":"error","closeCode":4009,"recoveryClass":"session-invalid",
+            "reason":{"code":"VOICE_SOCKET_CLOSED"}})
+    }
+    fn retry_action(c: &Controller) -> UiAction {
+        let mut action = UiAction::id("retry-voice", &c.state.call_channel_id);
+        action.extra = c.voice_attempt.to_string();
+        action.channel_id = c.generation.to_string();
+        action
+    }
+    async fn next_reply(replies: &mut mpsc::UnboundedReceiver<Completed>) -> Completed {
+        tokio::time::timeout(Duration::from_secs(2), replies.recv())
+            .await.expect("Synthetic actor completion timed out").unwrap()
+    }
+    async fn wire_frame(wire: &mut mpsc::Receiver<Value>) -> Value {
+        tokio::time::timeout(Duration::from_secs(2), wire.recv())
+            .await.expect("Synthetic Gateway write timed out").unwrap()
+    }
+    async fn apply_reply(c: &mut Controller, replies: &mut mpsc::UnboundedReceiver<Completed>, kind: &str) {
+        let done = next_reply(replies).await;
+        assert_eq!(done.action.kind, kind);
+        assert!(c.accepts(&done));
+        c.complete(done.action, done.result.unwrap()).await.unwrap();
+    }
+    #[tokio::test(start_paused = true)]
+    async fn plan_dic02_same_call_rejoins_once_after_real_close_and_membership_confirmation() {
+        for kind in ["dm", "group", "guild"] {
+            let (c, _, mut replies) = Controller::test_fixture_with_replies();
+            let (mut c, old_calls, mut wire, owner) = initialize_fixture(c);
+            let guild = if kind == "guild" { "50" } else { "" };
+            c.state.selected_channel_id = "3".into();
+            c.state.view = "chat".into();
+            c.state.call_channel_name = "Synthetic call".into();
+            c.state.direct_messages.push(NavItem { id:"3".into(), kind:"dm".into(), ..Default::default() });
+            c.api = Some(Api::new("synthetic-rejoin-credential".into()).unwrap());
+            let voice_access = json!({
+                "guild":{"id":"50","roles":[{"id":"50","permissions":"3146752"}]},
+                "member":{"user":{"id":"1"},"roles":[]},
+                "channel":{"guild_id":"50","id":"2","type":2}
+            });
+            if guild.is_empty() {
+                c.state.direct_messages.push(NavItem { id:"2".into(), kind:kind.into(), ..Default::default() });
+            } else {
+                c.voice_guild = guild.into();
+                c.voice_lifecycle.active_channel = voice_access["channel"].clone();
+                c.voice_lifecycle.active_acl = Some(GuildAccess::from_values(
+                    &voice_access["guild"], &voice_access["member"], "1",
+                ));
+                c.voice_lifecycle.active_acl_scope = Some(VoicePermissionScope {
+                    account:"1".into(), guild:guild.into(), channel:"2".into(), attempt:7,
+                });
+            }
+            c.state.self_mute = true;
+            c.state.self_deaf = true;
+            c.state.camera_enabled = true;
+            c.voice_lifecycle.selected_camera = "old-camera".into();
+            c.state.screen_sharing = true;
+            c.voice_lifecycle.selected_share = Some(UiAction::id("start-share", "old-screen"));
+            let old_epoch = c.voice_lifecycle.media_epoch;
+            let owner_closed = c.media.as_mut().unwrap().fake_close_confirmation();
+
+            c.media_event(interrupted()).await.unwrap();
+            pump(&mut c).await;
+            c.media_event(failed_resume()).await.unwrap();
+            pump(&mut c).await;
+            assert_eq!(c.state.voice_rejoin, VoiceRejoinState::Closing);
+            assert!(c.act(retry_action(&c)).await.is_err());
+            assert!(c.gateway.as_ref().unwrap().try_view_recovery().is_none());
+            assert!(wire.try_recv().is_err());
+
+            owner_closed.send(Some(Ok(()))).unwrap();
+            pump(&mut c).await;
+            assert!(c.media.is_none() && c.voice_lifecycle.native_voice.is_none());
+            assert_eq!(c.state.voice_rejoin, VoiceRejoinState::Cooldown);
+            assert!(c.act(retry_action(&c)).await.is_err());
+            tokio::time::advance(Duration::from_secs(30)).await;
+            pump(&mut c).await;
+            assert_eq!(c.state.voice_rejoin, VoiceRejoinState::Ready);
+            assert!(wire.try_recv().is_err(), "cooldown cannot start another opening");
+            let observed_leave = kind == "group";
+            let left = json!({"guild_id":guild,"user_id":"1","channel_id":null});
+            if observed_leave {
+                c.voice_call_dispatch("CALL_UPDATE", &json!({"channel_id":"2","voice_states":[{"user_id":"4"}]})).await.unwrap();
+            }
+            c.voice_lifecycle.preflight_fixture = Some(("2".into(), json!({
+                "ringable":true, "recipients":[{"id":"4","username":"Synthetic peer"}], "voiceAccess":voice_access
+            })));
+            let action = retry_action(&c);
+            for _ in 0..10 { c.act(action.clone()).await.unwrap(); }
+            if !observed_leave {
+                let release = wire_frame(&mut wire).await;
+                assert_eq!(release["op"], 4);
+                assert!(release["d"]["channel_id"].is_null());
+                apply_reply(&mut c,&mut replies,"__voice-leave").await;
+                assert!(c.voice_lifecycle.switching.is_some());
+                assert_eq!(c.state.voice_rejoin, VoiceRejoinState::Leaving);
+                assert!(wire.try_recv().is_err());
+                c.voice_dispatch("VOICE_STATE_UPDATE", &left).await.unwrap();
+            }
+            let (new_host, new_calls) = MediaBridge::fake(|command, _| match command {
+                "connectVoice" => Ok(json!({"session":11,"state":"connecting"})),
+                other => panic!("Unexpected capture, ring or engine command: {other}"),
+            });
+            c.media = Some(new_host);
+            c.voice_lifecycle.media_epoch += 1;
+            apply_reply(&mut c,&mut replies,"__voice-preflight").await;
+            let join = wire_frame(&mut wire).await;
+            assert_eq!(join["op"], 4);
+            assert_eq!(join["d"]["channel_id"], "2");
+            assert_eq!(join["d"]["self_video"], false);
+            assert_eq!(join["d"]["self_mute"], true);
+            assert_eq!(join["d"]["self_deaf"], true);
+            apply_reply(&mut c,&mut replies,"__voice-requested").await;
+            assert!(c.voice_lifecycle.pending_ring.is_empty());
+            assert_eq!(c.state.selected_channel_id, "3");
+            assert_eq!(c.state.view, "chat");
+            assert_eq!(c.voice_guild, guild);
+            assert!(c.voice_lifecycle.selected_camera.is_empty());
+            assert!(c.voice_lifecycle.selected_share.is_none());
+            let mut stale = UiAction::new("__media");
+            stale.extra = old_epoch.to_string();
+            c.complete(stale.clone(), connected(1, 10)).await.unwrap();
+            assert!(!c.state.voice_connected);
+            c.voice_dispatch("VOICE_STATE_UPDATE", &json!({"guild_id":guild,"user_id":"1","channel_id":"2","session_id":"fresh"})).await.unwrap();
+            c.voice_dispatch("VOICE_SERVER_UPDATE", &json!({"guild_id":guild,"channel_id":"2","endpoint":"new.invalid","token":"synthetic-voice"})).await.unwrap();
+            apply_reply(&mut c,&mut replies,"__voice-requested").await;
+            c.media_event(connected(0,11)).await.unwrap();
+            c.complete(stale, json!({"event":"fatal"})).await.unwrap();
+            assert!(c.state.voice_connected && c.state.voice_encryption_ready);
+            assert!(!c.state.camera_enabled && !c.state.screen_sharing);
+            assert_eq!(*new_calls.lock().unwrap(), ["connectVoice"]);
+            assert_eq!(*old_calls.lock().unwrap(), ["resumeVoice"]);
+            assert!(wire.try_recv().is_err());
+            c.stop_voice().await;
+            assert!(wire_frame(&mut wire).await["d"]["channel_id"].is_null());
+            apply_reply(&mut c,&mut replies,"__voice-leave").await;
+            c.voice_dispatch("VOICE_STATE_UPDATE", &left).await.unwrap();
+            assert!(c.media.is_none() && c.voice_lifecycle.leaving.is_none());
+            c.gateway.as_ref().unwrap().stop();
+            owner.await.unwrap();
+        }
+    }
+    #[tokio::test(start_paused = true)]
+    async fn plan_dic02_permission_change_during_rejoin_blocks_the_stale_preflight() {
+        let (c, _, mut replies) = Controller::test_fixture_with_replies();
+        let (mut c, _, mut wire, owner) = initialize_fixture(c);
+        c.api = Some(Api::new("synthetic-rejoin-permission".into()).unwrap());
+        c.voice_channel.clear();
+        c.media.take().unwrap().close();
+        c.state.voice_connected = false;
+        c.state.voice_encryption_ready = false;
+        c.voice_lifecycle.rejoin = Some(VoiceRejoin {
+            channel:"2".into(), guild:"50".into(), name:"Synthetic voice".into(),
+        });
+        c.voice_lifecycle.preflight_fixture = Some(("2".into(), json!({"voiceAccess":{
+            "guild":{"id":"50","roles":[{"id":"50","permissions":"3146752"}]},
+            "member":{"user":{"id":"1"},"roles":[]},
+            "channel":{"guild_id":"50","id":"2","type":2}
+        }})));
+        c.refresh_call();
+        c.act(retry_action(&c)).await.unwrap();
+        c.dispatch("CHANNEL_UPDATE", json!({"guild_id":"50","id":"2","type":2,
+            "permission_overwrites":[{"id":"50","type":0,"allow":"0","deny":"1048576"}]}))
+            .await.unwrap();
+        let done = next_reply(&mut replies).await;
+        assert_eq!(done.action.kind, "__voice-preflight");
+        assert!(c.complete(done.action, done.result.unwrap()).await.is_err());
+        assert!(c.voice_channel.is_empty() && c.media.is_none() && c.voice_lifecycle.opening.is_none());
+        assert!(!c.voice_lifecycle.request_pending);
+        assert_eq!(c.state.voice_rejoin, VoiceRejoinState::Ready);
+        assert!(c.state.voice_error.contains("permisos"));
+        assert!(wire.try_recv().is_err());
+        c.act(UiAction::new("disconnect-voice")).await.unwrap();
+        assert_eq!(c.state.voice_rejoin, VoiceRejoinState::Inactive);
+        c.gateway.as_ref().unwrap().stop();
+        owner.await.unwrap();
+    }
+    #[tokio::test]
+    async fn plan_dic02_rejoin_reads_current_server_permissions_sequentially_and_stops_at_revocation() {
+        for outcome in ["revoked", "abandoned", "rate-limited", "joined"] {
+            let mut http = LoopbackHttp::start().await;
+            let (c, _, mut replies) = Controller::test_fixture_with_replies();
+            let (mut c, _, mut wire, owner) = initialize_fixture(c);
+            c.api = Some(Api::offline_loopback(http.addr()).unwrap());
+            c.state.selected_channel_id = "3".into();
+            c.state.view = "chat".into();
+            c.voice_channel.clear();
+            c.media.take().unwrap().close();
+            c.state.voice_connected = false;
+            c.state.voice_encryption_ready = false;
+            c.voice_lifecycle.rejoin = Some(VoiceRejoin {
+                channel:"2".into(), guild:"50".into(), name:"Synthetic voice".into(),
+            });
+            c.refresh_call();
+            c.act(retry_action(&c)).await.unwrap();
+            let channel = http.next().await;
+            assert_eq!(channel.path, "/api/v9/channels/2");
+            assert!(http.try_next().is_none());
+            channel.reply(200, json!({"guild_id":"50","id":"2","type":2}));
+            let guild = http.next().await;
+            assert_eq!(guild.path, "/api/v9/guilds/50");
+            assert!(http.try_next().is_none());
+            match outcome {
+                "revoked" => c.dispatch("GUILD_MEMBER_UPDATE", json!({
+                    "guild_id":"50","user":{"id":"1"},"roles":[]
+                })).await.unwrap(),
+                "abandoned" => c.act(UiAction::new("disconnect-voice")).await.unwrap(),
+                _ => {}
+            }
+            if outcome == "rate-limited" {
+                guild.reply_after(429, json!({"retry_after":1,"global":false}), 1);
+            } else {
+                guild.reply(200, json!({"id":"50","roles":[{"id":"50","permissions":"3146752"}]}));
+            }
+            if outcome == "joined" {
+                let membership = http.next().await;
+                assert_eq!(membership.path, "/api/v9/guilds/50/members/1");
+                membership.reply(200, json!({"user":{"id":"1"},"roles":[]}));
+                c.media = Some(MediaBridge::fake(|_, _| panic!("Unexpected media command before voice credentials")).0);
+                apply_reply(&mut c, &mut replies, "__voice-preflight").await;
+                assert_eq!(wire_frame(&mut wire).await["d"]["channel_id"], "2");
+                apply_reply(&mut c, &mut replies, "__voice-requested").await;
+                c.stop_voice().await;
+                assert!(wire_frame(&mut wire).await["d"]["channel_id"].is_null());
+                apply_reply(&mut c, &mut replies, "__voice-leave").await;
+                c.voice_dispatch("VOICE_STATE_UPDATE", &json!({"user_id":"1","guild_id":"50","channel_id":null})).await.unwrap();
+            } else {
+                let done = next_reply(&mut replies).await;
+                assert_eq!(done.action.kind, "__voice-preflight");
+                assert!(c.accepts(&done));
+                let result = c.complete(done.action, done.result.unwrap()).await;
+                assert_eq!(result.is_ok(), outcome == "abandoned", "{outcome}: {result:?}");
+                assert!(c.voice_channel.is_empty() && c.media.is_none() && c.voice_lifecycle.opening.is_none());
+            }
+            assert!(http.try_next().is_none() && wire.try_recv().is_err());
+            assert_eq!(c.state.selected_channel_id, "3");
+            assert_eq!(c.state.view, "chat");
+            c.gateway.as_ref().unwrap().stop();
+            owner.await.unwrap();
+        }
+    }
+    #[tokio::test(start_paused = true)]
+    async fn plan_dic02_abandon_during_leave_never_starts_a_join_when_the_ack_arrives() {
+        let (c, _, mut replies) = Controller::test_fixture_with_replies();
+        let (mut c, calls, mut wire, owner) = initialize_fixture(c);
+        c.api = Some(Api::new("synthetic-rejoin-abandon".into()).unwrap());
+        c.state.direct_messages.push(NavItem { id:"2".into(), kind:"group".into(), ..Default::default() });
+        c.media_event(interrupted()).await.unwrap();
+        pump(&mut c).await;
+        c.media_event(failed_resume()).await.unwrap();
+        pump(&mut c).await;
+        tokio::time::advance(Duration::from_secs(30)).await;
+        pump(&mut c).await;
+        c.act(retry_action(&c)).await.unwrap();
+        assert!(wire_frame(&mut wire).await["d"]["channel_id"].is_null());
+        c.act(UiAction::new("disconnect-voice")).await.unwrap();
+        assert_eq!(c.state.voice_rejoin, VoiceRejoinState::Inactive);
+        assert!(c.voice_lifecycle.leaving.is_some());
+        c.voice_dispatch("VOICE_STATE_UPDATE", &json!({"user_id":"1","channel_id":null})).await.unwrap();
+        apply_reply(&mut c,&mut replies,"__voice-leave").await;
+        assert!(c.voice_lifecycle.leaving.is_none() && c.voice_lifecycle.switching.is_none());
+        assert!(c.voice_lifecycle.rejoin.is_none() && !c.voice_lifecycle.request_pending);
+        assert!(wire.try_recv().is_err());
+        assert_eq!(*calls.lock().unwrap(), ["resumeVoice"]);
+        c.gateway.as_ref().unwrap().stop();
+        owner.await.unwrap();
+    }
+    #[tokio::test(start_paused = true)]
+    async fn plan_dic02_long_running_control_and_heartbeat_timeout_keep_one_attempt() {
+        for elapsed in [14 * 60 + 50, 16 * 60] {
+            for source in ["none", "camera", "screen"] {
+                let (mut c, calls, mut wire, owner) = fixture();
+                c.state.camera_enabled = source == "camera";
+                c.state.screen_sharing = source == "screen";
+                if c.state.camera_enabled { c.voice_lifecycle.selected_camera = "synthetic-camera".into(); }
+                if c.state.screen_sharing { c.voice_lifecycle.selected_share = Some(UiAction::id("start-share", "synthetic-screen")); }
+                let started = c.state.call_started_at;
+                tokio::time::advance(Duration::from_secs(elapsed)).await;
+                pump(&mut c).await;
+                assert!(c.state.voice_connected && c.state.voice_encryption_ready);
+                assert_eq!(c.state.call_started_at, started);
+                assert_eq!(c.state.camera_enabled, source == "camera");
+                assert_eq!(c.state.screen_sharing, source == "screen");
+                assert!(calls.lock().unwrap().is_empty() && wire.try_recv().is_err());
+
+                let mut lost = interrupted();
+                lost["reason"]["code"] = json!("VOICE_HEARTBEAT_TIMEOUT");
+                c.media_event(lost).await.unwrap();
+                pump(&mut c).await;
+                assert!(!c.state.voice_encryption_ready);
+                let current = c.voice_lifecycle.transport_recovery.as_ref().unwrap();
+                assert_eq!(current.phase, Phase::Resuming);
+                assert!(current.permit.is_some());
+                tokio::time::advance(ATTEMPT_LIMIT).await;
+                pump(&mut c).await;
+                c.media_event(connected(1, 10)).await.unwrap();
+                pump(&mut c).await;
+                assert_eq!(c.state.voice_rejoin, VoiceRejoinState::Cooldown);
+                assert!(!c.state.voice_connected && !c.state.voice_encryption_ready);
+                assert!(!c.state.camera_enabled && !c.state.screen_sharing);
+                assert!(c.media.is_none());
+                assert_eq!(*calls.lock().unwrap(), ["resumeVoice"]);
+                assert!(wire.try_recv().is_err());
+                c.gateway.as_ref().unwrap().stop();
+                owner.await.unwrap();
+            }
         }
     }
     #[tokio::test]
@@ -167,11 +487,9 @@ mod tests {
                 .iter()
                 .any(|command| command == "resumeVoice")
         );
-        c.connection_changed(notdiscord_core::gateway::ConnectionChange {
-            phase: ConnectionPhase::Synchronized,
-            wait: Duration::ZERO,
-            resumed: true,
-        });
+        c.connection_changed(notdiscord_core::gateway::ConnectionChange::new(
+            ConnectionPhase::Synchronized, Duration::ZERO, true,
+        ));
         pump(&mut c).await;
         c.observe_voice_power(PowerEvent::Resume {
             episode: 1,
@@ -227,11 +545,9 @@ mod tests {
         old["resumeEligible"] = json!(false);
         assert!(c.stale_voice_transport_event(&old));
         c.media_event(old).await.unwrap();
-        c.connection_changed(notdiscord_core::gateway::ConnectionChange {
-            phase: ConnectionPhase::Synchronized,
-            wait: Duration::ZERO,
-            resumed: true,
-        });
+        c.connection_changed(notdiscord_core::gateway::ConnectionChange::new(
+            ConnectionPhase::Synchronized, Duration::ZERO, true,
+        ));
         pump(&mut c).await;
         assert_eq!(*calls.lock().unwrap(), ["disconnect"]);
         let state = wire.try_recv().unwrap();
@@ -385,6 +701,7 @@ pub(super) struct VoiceRecovery {
     expected_generation: Option<u64>,
     mode: Mode,
     phase: Phase,
+    membership_gone: bool,
     fresh_closed: bool,
     eligible: bool,
     power_episode: Option<u64>,
@@ -504,6 +821,7 @@ impl Controller {
             expected_generation: None,
             mode,
             phase: Phase::Waiting,
+            membership_gone: false,
             fresh_closed: false,
             eligible: false,
             power_episode: None,
@@ -530,6 +848,7 @@ impl Controller {
         true
     }
     fn quiesce_transport_presentation(&mut self) {
+        self.close_call_source_picker();
         self.state.voice_connected = false;
         self.state.voice_encryption_ready = false;
         self.state.voice_connecting = true;
@@ -742,7 +1061,7 @@ impl Controller {
         let Some(recovery) = self.voice_lifecycle.transport_recovery.as_mut() else {
             return;
         };
-        if matches!(recovery.phase, Phase::Stopped | Phase::Retiring) {
+        if matches!(recovery.phase, Phase::Stopping | Phase::Stopped | Phase::Retiring) {
             return;
         }
         recovery.phase = Phase::Stopping;
@@ -750,6 +1069,11 @@ impl Controller {
         recovery.eligible = false;
         recovery.reason = format!("{} {}", recovery.reason, message);
         recovery.close_process();
+        self.voice_lifecycle.rejoin = Some(VoiceRejoin {
+            channel: self.voice_channel.clone(),
+            guild: self.voice_guild.clone(),
+            name: self.state.call_channel_name.clone(),
+        });
         self.state.voice_connected = false;
         self.state.voice_encryption_ready = false;
         self.state.voice_connecting = false;
@@ -757,6 +1081,8 @@ impl Controller {
         self.state.screen_preparing = false;
         self.state.call_status_label = "Recuperación de voz detenida".into();
         let reason = parsing::limited(&recovery.reason, 256);
+        self.cancel_screen_recovery();
+        self.close_receiver();
         self.report_voice_error(&reason);
         self.sync_transport_gate();
         self.refresh_call();
@@ -765,11 +1091,53 @@ impl Controller {
     /// The permit stays owned until complete_voice_transport_close(true).
     pub(in crate::controller) fn cancel_voice_transport_recovery(&mut self) {
         if let Some(recovery) = self.voice_lifecycle.transport_recovery.as_mut() {
+            if recovery.phase == Phase::Stopped {
+                self.voice_lifecycle.transport_recovery = None;
+                return;
+            }
             recovery.phase = Phase::Retiring;
             recovery.ready = None;
             recovery.eligible = false;
             recovery.close_process();
         }
+    }
+    pub(super) fn voice_membership_gone(&self) -> bool {
+        self.voice_lifecycle.transport_recovery.as_ref()
+            .is_some_and(|recovery| recovery.membership_gone)
+    }
+    pub(super) fn record_stopped_voice_membership(&mut self, gone: bool) -> bool {
+        let Some(recovery) = self.voice_lifecycle.transport_recovery.as_mut()
+            .filter(|recovery| matches!(recovery.phase, Phase::Stopping | Phase::Stopped))
+        else {
+            return false;
+        };
+        recovery.membership_gone = gone;
+        true
+    }
+    pub(super) fn voice_rejoin_state(&self) -> VoiceRejoinState {
+        if self.voice_lifecycle.rejoin.is_none() || self.voice_lifecycle.request_pending {
+            return VoiceRejoinState::Inactive;
+        }
+        if self.voice_lifecycle.transport_recovery.as_ref().is_some_and(|recovery|
+            recovery.phase == Phase::Stopping)
+            || self.voice_lifecycle.closing_host.is_some()
+            || self.voice_lifecycle.receiver_closing.is_some()
+        {
+            return VoiceRejoinState::Closing;
+        }
+        if self.voice_lifecycle.leaving.is_some() {
+            return VoiceRejoinState::Leaving;
+        }
+        let Some(gateway) = self.gateway.as_ref().filter(|gateway| gateway.is_ready()) else {
+            return VoiceRejoinState::WaitingForGateway;
+        };
+        if self.transport_suspended() {
+            return VoiceRejoinState::WaitingForGateway;
+        }
+        if !gateway.recovery_wait().is_zero() || self.sends.retry_in_flight() {
+            return VoiceRejoinState::Cooldown;
+        }
+        VoiceRejoinState::Ready
     }
     pub(in crate::controller) fn complete_voice_transport_close(&mut self, closed: bool) {
         if !closed {
@@ -884,6 +1252,7 @@ impl Controller {
                 if let Some(gateway) = &self.gateway {
                     gateway.resume_after_power();
                 }
+                self.sync_transport_gate();
                 let Some(recovery) = self.voice_lifecycle.transport_recovery.as_mut() else {
                     return;
                 };
@@ -917,6 +1286,11 @@ impl Controller {
         }
     }
     pub(in crate::controller) async fn tick_voice_recovery(&mut self) -> Result<(), String> {
+        let rejoin = self.voice_rejoin_state();
+        if self.state.voice_rejoin != rejoin {
+            self.state.voice_rejoin = rejoin;
+            self.publish();
+        }
         if self
             .voice_lifecycle
             .transport_recovery
@@ -1029,10 +1403,19 @@ impl Controller {
                     }
                     recovery.finish_permit(false);
                     recovery.phase = Phase::Stopped;
+                    if self.media.as_ref().is_some_and(|media| media.same_instance(&recovery.media)) {
+                        self.media = None;
+                        self.voice_lifecycle.media_epoch = self.voice_lifecycle.media_epoch.wrapping_add(1);
+                    }
                     self.voice_started = false;
                     self.voice_lifecycle.native_voice = None;
                     self.voice_lifecycle.native_share = None;
                     self.voice_lifecycle.join_wait = None;
+                    self.voice_lifecycle.pending_ring.clear();
+                    self.voice_lifecycle.selected_camera.clear();
+                    self.voice_lifecycle.selected_share = None;
+                    self.voice_lifecycle.pending_camera = None;
+                    self.voice_lifecycle.pending_share = None;
                     self.state.voice_connecting = false;
                     self.sync_transport_gate();
                     self.refresh_call();
@@ -1179,7 +1562,7 @@ impl Controller {
             && self.voice_lifecycle.selected_camera == recovery.restore_camera
         {
             self.voice_lifecycle.pending_camera =
-                Some((recovery.restore_camera.clone(), Instant::now()));
+                Some((recovery.restore_camera.clone(), std::time::Instant::now()));
         }
         if let Some(action) = recovery.restore_share.take()
             && self
@@ -1188,7 +1571,7 @@ impl Controller {
                 .as_ref()
                 .is_some_and(|current| current.id == action.id && current.text == action.text)
         {
-            self.voice_lifecycle.pending_share = Some((action, Instant::now()));
+            self.voice_lifecycle.pending_share = Some((action, std::time::Instant::now()));
         }
         recovery.restore_camera.clear();
         self.voice_lifecycle.transport_recovery = Some(recovery);
@@ -1199,7 +1582,6 @@ impl Controller {
         self.refresh_call();
         self.resume_explicit_capture().await?;
         self.resume_pending_views().await?;
-        self.reload_deferred_view();
         Ok(())
     }
 }

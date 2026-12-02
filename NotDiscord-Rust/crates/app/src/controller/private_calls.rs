@@ -263,7 +263,8 @@ impl Controller {
     }
     fn private_context_current(&self)->bool {
         let outgoing=&self.voice_lifecycle.private_calls.outgoing;
-        self.voice_guild.is_empty()&&!self.voice_channel.is_empty()&&outgoing.channel==self.voice_channel&&outgoing.attempt==self.voice_attempt
+        self.voice_lifecycle.rejoin.is_none()&&self.voice_guild.is_empty()&&!self.voice_channel.is_empty()
+            &&outgoing.channel==self.voice_channel&&outgoing.attempt==self.voice_attempt
     }
     pub(super) fn sync_private_call_snapshot(&mut self,now:Instant) {
         if !self.private_context_current() {

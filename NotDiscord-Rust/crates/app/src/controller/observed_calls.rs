@@ -272,7 +272,7 @@ mod tests {
         c.act(navigation(&c,"return-chat")).await.unwrap();
         assert_eq!(c.state.view,"chat");assert_eq!(c.state.selected_channel_id,"20");
         assert!(replies.is_empty() && c.ram_history_reload.is_none());
-        c.reload_deferred_view();assert!(replies.is_empty(),"offline return never admits HTTP");
+        c.sync_transport_gate();assert!(replies.is_empty(),"offline return never admits HTTP");
     }
     #[tokio::test]
     async fn valid_empty_cache_returns_locally_but_an_evicted_page_retains_ordinary_offline_demand() {
@@ -401,7 +401,8 @@ impl Controller {
             self.call_discovery_status(&flight.channel, false, true,
                 "Discord no confirmó la llamada. Puedes actualizarla explícitamente.");
         }
-        if self.observed_calls.flight.is_some() || self.state.connection_phase != ConnectionPhase::Synchronized {
+        if self.observed_calls.flight.is_some() || self.state.connection_phase != ConnectionPhase::Synchronized
+            || self.transport_suspended() {
             return;
         }
         let Some((channel,explicit)) = self.observed_calls.demand.clone() else { return; };

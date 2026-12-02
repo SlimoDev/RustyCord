@@ -12,16 +12,16 @@ const RESTART_COOLDOWN: Duration = Duration::from_secs(30);
 #[derive(Default)]
 pub(super) struct Recovery {
     /// The Gateway task ended by itself; only then a new task may replace it.
-    restart_at: Option<Instant>,
-    restart: bool,
-    /// A visible page could not load while the transport was down.
-    deferred_view: bool,
+    restart: Option<Restart>,
+    transport_closed: bool,
     /// Positive monitor events, deduplicated independently of call lifetime.
     pub(super) power_episode: u64,
     pub(super) power_suspended: bool,
 }
-impl Recovery {
-    pub(super) fn defer_view(&mut self) { self.deferred_view = true; }
+struct Restart {
+    owner: Option<GatewayHandle>,
+    baseline: tokio::time::Instant,
+    waiting_for: Option<Option<tokio::time::Instant>>,
 }
 impl Controller {
     pub(super) fn gateway_transport_exit(&mut self, summary:notdiscord_core::gateway::GatewayExit) {
@@ -30,7 +30,9 @@ impl Controller {
         if self.state.signed_in {self.state.connection=summary.reason.label().into();}
     }
     pub(super) fn transport_suspended(&self) -> bool {
-        self.state.connection_phase.suspended() || self.voice_lifecycle.recovery_pending()
+        self.state.connection_phase.suspended()
+            || self.recovery.power_suspended
+            || self.voice_lifecycle.recovery_pending()
     }
     pub(super) fn sync_transport_gate(&mut self) {
         let suspended = self.transport_suspended();
@@ -39,6 +41,8 @@ impl Controller {
         // valid Gateway authority or already emitted reads were lost.
         if self.state.connection_phase.suspended() { self.suspend_presence_changes(); self.suspend_call_discovery(); }
         if suspended { self.read_acks.discard_pending(); }
+        let was_suspended = std::mem::replace(&mut self.recovery.transport_closed, suspended);
+        if was_suspended && !suspended { self.admit_visible_read(); }
     }
     pub(super) fn connection_changed(&mut self, change: ConnectionChange) {
         let previous = self.state.connection_phase;
@@ -62,73 +66,99 @@ impl Controller {
         // Visibility can advance while offline. Do not drain those watermarks
         // when synchronization returns; later visible demand may queue an ACK.
         if previous.suspended() { self.read_acks.discard_pending(); }
-        self.sync_transport_gate();
-        self.state.connection_retry_at = (phase == ConnectionPhase::Cooldown).then(|| retry_stamp(change.wait));
+        self.state.connection_retry_at = (phase == ConnectionPhase::Cooldown && !change.wait.is_zero())
+            .then(|| retry_stamp(change.wait));
+        self.state.connection_retry_offer = change.offer.filter(|_| phase == ConnectionPhase::RetryAvailable);
         if phase.lost() && !previous.lost() {
             log::record(Component::Controller, Code::TransportClosed, Phase::Connect, 0);
         }
-        if phase == ConnectionPhase::Synchronized {
-            if previous.lost() {
-                log::record(Component::Controller, Code::Recoverable, Phase::Connect, change.resumed as u64);
-                // A new session did not replay what happened while it was away.
-                if !change.resumed { self.recovery.deferred_view = true; }
-            }
-            self.reload_deferred_view();
+        if phase == ConnectionPhase::Synchronized && previous.lost() {
+            log::record(Component::Controller, Code::Recoverable, Phase::Connect, change.resumed as u64);
+            if !change.resumed { self.refresh_after_reidentify(); }
         }
+        self.sync_transport_gate();
         self.publish();
-    }
-    pub(super) fn reload_deferred_view(&mut self) {
-        if self.transport_suspended() { return; }
-        if self.state.view != "chat" || self.state.selected_channel_id.is_empty()
-            || !std::mem::take(&mut self.recovery.deferred_view) { return; }
-        let channel = self.state.selected_channel_id.clone();
-        if let Err(error) = self.select_channel(&channel) { self.error(error); }
     }
     /// Logout and safety stops release the receiver themselves, so a closed
     /// channel here means the task ended on its own. Never show a stale online.
     pub(super) fn gateway_ended(&mut self) {
+        let owner = self.gateway.take();
+        if let Some(gateway) = &owner { gateway.stop(); }
+        if !self.state.signed_in
+            || self.api.as_ref().is_none_or(|api| api.safety().state() != SafetyState::Allowed) { return; }
+        self.connection_changed(ConnectionChange::new(ConnectionPhase::Cooldown, RESTART_COOLDOWN, false));
         // A new handle owns a new Core budget. Never let it re-admit the old
         // call's already interrupted recovery as a new automatic episode.
         self.gateway_voice_owner_ended();
-        self.gateway = None;
-        if !self.state.signed_in
-            || self.api.as_ref().is_none_or(|api| api.safety().state() != SafetyState::Allowed) { return; }
-        self.recovery.restart = true;
-        self.recovery.restart_at = Some(Instant::now() + RESTART_COOLDOWN);
-        self.state.connection = "Sin conexión".into();
-        self.connection_changed(ConnectionChange {
-            phase: ConnectionPhase::Cooldown, wait: RESTART_COOLDOWN, resumed: false,
+        self.recovery.restart = Some(Restart {
+            owner,
+            baseline: tokio::time::Instant::now() + RESTART_COOLDOWN,
+            waiting_for: None,
         });
+        self.tick_connection();
     }
     pub(super) fn tick_connection(&mut self) {
-        if self.recovery.restart_at.is_some_and(|at| Instant::now() >= at) {
-            self.recovery.restart_at = None;
-            self.state.connection_phase = ConnectionPhase::RetryAvailable;
-            self.sync_transport_gate();
-            self.state.connection_retry_at = None;
-            self.publish();
+        if self.recovery.restart.is_none() { return; }
+        if !self.state.signed_in
+            || self.api.as_ref().is_none_or(|api| api.safety().state() != SafetyState::Allowed)
+        {
+            self.recovery.restart = None;
+            return;
+        }
+        let recovering_media = self.voice_lifecycle.recovery_pending();
+        let Some(restart) = &mut self.recovery.restart else { return; };
+        let now = tokio::time::Instant::now();
+        let deadline = if recovering_media || self.recovery.power_suspended {
+            None
+        } else if let Some(owner) = &restart.owner {
+            owner.recovery_restart_at(restart.baseline)
+        } else {
+            Some(restart.baseline)
+        };
+        if deadline.is_some_and(|at| at <= now) {
+            if self.state.connection_retry_offer.is_none() {
+                restart.waiting_for = None;
+                self.state.connection = "Sin conexión".into();
+                self.connection_changed(ConnectionChange::retry_available());
+            }
+        } else if restart.waiting_for != Some(deadline) {
+            restart.waiting_for = Some(deadline);
+            let wait = deadline.map_or(Duration::ZERO, |at| at.saturating_duration_since(now));
+            self.state.connection = "Sin conexión".into();
+            self.connection_changed(ConnectionChange::new(ConnectionPhase::Cooldown, wait, false));
         }
     }
-    /// Repeated clicks stop here: only an offered attempt changes the phase.
-    pub(super) fn retry_connection(&mut self) -> Result<(), String> {
-        if self.state.connection_phase != ConnectionPhase::RetryAvailable { return Ok(()); }
-        self.state.connection_phase = ConnectionPhase::Recovering;
-        self.sync_transport_gate();
-        self.state.connection_retry_at = None;
-        self.state.connection = "Conectando".into();
-        self.publish();
-        if !std::mem::take(&mut self.recovery.restart) {
-            if let Some(gateway) = &self.gateway { gateway.request_recovery(); }
+    pub(super) fn retry_connection(&mut self, supplied_offer: &str) -> Result<(), String> {
+        self.retry_connection_with(supplied_offer, Api::gateway)
+    }
+    fn retry_connection_with(
+        &mut self,
+        supplied_offer: &str,
+        start: impl FnOnce(&Api, Option<String>) -> (GatewayHandle, mpsc::Receiver<GatewayEvent>),
+    ) -> Result<(), String> {
+        let Ok(offer) = supplied_offer.parse::<u64>() else { return Ok(()); };
+        self.tick_connection();
+        if self.state.connection_phase != ConnectionPhase::RetryAvailable
+            || self.state.connection_retry_offer != Some(offer) {
             return Ok(());
         }
+        if let Some(gateway) = &self.gateway {
+            // The owner's reply applies the actual result of acquiring its permit.
+            gateway.request_recovery(offer);
+            return Ok(());
+        }
+        if self.recovery.restart.is_none() || self.gateway_rx.is_some() { return Ok(()); }
         let api = self.api()?;
         api.safety().check().map_err(|error| error.to_string())?;
         let status = notdiscord_core::settings_proto::valid_presence(&self.state.self_presence)
             .then(|| self.state.self_presence.clone());
-        let (gateway, events) = api.gateway(status);
+        let (gateway, events) = start(&api, status);
         self.gateway = Some(gateway);
         self.gateway_rx = Some(events);
+        self.recovery.restart = None;
         self.member_subscription = None;
+        self.state.connection = "Conectando".into();
+        self.connection_changed(ConnectionChange::new(ConnectionPhase::Recovering, Duration::ZERO, false));
         Ok(())
     }
 }
@@ -143,7 +173,7 @@ pub(super) fn deferred_while_offline(kind: &str) -> bool {
         | "forward" | "forward-message" | "forward-many" | "add-friend" | "accept-friend"
         | "remove-friend" | "open-dm" | "add-group" | "group-add" | "mark-read" | "close-dm"
         | "mute-channel" | "mute-dm" | "custom-status" | "save-profile-bio" | "create-invite"
-        | "member-moderation" | "remove-group-member" | "guild" | "older" | "present"
+        | "member-moderation" | "remove-group-member" | "older" | "present"
         | "jump-message" | "pins" | "search" | "forward-channels" | "dm-sidebar-profile"
         | "group-members" | "members-more")
 }
@@ -181,9 +211,7 @@ mod tests {
         assert!(!c.sidebar_inflight);
         assert!(c.sidebar_wait.is_some());
         assert!(replies.try_recv().is_err());
-        c.connection_changed(ConnectionChange {
-            phase: ConnectionPhase::Synchronized, wait: Duration::ZERO, resumed: false,
-        });
+        c.connection_changed(ConnectionChange::new(ConnectionPhase::Synchronized, Duration::ZERO, false));
         tokio::task::yield_now().await;
         assert!(replies.try_recv().is_err(), "Connecting must not have launched a failing sidebar task");
         assert_eq!(c.sidebar_seed, seed);
@@ -235,16 +263,59 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn repeated_retries_coalesce_and_optional_traffic_waits_for_synchronization() {
+    async fn plan_dic02_ended_owner_requires_new_offer_and_recreates_only_once() {
         let (mut c, _) = Controller::test_fixture();
         c.state.signed_in = true;
-        c.state.connection_phase = ConnectionPhase::Cooldown;
-        for _ in 0..10 { c.act(UiAction::new("connection-retry")).await.unwrap(); }
+        c.api = Some(Api::new("synthetic-replacement-fixture".into()).unwrap());
+        let (owner, _, worker) = GatewayHandle::offline_recorder(SafetyGate::default());
+        c.gateway = Some(owner.clone());
+        c.gateway_ended();
+        worker.await.unwrap();
         assert_eq!(c.state.connection_phase, ConnectionPhase::Cooldown);
+        assert_eq!(c.state.connection_retry_offer, None);
+        assert!(!owner.request_recovery(0));
         assert!(c.act(UiAction::new("pins")).await.is_err());
-        c.state.connection_phase = ConnectionPhase::RetryAvailable;
         for _ in 0..10 { c.act(UiAction::new("connection-retry")).await.unwrap(); }
+        let restart = c.recovery.restart.as_mut().unwrap();
+        restart.baseline = tokio::time::Instant::now();
+        c.tick_connection();
+        let old_offer = c.state.connection_retry_offer.unwrap().to_string();
+        c.recovery.power_suspended = true;
+        c.tick_connection();
+        assert_eq!(c.state.connection_phase, ConnectionPhase::Cooldown);
+        assert!(c.state.connection_retry_at.is_none());
+        c.recovery.power_suspended = false;
+        c.tick_connection();
+        let offer = c.state.connection_retry_offer.unwrap().to_string();
+        assert_ne!(old_offer, offer);
+        c.retry_connection_with(&old_offer, |_, _| panic!("accepted a stale offer")).unwrap();
+        let mut workers = Vec::new();
+        for _ in 0..10 {
+            c.retry_connection_with(&offer, |_, _| {
+                let (owner, _, worker) = GatewayHandle::offline_recorder(SafetyGate::default());
+                workers.push(worker);
+                (owner, mpsc::channel(1).1)
+            }).unwrap();
+        }
+        assert_eq!(workers.len(), 1);
         assert_eq!(c.state.connection_phase, ConnectionPhase::Recovering);
+        c.gateway.take().unwrap().stop();
+        workers.pop().unwrap().await.unwrap();
+    }
+    #[tokio::test]
+    async fn plan_dic02_ended_owner_does_not_offer_a_replacement_after_terminal_safety() {
+        let (mut c, _) = Controller::test_fixture();
+        c.state.signed_in = true;
+        c.api = Some(Api::new("synthetic-replacement-fixture".into()).unwrap());
+        c.gateway_ended();
+        c.recovery.restart.as_mut().unwrap().baseline = tokio::time::Instant::now();
+        c.api.as_ref().unwrap().safety().block(SafetyState::VerificationRequired);
+        c.sync_network_safety().await;
+        c.tick_connection();
+        assert_eq!(c.state.network_safety, SafetyState::VerificationRequired);
+        assert_eq!(c.state.connection_phase, ConnectionPhase::Idle);
+        assert!(c.state.connection_retry_offer.is_none());
+        assert!(c.recovery.restart.is_none());
     }
     #[test]
     fn a_visible_presence_or_isolated_error_never_means_a_lost_connection() {
@@ -264,15 +335,14 @@ mod tests {
         c.read_acks.advance("456", "222", visible);
         let sent = c.read_acks.ready(now);
         assert_eq!(sent.len(), 1);
-        c.connection_changed(ConnectionChange { phase: ConnectionPhase::Cooldown, wait: RESTART_COOLDOWN, resumed: false });
+        c.connection_changed(ConnectionChange::new(ConnectionPhase::Cooldown, RESTART_COOLDOWN, false));
         c.read_acks.advance("789", "333", visible);
-        c.recovery.restart_at = Some(Instant::now());
-        c.tick_connection();
+        c.connection_changed(ConnectionChange::retry_available());
         assert_eq!(c.state.connection_phase, ConnectionPhase::RetryAvailable);
-        c.retry_connection().unwrap();
+        c.connection_changed(ConnectionChange::new(ConnectionPhase::Recovering, Duration::ZERO, false));
         assert_eq!(c.state.connection_phase, ConnectionPhase::Recovering);
         c.read_acks.advance("789", "444", visible);
-        c.connection_changed(ConnectionChange { phase: ConnectionPhase::Synchronized, wait: Duration::ZERO, resumed: true });
+        c.connection_changed(ConnectionChange::new(ConnectionPhase::Synchronized, Duration::ZERO, true));
         // The real request remains in flight; a fresh visible watermark cannot
         // overlap it, and no historical demand returns after its completion.
         c.read_acks.advance("789", "555", visible);

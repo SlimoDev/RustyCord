@@ -5,6 +5,76 @@ pub(super) struct ViewRecovery {
     key:String, owner:String, revision:u64, attempt:u64, deadline:Instant,
     started:bool, permit:Option<RecoveryPermit>,
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::controller::{
+        loopback_http::LoopbackHttp,
+        visible_read::tests::{deliver, next_reply, session},
+    };
+
+    #[tokio::test]
+    async fn plan_dic02_home_preserves_voice_and_loads_dm_or_group_after_receiver_retires() {
+        for (channel, kind) in [("42", 1), ("43", 3)] {
+            for warm_cache in [false, true] {
+                for cancelled in [false, true] {
+                    let (mut c, _, mut replies) = Controller::test_fixture_with_replies();
+                    let mut http = LoopbackHttp::start().await;
+                    session(&mut c, &http);
+                    let (gateway, mut wire, worker) = GatewayHandle::offline_recorder(SafetyGate::default());
+                    c.gateway = Some(gateway.clone());
+                    c.state.selected_guild_id = "50".into();
+                    c.last_private_channel = channel.into();
+                    if warm_cache {
+                        c.cache.replace(channel, vec![ChatMessage {
+                            id: "100".into(), channel_id: channel.into(), ..Default::default()
+                        }]);
+                    }
+                    let key = "guild:50:20:30";
+                    c.voice_lifecycle.view_recovery = Some(ViewRecovery {
+                        key: key.into(), owner: "30".into(), revision: 1, attempt: c.voice_attempt,
+                        deadline: Instant::now() + Duration::from_secs(45), started: true,
+                        permit: Some(gateway.try_view_recovery().unwrap()),
+                    });
+                    c.sync_transport_gate();
+                    c.act(UiAction::id("guild", "")).await.unwrap();
+                    assert_eq!(c.state.selected_channel_id, channel);
+                    assert_eq!(c.state.messages.len(), usize::from(warm_cache));
+                    assert_eq!(c.state.chat_load, ChatLoad::Pending);
+                    assert!(http.try_next().is_none());
+
+                    if cancelled {
+                        c.cancel_screen_recovery();
+                        assert!(c.transport_suspended());
+                        c.complete_source_close(&UiAction {
+                            id: "receiver".into(), text: c.voice_lifecycle.receiver_close_sequence.to_string(),
+                            ..Default::default()
+                        }, &json!({"closed":true})).unwrap();
+                    } else {
+                        c.screen_recovery_succeeded(key);
+                    }
+                    assert!(!c.transport_suspended());
+                    let metadata = http.next().await;
+                    assert_eq!(metadata.path, format!("/api/v9/channels/{channel}"));
+                    metadata.reply(200, json!({"id":channel,"type":kind}));
+                    deliver(&mut c, next_reply(&mut replies).await).await;
+                    let messages = http.next().await;
+                    assert_eq!(messages.path, format!("/api/v9/channels/{channel}/messages?limit=50"));
+                    messages.reply(200, json!([{"id":"101","channel_id":channel}]));
+                    deliver(&mut c, next_reply(&mut replies).await).await;
+                    assert_eq!(c.state.chat_load, ChatLoad::Loaded);
+                    assert_eq!(c.state.messages[0].id, "101");
+                    assert_eq!(c.voice_channel, "20");
+                    assert!(c.state.voice_connected);
+                    while let Ok(frame) = wire.try_recv() { assert_ne!(frame["op"], 4); }
+                    gateway.stop();
+                    worker.await.unwrap();
+                }
+            }
+        }
+    }
+}
 pub(super) struct ShareClose {
     pub(super) key:String, pub(super) token:u64, pub(super) local_closed:bool,
     pub(super) written:bool, pub(super) acknowledged:bool, pub(super) failed:bool,

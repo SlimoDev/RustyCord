@@ -47,6 +47,7 @@ path = "src/main.rs"
 
 [dev-dependencies]
 notdiscord-core = { path = "../core", features = ["offline-probes"] }
+tokio = { version = "1", features = ["test-util"] }
 
 [[example]]
 name = "ui7_resource_probe"

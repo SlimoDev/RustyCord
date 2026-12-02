@@ -1,0 +1,73 @@
+{
+  "Demo": true,
+  "SignedIn": true,
+  "View": "chat",
+  "CurrentUser": {
+    "Id": "100",
+    "Name": "Usuario"
+  },
+  "Guilds": [
+    {
+      "Kind": "guild",
+      "Id": "500",
+      "Name": "Servidor de prueba"
+    }
+  ],
+  "SelectedGuildId": "500",
+  "SelectedChannelId": "200",
+  "ChannelName": "general",
+  "Channels": [
+    {
+      "Kind": "text",
+      "Id": "200",
+      "Name": "general"
+    }
+  ],
+  "ChannelAccess": {
+    "Known": true,
+    "CanView": true,
+    "CanReadHistory": true,
+    "CanSend": true
+  },
+  "Messages": [
+    {
+      "Id": "701",
+      "ChannelId": "200",
+      "Timestamp": "2026-10-19T23:00:00Z",
+      "Author": {
+        "Id": "102",
+        "Name": "Participante"
+      },
+      "Forwarded": true,
+      "Content": "Mensaje reenviado de prueba."
+    },
+    {
+      "Id": "702",
+      "ChannelId": "200",
+      "Timestamp": "2026-10-20T05:00:00Z",
+      "Author": {
+        "Id": "100",
+        "Name": "Usuario"
+      },
+      "ReplyTo": "701",
+      "ReplyPreview": {
+        "Content": "Mensaje reenviado de prueba."
+      },
+      "Content": "Respuesta de prueba."
+    }
+  ],
+  "GuildMembers": [
+    {
+      "User": {
+        "Id": "102",
+        "Name": "Participante"
+      },
+      "Activities": [
+        {
+          "Name": "Actividad de prueba",
+          "Type": 0
+        }
+      ]
+    }
+  ]
+}

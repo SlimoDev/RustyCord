@@ -4,6 +4,8 @@ Esta entrega actualiza sólo **NotDiscord estándar**. NotDiscord+ conserva su r
 ejecutable y accesos directos anteriores; todavía no participa en el actualizador
 ni en la configuración y exclusión bidireccionales nuevas.
 
+0.14.0 es una actualización **Mediana** desde 0.13.0. Corrige el botón de reintento, la recuperación manual de una llamada detenida y el historial de la conversación visible durante un corte. El selector de cámara y pantalla sólo acepta elecciones vigentes de la llamada que lo abrió. El [plan de reconexión y llamadas](plan-reconexion-llamadas-chats-2026-12-02.md) recoge los recorridos y sus límites de verificación.
+
 0.13.0 es una actualización **Mediana** desde 0.12.0, documentada en la
 [nota de modularización y estabilidad](modularizacion-llamadas-0.13.0.md).
 Setup está publicado y verificado en GitHub, sin ejecutarlo; el manifiesto compilado

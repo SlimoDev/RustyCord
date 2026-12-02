@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 use std::{
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::Duration,
 };
@@ -54,13 +54,37 @@ pub struct ConnectionChange {
     pub phase: ConnectionPhase,
     pub wait: Duration,
     pub resumed: bool,
+    pub offer: Option<u64>,
 }
-/// A request only counts while the owner is parked; clicks during an attempt
-/// or its cooldown coalesce into nothing instead of queueing another one.
+impl ConnectionChange {
+    pub fn new(phase: ConnectionPhase, wait: Duration, resumed: bool) -> Self {
+        Self { phase, wait, resumed, offer: None }
+    }
+
+    /// Offers survive in UI snapshots, so IDs cannot repeat on account switch
+    /// or when a terminated owner is replaced.
+    pub fn retry_available() -> Self {
+        static NEXT_OFFER: AtomicU64 = AtomicU64::new(1);
+        Self {
+            offer: Some(NEXT_OFFER.fetch_add(1, Ordering::Relaxed)),
+            ..Self::new(ConnectionPhase::RetryAvailable, Duration::ZERO, false)
+        }
+    }
+}
+
+#[derive(Default)]
+enum RetryRequest {
+    #[default]
+    Idle,
+    Offered(u64),
+    Requested,
+}
+
 #[derive(Default)]
 struct RecoverySignal {
     last_exit:Mutex<Option<GatewayExit>>,
-    requested: AtomicBool,
+    request: Mutex<RetryRequest>,
+    not_before: Mutex<Option<Instant>>,
     wake: Notify,
     budget: Arc<RecoveryBudget>,
     power: PowerSignal,
@@ -70,13 +94,33 @@ impl RecoverySignal {
         *self.last_exit.lock().unwrap_or_else(|error|error.into_inner())=Some(summary);
         crate::diagnostics::gateway_exit(summary);
     }
-    fn request(&self) {
-        self.requested.store(true, Ordering::Release);
+    fn request(&self, offer: u64) -> bool {
+        let mut request = self.request.lock().unwrap_or_else(|error| error.into_inner());
+        if !matches!(*request, RetryRequest::Offered(current) if current == offer) {
+            return false;
+        }
+        *request = RetryRequest::Requested;
         self.wake.notify_one();
+        true
     }
-    fn arm(&self) { self.requested.store(false, Ordering::Release); }
+    fn offer(&self, offer: Option<u64>) {
+        let mut request = self.request.lock().unwrap_or_else(|error| error.into_inner());
+        *request = offer.map_or(RetryRequest::Idle, RetryRequest::Offered);
+    }
+    fn set_not_before(&self, until: Instant) {
+        *self.not_before.lock().unwrap_or_else(|error| error.into_inner()) = Some(until);
+    }
     async fn wait(&self) {
-        while !self.requested.swap(false, Ordering::AcqRel) { self.wake.notified().await; }
+        loop {
+            {
+                let mut request = self.request.lock().unwrap_or_else(|error| error.into_inner());
+                if matches!(*request, RetryRequest::Requested) {
+                    *request = RetryRequest::Idle;
+                    return;
+                }
+            }
+            self.wake.notified().await;
+        }
     }
 }
 #[derive(Clone, Debug)]
@@ -304,8 +348,20 @@ impl GatewayHandle {
     }
     /// Ask the session owner for one attempt after it stopped. Its resume state,
     /// limits and subscriptions stay in the same task; nothing else restarts.
-    pub fn request_recovery(&self) {
-        self.inner.recovery.request()
+    /// Returns whether the owner received this exact offer for consideration.
+    /// The owner publishes Recovering only after it acquires the budget permit.
+    pub fn request_recovery(&self, offer: u64) -> bool {
+        self.inner.safety.state() == SafetyState::Allowed
+            && !self.inner.cancel.is_cancelled()
+            && !self.inner.commands.is_closed()
+            && !self.inner.recovery.power.paused()
+            && self.inner.recovery.request(offer)
+    }
+    /// Deadline for a replacement after this owner's receiver was closed.
+    /// A live media lease postpones the offer until it actually completes.
+    pub fn recovery_restart_at(&self, baseline: Instant) -> Option<Instant> {
+        let previous = *self.inner.recovery.not_before.lock().unwrap_or_else(|error| error.into_inner());
+        self.inner.recovery.budget.manual_gateway_at(previous.map_or(baseline, |at| at.max(baseline)))
     }
     /// Invalidate this actual transport on a positive Windows suspend event.
     /// The existing owner retains its Resume state and shared attempt budget.

@@ -514,8 +514,49 @@ pub struct CallVideo {
     pub stream_key: String,
     pub status: String,
     pub preview: bool,
+    pub preview_token: Option<u64>,
     pub source_id: String,
     pub error: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CallSourceKind {
+    Camera,
+    Screen,
+}
+
+impl CallSourceKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Camera => "camera",
+            Self::Screen => "screen",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CallSourceScope {
+    pub account: String,
+    pub generation: u64,
+    pub channel: String,
+    pub attempt: u64,
+    pub opening: u64,
+    pub kind: CallSourceKind,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub enum CallSourceInventory {
+    Loading,
+    Ready(SharedList<serde_json::Value>),
+    Denied,
+    Failed,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CallSourcePicker {
+    pub scope: CallSourceScope,
+    pub inventory: CallSourceInventory,
+    pub preview_token: Option<u64>,
 }
 
 /// General transport state. It is independent from the chosen presence and
@@ -529,10 +570,21 @@ pub enum ConnectionPhase {
     Synchronized,
     /// The one automatic attempt, or the one requested explicitly.
     Recovering,
-    /// Stopped. No attempt may start before the published deadline.
+    /// Stopped while an owner closes or a published deadline elapses.
     Cooldown,
     /// Stopped until the user asks for a new attempt.
     RetryAvailable,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum VoiceRejoinState {
+    #[default]
+    Inactive,
+    Closing,
+    Leaving,
+    WaitingForGateway,
+    Cooldown,
+    Ready,
 }
 impl ConnectionPhase {
     /// Optional traffic and sends wait while the session is not synchronized.
@@ -540,11 +592,22 @@ impl ConnectionPhase {
     /// A previously usable or requested transport is not available right now.
     pub fn lost(self) -> bool { matches!(self, Self::Recovering | Self::Cooldown | Self::RetryAvailable) }
 }
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub enum ChatLoad {
+    #[default]
+    Idle,
+    Pending,
+    Loading,
+    Loaded,
+    Failed,
+    Revoked,
+}
 #[derive(Clone, Debug, Serialize, Deserialize, Default, PartialEq)]
 #[serde(default, rename_all = "PascalCase")]
 pub struct AppSnapshot {
     pub connection_phase: ConnectionPhase,
     pub connection_retry_at: Option<Timestamp>,
+    pub connection_retry_offer: Option<u64>,
     pub game_mentions_nsfw_allowed: bool,
     pub upload_limit: crate::uploads::UploadLimit,
     pub network_safety: crate::safety::SafetyState,
@@ -572,17 +635,21 @@ pub struct AppSnapshot {
     pub voice_available: bool,
     pub screen_available: bool,
     pub has_older_messages: bool,
+    pub chat_load: ChatLoad,
     pub busy: bool,
     pub self_mute: bool,
     pub self_deaf: bool,
     pub voice_connected: bool,
     pub voice_encryption_ready: bool,
     pub voice_connecting: bool,
+    pub voice_rejoin: VoiceRejoinState,
     pub outgoing_call_ringing: bool,
     pub call_channel_name: String,
     pub call_channel_id: String,
     pub call_guild_id: String,
     pub call_instance_id: u64,
+    #[serde(skip)]
+    pub call_source_picker: Option<CallSourcePicker>,
     pub call_status_label: String,
     pub voice_error: String,
     pub call_started_at: Option<Timestamp>,

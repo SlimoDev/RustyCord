@@ -1,5 +1,6 @@
 use super::*;
 use eframe::egui::{self, Align, Layout, Vec2};
+use notdiscord_core::models::VoiceRejoinState;
 
 #[derive(Clone)]
 struct FriendsFilter {
@@ -234,7 +235,9 @@ fn left_footer_height(state: &AppSnapshot, compact: bool, update_visible: bool) 
         + connection_notice_height(state, compact)
         + if update_visible { 58. } else { 0. }
         + if own_game(state).is_some() { if compact { 42. } else { 64. } } else { 0. }
-        + if state.voice_connected || state.voice_connecting { 64. } else { 0. }
+        + if state.voice_rejoin != VoiceRejoinState::Inactive { 96. }
+            else if state.voice_connected || state.voice_connecting { 64. }
+            else { 0. }
         + if !state.voice_error.is_empty() { if compact { 86. } else { 122. } } else { 0. }
 }
 fn navigation_rows(state: &AppSnapshot) -> Vec<NavigationRow<'_>> {
@@ -2029,7 +2032,33 @@ impl NotDiscordUi {
                             }
                             ui.separator();
                         }
-                        if state.voice_connected || state.voice_connecting {
+                        if state.voice_rejoin != VoiceRejoinState::Inactive {
+                            let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(),44.), egui::Sense::hover());
+                            let text = egui::Rect::from_min_max(rect.min, rect.max - egui::vec2(32., 0.));
+                            let status = match state.voice_rejoin {
+                                VoiceRejoinState::Closing => "Cerrando el motor de voz…",
+                                VoiceRejoinState::Leaving => "Esperando la salida de Discord…",
+                                VoiceRejoinState::WaitingForGateway => "Esperando conexión con Discord…",
+                                VoiceRejoinState::Cooldown => "Esperando el plazo de voz…",
+                                VoiceRejoinState::Ready | VoiceRejoinState::Inactive => "Recuperación de voz detenida",
+                            };
+                            fitted_text(ui, egui::Rect::from_min_size(text.min, egui::vec2(text.width(), 20.)), status, 12., self.theme.accent);
+                            fitted_text(ui, egui::Rect::from_min_max(text.min + egui::vec2(0., 22.), text.max), &state.call_channel_name, 12., self.theme.muted);
+                            let button = egui::Rect::from_center_size(egui::pos2(rect.right() - 13., rect.top() + 13.), egui::vec2(26., 26.));
+                            let leave = ui.scope_builder(egui::UiBuilder::new().max_rect(button), |ui| icon_button(ui, Icon::Phone, 26., false, true)).inner.on_hover_text("Salir de la llamada");
+                            leave.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Salir de la llamada"));
+                            if leave.clicked() { self.simple("disconnect-voice"); }
+                            ui.advance_cursor_after_rect(rect.union(button));
+                            let enabled = state.voice_rejoin == VoiceRejoinState::Ready;
+                            let retry = ui.add_enabled(enabled, egui::Button::new("Volver a la llamada"));
+                            let detail = if state.voice_error.is_empty() { status } else { state.voice_error.as_str() };
+                            let retry = if enabled { retry.on_hover_text(detail) } else { retry.on_disabled_hover_text(detail) };
+                            if retry.clicked() {
+                                self.send("retry-voice", &state.call_channel_id, "",
+                                    state.call_instance_id.to_string(), &state.notification_generation.to_string());
+                            }
+                            ui.separator();
+                        } else if state.voice_connected || state.voice_connecting {
                             let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(),44.), egui::Sense::hover());
                             let text = egui::Rect::from_min_max(rect.min, rect.max - egui::vec2(32., 0.));
                             let status = if !state.call_status_label.is_empty(){state.call_status_label.as_str()} else if state.voice_connected { "Voz conectada" } else { "Conectando a voz…" };
@@ -2146,24 +2175,31 @@ impl NotDiscordUi {
     }
     fn draw_connection_notice(&mut self, ui: &mut egui::Ui, state: &AppSnapshot, compact: bool) {
         use notdiscord_core::models::ConnectionPhase;
-        let remaining = state.connection_retry_at.map_or(0, |at| (at.signed_duration_since(chrono::Utc::now()).num_seconds() + 1).max(0));
-        if state.connection_phase == ConnectionPhase::Cooldown {
+        let remaining = state.connection_retry_at.map_or(0, |at| {
+            (at.signed_duration_since(chrono::Utc::now()).num_milliseconds().max(0) + 999) / 1000
+        });
+        if state.connection_phase == ConnectionPhase::Cooldown && remaining > 0 {
             ui.ctx().request_repaint_after(Duration::from_secs(1));
         }
         let detail = match state.connection_phase {
             ConnectionPhase::Recovering => "Conectando…".to_owned(),
             ConnectionPhase::Cooldown if remaining > 0 => format!("Espera {remaining} s"),
+            ConnectionPhase::Cooldown if state.connection_retry_at.is_none() => "Esperando el cierre del intento anterior".to_owned(),
             ConnectionPhase::Cooldown => "Preparando reintento…".to_owned(),
             _ => "Detenido hasta que lo pidas".to_owned(),
         };
         ui.separator();
         if !compact { ui.colored_label(Color32::from_rgb(242, 63, 67), "Sin conexión con Discord"); }
         ui.horizontal(|ui| {
-            let retry = state.connection_phase == ConnectionPhase::RetryAvailable;
-            let hint = "Hace un único intento. Tus borradores y mensajes pendientes se conservan y no se reenvían solos.";
-            if ui.add_enabled(retry, egui::Button::new("Reintentar conexión")).on_hover_text(hint).on_disabled_hover_text(hint)
-                .on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
-                self.simple("connection-retry");
+            let offer = state.connection_retry_offer.filter(|_| state.connection_phase == ConnectionPhase::RetryAvailable);
+            let response = ui.push_id(("gateway-retry", offer), |ui| {
+                ui.add_enabled(offer.is_some(), egui::Button::new("Reintentar conexión"))
+            }).inner
+                .on_hover_text("Intenta conectar una vez y conserva tus mensajes pendientes.")
+                .on_disabled_hover_text(&detail)
+                .on_hover_cursor(egui::CursorIcon::PointingHand);
+            if response.clicked() && let Some(offer) = offer {
+                self.send("connection-retry", "", "", offer.to_string(), "");
             }
             ui.add(egui::Label::new(RichText::new(detail).size(12.).color(self.theme.muted)).truncate());
         });
@@ -3005,6 +3041,36 @@ fn role_color(color: i32, fallback: Color32) -> Color32 {
 #[cfg(test)]
 mod shell_tests {
     use super::*;
+    #[test]
+    fn retry_click_belongs_to_the_offer_that_received_the_press() {
+        let (mut app, mut commands) = harness();
+        let mut state = state();
+        state.connection_phase = ConnectionPhase::RetryAvailable;
+        state.connection_retry_offer = Some(7);
+        let ctx = app.ctx.clone();
+        let mut draw = |state: &AppSnapshot, events: Vec<egui::Event>| {
+            ctx.run(egui::RawInput {events, ..Default::default()}, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| app.draw_connection_notice(ui, state, false));
+            })
+        };
+        let output = draw(&state, vec![]);
+        let pos = text(&output, "Reintentar conexión").unwrap();
+        draw(&state, pointer(pos, egui::PointerButton::Primary, true));
+        state.connection_retry_offer = Some(8);
+        draw(&state, pointer(pos, egui::PointerButton::Primary, false));
+        assert!(commands.try_recv().is_err());
+        for pressed in [true, false] {
+            draw(&state, pointer(pos, egui::PointerButton::Primary, pressed));
+        }
+        let action = commands.try_recv().unwrap();
+        assert_eq!((action.kind.as_str(), action.extra.as_str()), ("connection-retry", "8"));
+        state.connection_phase = ConnectionPhase::Cooldown;
+        state.connection_retry_offer = None;
+        for pressed in [true, false] {
+            draw(&state, pointer(pos, egui::PointerButton::Primary, pressed));
+        }
+        assert!(commands.try_recv().is_err());
+    }
     /// Use the same extraction boundary as NotDiscordUi::update: helpers must
     /// consume the frame snapshot while self.state temporarily holds welcome.
     fn extracted_frame(app:&mut NotDiscordUi,state:&AppSnapshot,events:Vec<egui::Event>)->egui::FullOutput {

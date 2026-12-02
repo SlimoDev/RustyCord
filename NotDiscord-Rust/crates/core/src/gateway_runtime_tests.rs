@@ -853,15 +853,25 @@ async fn ready_then_immediate_failure_stops_after_one_automatic_recovery() {
         .unwrap()
         .unwrap();
 }
-async fn stopped(output: &mut mpsc::Receiver<GatewayEvent>) {
+async fn stopped(output: &mut mpsc::Receiver<GatewayEvent>) -> u64 {
+    wait_phase(output, ConnectionPhase::RetryAvailable).await.offer.unwrap()
+}
+async fn wait_phase(
+    output: &mut mpsc::Receiver<GatewayEvent>,
+    phase: ConnectionPhase,
+) -> ConnectionChange {
     tokio::time::timeout(Duration::from_secs(2), async {
         while let Some(event) = output.recv().await {
-            if matches!(event,GatewayEvent::Connection(change) if change.phase==ConnectionPhase::RetryAvailable) {return;}
+            if let GatewayEvent::Connection(change) = event
+                && change.phase == phase
+            {
+                return change;
+            }
         }
         panic!("The owner ended instead of waiting for an explicit attempt");
     })
     .await
-    .unwrap();
+    .unwrap()
 }
 #[tokio::test]
 async fn parked_owner_coalesces_stale_clicks_and_resumes_on_one_explicit_request() {
@@ -887,15 +897,114 @@ async fn parked_owner_coalesces_stale_clicks_and_resumes_on_one_explicit_request
     assert_eq!(packet(&mut second).await["op"], 6);
     second.close(Some(CloseFrame {code: CloseCode::from(4000), reason: "Offline loss".into()})).await.unwrap();
     // These clicks arrive before the attempt is offered and must not count.
-    for _ in 0..10 {recovery.request();}
-    stopped(&mut output).await;
+    for _ in 0..10 { assert!(!recovery.request(0)); }
+    let offer = stopped(&mut output).await;
     assert!(tokio::time::timeout(Duration::from_millis(40), listener.accept()).await.is_err());
-    for _ in 0..10 {recovery.request();}
+    assert!(recovery.request(offer));
+    for _ in 0..9 { assert!(!recovery.request(offer)); }
     let mut third = loopback(&listener).await;
     hello(&mut third).await;
     assert_eq!(packet(&mut third).await["op"], 6, "An explicit attempt keeps the resume state");
     assert!(tokio::time::timeout(Duration::from_millis(40), listener.accept()).await.is_err());
     drop(commands);
+    cancel.cancel();
+    tokio::time::timeout(Duration::from_secs(2), task).await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn plan_dic02_media_lease_release_recalculates_retry_offer_and_wait() {
+    for part in [RecoveryPart::Voice, RecoveryPart::Viewer] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let recovery = Arc::new(RecoverySignal::default());
+        let mut test_policy = policy();
+        test_policy.manual_cooldown = Duration::from_millis(90);
+        let (task, _, cancel, _, mut output, _commands) = runner_with_signal(
+            &listener, 32, test_policy, Arc::new(GamePresencePolicy::default()), recovery.clone(),
+        );
+        let mut first = tokio::time::timeout(Duration::from_secs(2), loopback(&listener)).await.unwrap();
+        handshake(&mut first, 2).await;
+        ready(&mut first).await;
+        wait_phase(&mut output, ConnectionPhase::Synchronized).await;
+        let lease = recovery.budget.try_part(part, Instant::now()).unwrap();
+        first.close(Some(CloseFrame {
+            code: CloseCode::from(4000), reason: "Synthetic media recovery".into(),
+        })).await.unwrap();
+
+        let waiting = wait_phase(&mut output, ConnectionPhase::Cooldown).await;
+        assert_eq!(waiting.offer, None);
+        assert_eq!(waiting.wait, Duration::ZERO, "a live lease has no completion deadline");
+        for _ in 0..10 { assert!(!recovery.request(0)); }
+        assert!(tokio::time::timeout(Duration::from_millis(120), listener.accept()).await.is_err());
+        assert!(!lease.finish(false), "the Gateway loss invalidated the active lease");
+        let extended = wait_phase(&mut output, ConnectionPhase::Cooldown).await;
+        assert!(!extended.wait.is_zero(), "real closure begins a new minimum wait");
+        let offer = stopped(&mut output).await;
+        assert!(tokio::time::timeout(Duration::from_millis(30), listener.accept()).await.is_err(),
+            "earlier clicks did not queue a socket");
+        assert!(recovery.request(offer));
+        for _ in 0..9 { assert!(!recovery.request(offer)); }
+        wait_phase(&mut output, ConnectionPhase::Recovering).await;
+        let mut next = tokio::time::timeout(Duration::from_secs(2), loopback(&listener)).await.unwrap();
+        handshake(&mut next, 6).await;
+        assert!(tokio::time::timeout(Duration::from_millis(30), listener.accept()).await.is_err());
+        cancel.cancel();
+        tokio::time::timeout(Duration::from_secs(2), task).await.unwrap().unwrap();
+        assert!(!recovery.request(offer));
+    }
+}
+
+#[tokio::test]
+async fn plan_dic02_offer_is_retired_by_a_power_epoch_even_if_resume_arrives_immediately() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let recovery = Arc::new(RecoverySignal::default());
+    let (task, _, cancel, is_ready, mut output, _commands) = runner_with_signal(
+        &listener, 32, policy(), Arc::new(GamePresencePolicy::default()), recovery.clone(),
+    );
+    let first = tokio::time::timeout(Duration::from_secs(2), loopback(&listener)).await.unwrap();
+    drop(first); // Failed first open parks the owner.
+    let old_offer = stopped(&mut output).await;
+    recovery.power.suspend(&is_ready);
+    recovery.power.resume();
+    let _ = recovery.request(old_offer);
+    let current_offer = stopped(&mut output).await;
+    assert_ne!(old_offer, current_offer);
+    assert!(!recovery.request(old_offer));
+    assert!(tokio::time::timeout(Duration::from_millis(30), listener.accept()).await.is_err());
+    assert!(recovery.request(current_offer));
+    let mut next = tokio::time::timeout(Duration::from_secs(2), loopback(&listener)).await.unwrap();
+    handshake(&mut next, 2).await;
+    cancel.cancel();
+    tokio::time::timeout(Duration::from_secs(2), task).await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn plan_dic02_server_retry_after_delays_the_gateway_offer() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let recovery = Arc::new(RecoverySignal::default());
+    let (task, _, cancel, _, mut output, _commands) = runner_with_signal(
+        &listener, 32, policy(), Arc::new(GamePresencePolicy::default()), recovery.clone(),
+    );
+    let (tcp, _) = tokio::time::timeout(Duration::from_secs(2), listener.accept()).await.unwrap().unwrap();
+    let mut reader = BufReader::new(tcp);
+    loop {
+        let mut line = String::new();
+        assert!(reader.read_line(&mut line).await.unwrap() > 0);
+        if line == "\r\n" { break; }
+    }
+    reader.get_mut().write_all(
+        b"HTTP/1.1 429 Too Many Requests\r\nRetry-After: 0.25\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+    ).await.unwrap();
+    let waiting = wait_phase(&mut output, ConnectionPhase::Cooldown).await;
+    assert!(waiting.wait >= Duration::from_millis(200));
+    assert_eq!(waiting.offer, None);
+    assert!(!recovery.request(0));
+    assert!(tokio::time::timeout(Duration::from_millis(80), listener.accept()).await.is_err());
+    let offer = stopped(&mut output).await;
+    assert!(recovery.request(offer));
+    let mut next = tokio::time::timeout(Duration::from_secs(2), loopback(&listener)).await.unwrap();
+    handshake(&mut next, 2).await;
     cancel.cancel();
     tokio::time::timeout(Duration::from_secs(2), task).await.unwrap().unwrap();
 }

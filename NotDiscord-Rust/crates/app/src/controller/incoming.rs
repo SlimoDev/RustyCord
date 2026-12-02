@@ -230,6 +230,7 @@ impl Controller {
             }
         }
         let me=self.me();
+        self.observe_voice_rejoin_permissions(kind, &value);
         self.read_index.observe(kind,&value,&me);
         let known_channel=self.channels.contains_key(&s(&value,"id"));
         self.guild_load.observe(kind,&value,&me,known_channel);
@@ -1489,6 +1490,7 @@ impl Controller {
             self.state.messages.clear();
             self.cache.replace(&id, Vec::new());
             self.state.pinned_messages.clear();
+            if self.visible_read.is_some() && !id.is_empty() { self.revoke_visible_read(); }
         }
         if !access.can_view_members {
             self.state.guild_members.clear();
