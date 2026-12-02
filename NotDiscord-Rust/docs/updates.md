@@ -1,5 +1,7 @@
 # Versiones e instalación de NotDiscord
 
+El actualizador ofrece [NotDiscord 0.14.0 para Windows x64](https://github.com/SlimoDev/RustyCord/releases/tag/NotDiscord-v0.14.0). El [acta de publicación](../evidence/publication-0.14.0.json) registra el tamaño y el SHA-256 verificados antes de anunciar el instalador.
+
 Esta entrega actualiza sólo **NotDiscord estándar**. NotDiscord+ conserva su rama,
 ejecutable y accesos directos anteriores; todavía no participa en el actualizador
 ni en la configuración y exclusión bidireccionales nuevas.

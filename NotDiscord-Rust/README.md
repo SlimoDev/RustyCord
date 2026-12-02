@@ -1,5 +1,7 @@
 # NotDiscord Rust 0.14.0
 
+[Descargar el instalador de NotDiscord 0.14.0 para Windows x64](https://github.com/SlimoDev/RustyCord/releases/download/NotDiscord-v0.14.0/NotDiscord-Setup-0.14.0.exe). También está disponible desde **Buscar actualizaciones**. El [acta de publicación](evidence/publication-0.14.0.json) identifica el commit compilado, el SHA-256 de la descarga y las comprobaciones realizadas.
+
 Versión principal para Windows en Rust, rama `NotDiscord`. NotDiscord+ conserva su versión anterior en `codex/notdiscord-plus`; esta entrega no actualiza su rama ni su paquete.
 
 0.14.0 corrige el reintento de conexión, el reingreso a una llamada detenida, la carga de chats durante la recuperación y la selección de cámara o pantalla. Al abrir un privado desde una llamada de servidor, el historial puede cargarse en cuanto vuelve la conexión, aunque la llamada siga en otro canal. El [plan y sus pruebas](docs/plan-reconexion-llamadas-chats-2026-12-02.md) documentan los escenarios reproducidos. La causa de los cortes físicos descritos después de unos quince minutos sigue abierta.

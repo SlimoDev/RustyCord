@@ -14,6 +14,14 @@
 
 ## Qué se pudo reproducir
 
+### Resultados de la implementación
+
+La suite final tuvo **1.047 pruebas correctas** (807 de la aplicación, 181 de core y 59 de medios), cero fallos y cinco omitidas por sus anotaciones. Se repitieron **26 regresiones en diez rondas**: 260 resultados correctos. Las 61 pruebas del addon diagnóstico también pasaron y se solapan con las de medios. Los dos drivers N-API completaron ocho ciclos de publicación y 64 de receptor con objetos simulados. Al cerrar quedaron cero sesiones, conexiones, sockets y fuentes en ese modelo.
+
+La matriz cubre la liberación tardía del propietario, la caducidad de una oferta durante un clic, el reingreso después de 4009, la cancelación durante la salida y los permisos que cambian entre dos lecturas. También cubre historial con caché fría y caliente, 403/404/429, un ancla retirada, callbacks de inventarios en orden inverso, cierre del selector y confirmaciones duplicadas. Los recorridos temporales antes y después de quince minutos emplean reloj virtual. La instalación, las llamadas reales, el micrófono, la cámara, la captura física y la audibilidad remota siguen sin verificación en esta entrega.
+
+### Hallazgos en 0.13.0
+
 El usuario observa chats que no cargan tras salir de la vista de una llamada de servidor, problemas intermitentes al usar cámara o pantalla en una llamada privada y un botón de reintento sin efecto tras una desconexión. En una investigación anterior situó algunos cortes a partir de unos 15 minutos. Este análisis confirmó fallos al **salir del error** y al **gestionar la selección**. La causa de la pérdida inicial de conexión en su equipo sigue abierta.
 
 Las rutas de abajo son relativas a `NotDiscord-Rust/` y las líneas corresponden a la base indicada. Se siguieron interfaz, acciones del controlador, admisión de red, propietario de transporte, confirmaciones, cierre y presentación.
