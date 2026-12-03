@@ -50,29 +50,43 @@ fn mic_test_blocks_calls(ctx: &egui::Context) -> bool {
     ctx.data(|data|data.get_temp::<Value>(egui::Id::new("mic-test-state")))
         .is_some_and(|state|state["active"]==true || state["pending"]==true)
 }
-fn nav_metrics(item: &NavItem) -> (u8, f32) {
-    if matches!(item.kind.as_str(), "category" | "section") {
-        return (128, 35.);
-    }
-    let private = matches!(item.kind.as_str(), "dm" | "group");
-    let custom = has_status(&item.custom_status, item.custom_status_emoji.as_ref());
-    let secondary = custom
+fn nav_secondary(item: &NavItem) -> bool {
+    has_status(&item.custom_status, item.custom_status_emoji.as_ref())
         || !item.activity_text.is_empty()
         || !item.subtitle.is_empty()
-        || !item.activities.is_empty();
-    let flags = u8::from(secondary) | u8::from(item.has_active_call) * 2 | u8::from(private) * 4;
+        || !item.activities.is_empty()
+        || !item.presence.is_empty()
+}
+fn nav_metrics(item: &NavItem, compact: bool) -> (u8, f32) {
+    if matches!(item.kind.as_str(), "category" | "section") {
+        return (128, 30.);
+    }
+    let private = matches!(item.kind.as_str(), "dm" | "group");
+    let secondary = nav_secondary(item);
+    let flags = u8::from(secondary)
+        | u8::from(item.has_active_call) * 2
+        | u8::from(private) * 4
+        | u8::from(compact) * 8;
     (
         flags,
         if private {
             if item.has_active_call && secondary {
-                70.
+                if compact { 60. } else { 66. }
             } else {
-                56.
+                if compact { 46. } else { 54. }
             }
         } else {
-            38.
+            if compact { 34. } else { 38. }
         },
     )
+}
+
+const WIDE_SHELL: f32 = 1200.;
+const NARROW_SHELL: f32 = 840.;
+
+fn inline_members_sidebar(ctx: &egui::Context) -> bool {
+    ctx.content_rect().width() >= WIDE_SHELL
+        && ctx.content_rect().width() - 378. - 222. >= chat::minimum_chat_pane_width(ctx)
 }
 pub(super) fn fitted_text(
     ui: &mut egui::Ui,
@@ -81,6 +95,16 @@ pub(super) fn fitted_text(
     size: f32,
     color: Color32,
 ) -> egui::Response {
+    fitted_text_width(ui, rect, text, size, color).0
+}
+
+fn fitted_text_width(
+    ui: &mut egui::Ui,
+    rect: egui::Rect,
+    text: &str,
+    size: f32,
+    color: Color32,
+) -> (egui::Response, f32) {
     let mut job = egui::text::LayoutJob::simple(
         text.split_whitespace().collect::<Vec<_>>().join(" "),
         egui::FontId::proportional(size),
@@ -90,18 +114,72 @@ pub(super) fn fitted_text(
     job.wrap.max_rows = 1;
     job.wrap.break_anywhere = true;
     let galley = ui.fonts_mut(|fonts| fonts.layout_job(job));
+    let width = galley.size().x.min(rect.width());
     let position = rect.left_center() - egui::vec2(0., galley.size().y / 2.);
     ui.painter()
         .with_clip_rect(rect)
         .galley(position, galley, color);
-    ui.interact(
-        rect,
-        ui.id()
-            .with(("fit-text", rect.left().to_bits(), rect.top().to_bits())),
-        egui::Sense::hover(),
-    )
-    .on_hover_text(text)
+    let response = ui
+        .interact(
+            rect,
+            ui.id()
+                .with(("fit-text", rect.left().to_bits(), rect.top().to_bits())),
+            egui::Sense::hover(),
+        )
+        .on_hover_text(text);
+    (response, width)
 }
+
+enum IdentityPart<'a> {
+    Text(std::sync::Arc<egui::Galley>),
+    Emoji(&'a str),
+}
+
+fn identity_parts<'a>(
+    ui: &egui::Ui,
+    text: &'a str,
+    font: egui::FontId,
+    color: Color32,
+    width: f32,
+) -> (Vec<IdentityPart<'a>>, f32) {
+    use unicode_segmentation::UnicodeSegmentation;
+    let mut parts = Vec::new();
+    let mut used = 0.;
+    let mut start = 0;
+    let append_text = |parts: &mut Vec<IdentityPart<'a>>, text: &str, width: f32| {
+        if text.is_empty() || width <= 0. {
+            return 0.;
+        }
+        let mut job = egui::text::LayoutJob::simple(text.to_owned(), font.clone(), color, width);
+        job.wrap.max_rows = 1;
+        job.wrap.break_anywhere = true;
+        let galley = ui.fonts_mut(|fonts| fonts.layout_job(job));
+        let advance = galley.size().x;
+        parts.push(IdentityPart::Text(galley));
+        advance
+    };
+    for (index, element) in text
+        .grapheme_indices(true)
+        .filter(|(_, element)| super::is_color_emoji(element))
+        .take(12)
+    {
+        used += append_text(&mut parts, &text[start..index], width - used);
+        if used + font.size > width {
+            return (parts, used);
+        }
+        parts.push(IdentityPart::Emoji(element));
+        used += font.size;
+        start = index + element.len();
+    }
+    used += append_text(&mut parts, &text[start..], width - used);
+    (parts, used)
+}
+
+pub(super) fn contains_color_emoji(text: &str) -> bool {
+    use unicode_segmentation::UnicodeSegmentation;
+    !text.is_ascii() && text.graphemes(true).any(super::is_color_emoji)
+}
+
 fn paint_activity(ui: &egui::Ui, rect: egui::Rect, music: bool) {
     let color = Color32::from_rgb(35, 165, 90);
     let stroke = egui::Stroke::new(1.6_f32, color);
@@ -233,7 +311,7 @@ fn connection_notice_height(state: &AppSnapshot, compact: bool) -> f32 {
 fn left_footer_height(state: &AppSnapshot, compact: bool, update_visible: bool) -> f32 {
     (if state.signed_in { 78. } else { 110. })
         + connection_notice_height(state, compact)
-        + if update_visible { 58. } else { 0. }
+        + if update_visible { 48. } else { 0. }
         + if own_game(state).is_some() { if compact { 42. } else { 64. } } else { 0. }
         + if state.voice_rejoin != VoiceRejoinState::Inactive { 96. }
             else if state.voice_connected || state.voice_connecting { 64. }
@@ -535,6 +613,266 @@ pub(super) fn icon_button(
     response
 }
 impl NotDiscordUi {
+    fn paint_identity_parts(
+        &mut self,
+        ui: &egui::Ui,
+        rect: egui::Rect,
+        parts: Vec<IdentityPart<'_>>,
+        font: egui::FontId,
+        color: Color32,
+    ) {
+        let painter = ui.painter().with_clip_rect(rect);
+        let mut x = rect.left();
+        for part in parts {
+            match part {
+                IdentityPart::Text(galley) => {
+                    let position = egui::pos2(x, rect.center().y - galley.size().y / 2.);
+                    x += galley.size().x;
+                    painter.galley(position, galley, color);
+                }
+                IdentityPart::Emoji(emoji) => {
+                    let image = egui::Rect::from_center_size(
+                        egui::pos2(x + font.size / 2., rect.center().y),
+                        egui::Vec2::splat(font.size),
+                    );
+                    if ui.is_rect_visible(image) {
+                        let (texture, failed) =
+                            self.unicode_emoji_texture(ui.ctx(), emoji, font.size);
+                        if let Some(texture) = texture {
+                            painter.image(
+                                texture.id(),
+                                image,
+                                egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1., 1.)),
+                                Color32::WHITE,
+                            );
+                        } else if failed {
+                            painter.text(
+                                image.center(),
+                                egui::Align2::CENTER_CENTER,
+                                emoji,
+                                font.clone(),
+                                color,
+                            );
+                        } else {
+                            for offset in [-0.18, 0., 0.18] {
+                                painter.circle_filled(
+                                    image.center() + egui::vec2(font.size * offset, 0.),
+                                    (font.size * 0.045).max(1.),
+                                    self.theme.muted.gamma_multiply(0.45),
+                                );
+                            }
+                        }
+                    }
+                    x += font.size;
+                }
+            }
+        }
+    }
+
+    pub(super) fn paint_identity_emojis(
+        &mut self,
+        ui: &egui::Ui,
+        rect: egui::Rect,
+        text: &str,
+        size: f32,
+        color: Color32,
+    ) -> f32 {
+        let font = egui::FontId::proportional(size);
+        let (parts, width) = identity_parts(ui, text, font.clone(), color, rect.width());
+        self.paint_identity_parts(ui, rect, parts, font, color);
+        width
+    }
+
+    pub(super) fn identity_button(
+        &mut self,
+        ui: &mut egui::Ui,
+        text: &str,
+        size: f32,
+    ) -> egui::Response {
+        if !self.prefs.color_name_emojis || !contains_color_emoji(text) {
+            return ui.add(
+                egui::Label::new(theme::author_text(text, size))
+                    .truncate()
+                    .sense(egui::Sense::click()),
+            );
+        }
+        let font = theme::author_font_id(size);
+        let color = self.theme.ink;
+        let (parts, width) = identity_parts(ui, text, font.clone(), color, ui.available_width());
+        let (rect, response) =
+            ui.allocate_exact_size(egui::vec2(width, size + 3.), egui::Sense::click());
+        response.widget_info(|| {
+            egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), text)
+        });
+        self.paint_identity_parts(ui, rect, parts, font, color);
+        response.on_hover_text(text)
+    }
+
+    fn identity_focus(&self, ui: &egui::Ui, response: &egui::Response) {
+        if response.enabled() && response.has_focus() {
+            ui.painter().rect_stroke(
+                response.rect.shrink(1.),
+                5.,
+                egui::Stroke::new(1.5_f32, self.theme.accent),
+                egui::StrokeKind::Inside,
+            );
+        }
+    }
+
+    fn identity_highlight(
+        &self,
+        rect: egui::Rect,
+        surface: Color32,
+        palette: Option<NameplatePalette>,
+    ) -> egui::Shape {
+        let tint = palette
+            .filter(|_| !self.prefs.lightweight_appearance)
+            .and_then(|palette| {
+                theme::nameplate_tint(
+                    palette,
+                    surface,
+                    &[self.theme.ink, self.theme.muted, self.theme.accent],
+                )
+            });
+        let Some(tint) = tint else {
+            return egui::Shape::rect_filled(rect, 5., surface);
+        };
+        let mut mesh = egui::Mesh::default();
+        for (pos, color) in [
+            (rect.left_top(), tint),
+            (rect.right_top(), surface),
+            (rect.right_bottom(), surface),
+            (rect.left_bottom(), tint),
+        ] {
+            mesh.colored_vertex(pos, color);
+        }
+        mesh.add_triangle(0, 1, 2);
+        mesh.add_triangle(0, 2, 3);
+        egui::Shape::mesh(mesh)
+    }
+
+    fn server_tag_size(&self, ui: &egui::Ui, tag: &ServerTag) -> egui::Vec2 {
+        let label = ui.painter().layout_no_wrap(
+            tag.text.clone(),
+            egui::FontId::proportional(11.),
+            self.theme.ink,
+        );
+        let badge_width = if !self.prefs.lightweight_appearance && tag.badge.is_some() {
+            17.
+        } else {
+            0.
+        };
+        egui::vec2(label.size().x + 10. + badge_width, 17.)
+    }
+
+    fn paint_server_tag(&mut self, ui: &mut egui::Ui, rect: egui::Rect, tag: &ServerTag) {
+        if !ui.is_rect_visible(rect) {
+            return;
+        }
+        let painter = ui.painter();
+        painter.rect_filled(rect, 4., self.theme.selected);
+        let mut left = rect.left() + 5.;
+        if !self.prefs.lightweight_appearance {
+            if let Some(badge) = tag.badge.as_deref().filter(|hash| {
+                hash.len() == 32
+                    && hash.bytes().all(|byte| byte.is_ascii_hexdigit())
+                    && notdiscord_core::parsing::valid_id(&tag.guild_id)
+            }) {
+                let url = format!(
+                    "https://cdn.discordapp.com/clan-badges/{}/{badge}.png?size=32",
+                    tag.guild_id
+                );
+                let icon = egui::Rect::from_center_size(
+                    egui::pos2(left + 7., rect.center().y),
+                    egui::Vec2::splat(14.),
+                );
+                if let Some(texture) = self.pictures.texture_sized(&url, 32) {
+                    painter.image(
+                        texture.id(),
+                        icon,
+                        egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1., 1.)),
+                        Color32::WHITE,
+                    );
+                }
+                left += 17.;
+            }
+        }
+        painter.text(
+            egui::pos2(left, rect.center().y),
+            egui::Align2::LEFT_CENTER,
+            &tag.text,
+            egui::FontId::proportional(11.),
+            self.theme.ink,
+        );
+        let label = format!("Etiqueta de servidor {}", tag.text);
+        let response = ui.interact(
+            rect,
+            ui.id()
+                .with(("server-tag", rect.min.x.to_bits(), rect.min.y.to_bits())),
+            egui::Sense::hover(),
+        );
+        response.widget_info(|| {
+            egui::WidgetInfo::labeled(egui::WidgetType::Label, ui.is_enabled(), &label)
+        });
+        response.on_hover_text(label);
+    }
+
+    pub(super) fn server_tag_inline(&mut self, ui: &mut egui::Ui, tag: Option<&ServerTag>) {
+        if let Some(tag) = tag.filter(|_| self.prefs.show_server_tags) {
+            let size = self.server_tag_size(ui, tag);
+            if size.x <= ui.available_width() {
+                let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
+                self.paint_server_tag(ui, rect, tag);
+            }
+        }
+    }
+
+    pub(super) fn fitted_identity(
+        &mut self,
+        ui: &mut egui::Ui,
+        rect: egui::Rect,
+        text: &str,
+        size: f32,
+        color: Color32,
+        tag: Option<&ServerTag>,
+    ) {
+        let mut name_rect = rect;
+        let tag = tag.filter(|_| self.prefs.show_server_tags).and_then(|tag| {
+            let tag_size = self.server_tag_size(ui, tag);
+            if rect.width() < tag_size.x + 42. {
+                return None;
+            }
+            name_rect.max.x -= tag_size.x + 6.;
+            Some((tag, tag_size))
+        });
+        let end = if self.prefs.color_name_emojis
+            && contains_color_emoji(text)
+            && ui.is_rect_visible(name_rect)
+        {
+            let width = self.paint_identity_emojis(ui, name_rect, text, size, color);
+            ui.interact(
+                name_rect,
+                ui.id()
+                    .with(("identity", rect.min.x.to_bits(), rect.min.y.to_bits())),
+                egui::Sense::hover(),
+            )
+            .on_hover_text(text);
+            name_rect.left() + width
+        } else {
+            let (_, width) = fitted_text_width(ui, name_rect, text, size, color);
+            name_rect.left() + width
+        };
+        if let Some((tag, tag_size)) = tag {
+            let tag_rect = egui::Rect::from_center_size(
+                egui::pos2(
+                    end.min(name_rect.right()) + 6. + tag_size.x / 2.,
+                    rect.center().y,
+                ),
+                tag_size,
+            );
+            self.paint_server_tag(ui, tag_rect, tag);
+        }
+    }
     fn presence_line(
         &mut self,
         ui: &mut egui::Ui,
@@ -610,9 +948,15 @@ impl NotDiscordUi {
             egui::pos2(left.min(rect.right()), rect.top()),
             rect.right_bottom(),
         );
-        fitted_text(ui, text_rect, &detail, 12., self.theme.muted);
+        self.fitted_identity(ui, text_rect, &detail, 12., self.theme.muted, None);
     }
     pub(super) fn draw_shell(&mut self, ctx: &egui::Context, state: &AppSnapshot) {
+        let viewport_width = ctx.content_rect().width();
+        let narrow = viewport_width < NARROW_SHELL;
+        let navigation_folded = egui::Id::new("shell-folded-navigation");
+        let nav_open = !narrow || !ctx.data(|data| data.get_temp(navigation_folded).unwrap_or(true));
+        let rail_width = if narrow { 72. } else { 86. };
+        let nav_width = if narrow { 218. } else { 292. };
         let title = if state.selected_guild_id.is_empty() {
             crate::updates::installed_label()
         } else {
@@ -624,12 +968,14 @@ impl NotDiscordUi {
                 .map(|name|format!("{} · {}",crate::updates::installed_label(),name))
                 .unwrap_or_else(crate::updates::installed_label)
         };
-        if self.window_title != title {
-            ctx.send_viewport_cmd(egui::ViewportCommand::Title(format!(
-                "{} — {}",
-                title, state.channel_name
-            )));
-            self.window_title = title.clone();
+        let caption = if state.channel_name.is_empty() {
+            title.clone()
+        } else {
+            format!("{title} — {}", state.channel_name)
+        };
+        if self.window_title != caption {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Title(caption.clone()));
+            self.window_title = caption.clone();
         }
         egui::TopBottomPanel::top("window-chrome")
             .exact_height(32.)
@@ -643,13 +989,19 @@ impl NotDiscordUi {
                 ui.horizontal_centered(|ui| {
                     ui.label(RichText::new("●").color(self.theme.accent))
                         .on_hover_text(format!("{} · {}", state.connection, state.status));
-                    ui.label(
-                        RichText::new(format!("{} — {}", title, state.channel_name)).size(12.),
-                    );
                     let drag = ui.allocate_response(
                         egui::vec2((ui.available_width() - 110.).max(0.), 26.),
-                        egui::Sense::drag(),
+                        egui::Sense::click_and_drag(),
                     );
+                    drag.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, ui.is_enabled(), &caption));
+                    if self.prefs.color_name_emojis && contains_color_emoji(&caption) {
+                        self.paint_identity_emojis(ui, drag.rect, &caption, 12., self.theme.ink);
+                    } else {
+                        ui.painter().with_clip_rect(drag.rect.intersect(ui.clip_rect())).text(
+                            drag.rect.left_center(), egui::Align2::LEFT_CENTER,
+                            &caption, egui::FontId::proportional(12.), self.theme.ink,
+                        );
+                    }
                     if drag.drag_started() {
                         ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag)
                     }
@@ -669,9 +1021,7 @@ impl NotDiscordUi {
                     }
                 });
             });
-        let header_split = ctx
-            .data(|data| data.get_temp::<f32>(egui::Id::new("shell-header-split")))
-            .unwrap_or(378.);
+        let header_split = if narrow { 85. } else { rail_width + nav_width };
         let header = egui::TopBottomPanel::top("header")
             .exact_height(54.)
             .frame(
@@ -685,13 +1035,22 @@ impl NotDiscordUi {
                     ui.allocate_ui_with_layout(
                         egui::vec2(
                             (header_split - ui.cursor().left() - ui.spacing().item_spacing.x)
-                                .max(200.),
+                                .max(0.),
                             38.,
                         ),
                         Layout::left_to_right(Align::Center),
                         |ui| {
                             ui.spacing_mut().item_spacing.x = 10.;
-                            self.logo(ui, 27.);
+                            if narrow {
+                                let label = if nav_open { "Plegar conversaciones" } else { "Mostrar conversaciones" };
+                                let button = ui.add_sized([36., 34.], egui::Button::new("☰")).on_hover_text(label);
+                                button.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, label));
+                                if button.clicked() && ui.is_enabled() {
+                                    ctx.data_mut(|data| data.insert_temp(navigation_folded, nav_open));
+                                }
+                            }
+                            self.logo(ui, if narrow { 23. } else { 27. });
+                            if narrow { return; }
                             let (rect, _) = ui.allocate_exact_size(
                                 egui::vec2(ui.available_width(), 38.),
                                 egui::Sense::hover(),
@@ -714,7 +1073,7 @@ impl NotDiscordUi {
                             );
                         },
                     );
-                    ui.add_space(18.);
+                    ui.add_space(if narrow { 3. } else { 18. });
                     self.draw_header(ui, state);
                 });
             });
@@ -783,8 +1142,15 @@ impl NotDiscordUi {
                     });
                 });
         }
+        if narrow {
+            let footer = left_footer_height(state, ctx.content_rect().height() < 420., self.updater.control_visible());
+            egui::TopBottomPanel::bottom("narrow-account-space")
+                .exact_height(footer)
+                .frame(egui::Frame::new().fill(self.theme.panel))
+                .show(ctx, |_| {});
+        }
         let rail = egui::SidePanel::left("server-rail")
-            .exact_width(86.)
+            .exact_width(rail_width)
             .resizable(false)
             .frame(
                 egui::Frame::new()
@@ -793,7 +1159,9 @@ impl NotDiscordUi {
             )
             .show(ctx, |ui| {
                 if self.background_blocked() || super::autoscroll::cancelling(ui.ctx()) { ui.disable(); }
-                let footer = left_footer_height(state, ctx.content_rect().height() < 420., self.updater.control_visible());
+                let footer = if narrow { 0. } else {
+                    left_footer_height(state, ctx.content_rect().height() < 420., self.updater.control_visible())
+                };
                 let available = ui.available_rect_before_wrap();
                 let reserved = egui::Rect::from_min_max(available.min, egui::pos2(available.right(), (available.bottom() - footer).max(available.top())));
                 let mut content = ui.new_child(egui::UiBuilder::new().id_salt("rail-content").max_rect(reserved));
@@ -934,8 +1302,8 @@ impl NotDiscordUi {
                         order.store(ui.ctx());
                     });
             });
-        let navigation = egui::SidePanel::left("conversation-sidebar")
-            .exact_width(292.)
+        let navigation = nav_open.then(|| egui::SidePanel::left("conversation-sidebar")
+            .exact_width(nav_width)
             .resizable(false)
             .frame(
                 egui::Frame::new()
@@ -945,7 +1313,7 @@ impl NotDiscordUi {
             .show(ctx, |ui| {
                 if self.background_blocked() || super::autoscroll::cancelling(ui.ctx()) { ui.disable(); }
                 let compact_footer = ctx.content_rect().height() < 420.;
-                let footer = left_footer_height(state, compact_footer, self.updater.control_visible());
+                let footer = if narrow { 0. } else { left_footer_height(state, compact_footer, self.updater.control_visible()) };
                 let available = ui.available_rect_before_wrap();
                 let reserved = egui::Rect::from_min_max(available.min, egui::pos2(available.right(), (available.bottom() - footer).max(available.top())));
                 let mut content = ui.new_child(egui::UiBuilder::new().id_salt("conversation-content").max_rect(reserved));
@@ -1035,7 +1403,7 @@ impl NotDiscordUi {
                                 }
                                 NavigationRow::Item(item) => {
                                     if hidden_by_category(ui.ctx(), state, item) { continue; }
-                                    let (flags, base) = nav_metrics(item);
+                                    let (flags, base) = nav_metrics(item, self.prefs.compact);
                                     let members=state.guild_voice_members.iter().filter(|member|matches!(item.kind.as_str(),"voice"|"stage")&&member.guild_id==state.selected_guild_id&&member.channel_id==item.id).collect::<Vec<_>>();
                                     let games=members.iter().filter(|member|!guild_voice_game(state,member).is_empty()).count();
                                     let flags = u64::from(flags) | ((members.len() as u64) << 8) | ((games as u64)<<32);
@@ -1092,7 +1460,7 @@ impl NotDiscordUi {
                         );
                     }
                 });
-            });
+            }));
         let mut members_left = None;
         let dm_sidebar = state.selected_guild_id.is_empty() && state.selected_channel_kind == "dm";
         let sidebar_visible = if dm_sidebar {
@@ -1105,8 +1473,7 @@ impl NotDiscordUi {
         let members_width = 222.;
         // Left panels have already consumed their actual widths. Budget the
         // remaining space rather than assuming a fixed viewport/rail offset.
-        let fits_members = ctx.available_rect().width() - members_width
-            >= chat::minimum_chat_pane_width(ctx);
+        let fits_members = inline_members_sidebar(ctx);
         if sidebar_visible
             && fits_members
             && state.view == "chat"
@@ -1164,11 +1531,8 @@ impl NotDiscordUi {
                 }
                 }
             });
-        let split = navigation.response.rect.right();
-        ctx.data_mut(|data| data.insert_temp(egui::Id::new("shell-header-split"), split));
-        if (split - header_split).abs() > 0.1 {
-            ctx.request_repaint();
-        }
+        let rail_rect = rail.response.rect;
+        let navigation_rect = navigation.as_ref().map(|panel| panel.response.rect).unwrap_or(rail_rect);
         let painter = ctx.layer_painter(egui::LayerId::new(
             egui::Order::Middle,
             egui::Id::new("shell-dividers"),
@@ -1176,7 +1540,7 @@ impl NotDiscordUi {
         let stroke = egui::Stroke::new(1.0_f32, self.theme.line);
         let top = header.response.rect.top();
         let body_top = header.response.rect.bottom();
-        let bottom = navigation.response.rect.bottom();
+        let bottom = navigation_rect.bottom();
         let viewport = ctx.content_rect();
         for y in [top, body_top] {
             painter.line_segment(
@@ -1187,7 +1551,10 @@ impl NotDiscordUi {
                 stroke,
             );
         }
-        painter.line_segment([egui::pos2(split, top), egui::pos2(split, bottom)], stroke);
+        if nav_open {
+            let split = navigation_rect.right();
+            painter.line_segment([egui::pos2(split, if narrow { body_top } else { top }), egui::pos2(split, bottom)], stroke);
+        }
         painter.line_segment(
             [
                 egui::pos2(rail.response.rect.right(), body_top),
@@ -1332,7 +1699,7 @@ impl NotDiscordUi {
         let available = ui.available_width();
         let show_search = !state.selected_channel_id.is_empty()
             && matches!(state.view.as_str(), "chat" | "pins" | "search" | "history");
-        let size = if available < 480. { 26. } else { 36. };
+        let size = if available < 480. { 32. } else { 36. };
         let guild_voice = !state.selected_guild_id.is_empty()
             && state.selected_channel_kind == "voice";
         let calls = (state.selected_guild_id.is_empty() || guild_voice)
@@ -1348,13 +1715,14 @@ impl NotDiscordUi {
         let buttons =
             usize::from(calls) * (if guild_voice { 1 } else { 2 })
                 + usize::from(pins) + usize::from(add) + usize::from(members);
-        let voice_label_extra = 0.;
+        let narrow = ui.ctx().content_rect().width() < NARROW_SHELL;
         let search_width = if show_search {
-            (available - voice_label_extra - buttons as f32 * (size + 3.) - 100.).clamp(100., 220.)
+            (available - buttons as f32 * (size + 3.) - 140.)
+                .clamp(64., if narrow { 112. } else { 220. })
         } else {
             0.
         };
-        let actions_width = search_width + voice_label_extra
+        let actions_width = search_width
             + if buttons > 0 {
                 10. + buttons as f32 * size + (buttons - 1) as f32 * 3.
             } else {
@@ -1363,12 +1731,14 @@ impl NotDiscordUi {
         let (rect, _) = ui.allocate_exact_size(egui::vec2(available, 38.), egui::Sense::hover());
         let actions_left = (rect.right() - actions_width).max(rect.left());
         let mut text_left = rect.left();
-        if state.selected_guild_id.is_empty() && state.view == "chat" {
-            if let Some(item) = state
+        let direct_message = (state.selected_guild_id.is_empty() && state.view == "chat")
+            .then(|| state
                 .direct_messages
                 .iter()
-                .find(|item| item.id == state.selected_channel_id)
-            {
+                .find(|item| item.id == state.selected_channel_id))
+            .flatten();
+        if actions_left - text_left >= 120. {
+            if let Some(item) = direct_message {
                 let picture = egui::Rect::from_center_size(
                     egui::pos2(text_left + 16., rect.center().y),
                     egui::vec2(32., 32.),
@@ -1402,7 +1772,7 @@ impl NotDiscordUi {
                 state.channel_name
             ),
         };
-        fitted_text(
+        self.fitted_identity(
             ui,
             egui::Rect::from_min_max(
                 egui::pos2(text_left.min(actions_left), rect.top()),
@@ -1414,6 +1784,7 @@ impl NotDiscordUi {
             &heading,
             17.,
             self.theme.ink,
+            direct_message.and_then(|item| item.recipient_server_tag.as_deref()),
         );
         if !show_search {
             self.search_open = false;
@@ -1495,27 +1866,24 @@ impl NotDiscordUi {
                         })
                         .clicked()
                 {
-                    let narrow = ui.ctx().content_rect().width() - 364. < 560.;
+                    let narrow = !inline_members_sidebar(ui.ctx());
                     if state.selected_guild_id.is_empty() && state.selected_channel_kind == "dm" {
                         if narrow {
-                            self.prefs.show_dm_profile = true;
                             self.dialog = Some(Dialog::DmProfile);
                         } else {
                             self.prefs.show_dm_profile = !self.prefs.show_dm_profile;
                         }
                     } else if state.selected_guild_id.is_empty() {
                         if narrow {
-                            self.prefs.show_group_members = true;
                             self.dialog = Some(Dialog::Members);
                         } else {
                             self.prefs.show_group_members = !self.prefs.show_group_members;
                         }
-                        if self.prefs.show_group_members {
+                        if narrow || self.prefs.show_group_members {
                             self.simple("group-members");
                         }
                     } else {
                         if narrow {
-                            self.prefs.show_server_members = true;
                             self.dialog = Some(Dialog::Members);
                         } else {
                             self.prefs.show_server_members = !self.prefs.show_server_members;
@@ -1534,7 +1902,7 @@ impl NotDiscordUi {
                     bordered(
                         egui::TextEdit::singleline(&mut self.search)
                             .id(egui::Id::new("message-search"))
-                            .hint_text("Buscar mensajes  ⌕"),
+                            .hint_text(if narrow { "Buscar" } else { "Buscar mensajes  ⌕" }),
                     ).focus_id(egui::Id::new("message-search")),
                 );
                 self.search_rect = response.rect;
@@ -1609,25 +1977,20 @@ impl NotDiscordUi {
             return;
         }
         let private = matches!(item.kind.as_str(), "dm" | "group");
-        let (_, height) = nav_metrics(item);
+        let (_, height) = nav_metrics(item, self.prefs.compact);
         let (rect, response) = ui.allocate_exact_size(
             egui::vec2(ui.available_width(), height),
             egui::Sense::click(),
         );
         let response=response.on_hover_cursor(egui::CursorIcon::PointingHand);
         let selected = item.id == state.selected_channel_id;
-        let hovered = ui.rect_contains_pointer(rect);
+        let hovered = ui.is_enabled() && ui.rect_contains_pointer(rect);
         if selected || hovered {
-            ui.painter().rect_filled(
-                rect,
-                5.,
-                if hovered {
-                    self.theme.surface
-                } else {
-                    self.theme.selected
-                },
-            );
+            let surface = if selected { self.theme.selected } else { self.theme.hover };
+            let nameplate = if hovered && self.prefs.highlight_profiles { item.recipient_nameplate } else { None };
+            ui.painter().add(self.identity_highlight(rect, surface, nameplate));
         }
+        self.identity_focus(ui, &response);
         let mut left = rect.left() + 8.;
         let mut right = rect.right() - 8.;
         let mut voice_join = None;
@@ -1745,16 +2108,13 @@ impl NotDiscordUi {
             } else {
                 ""
             };
-            let secondary = has_status(&item.custom_status, item.custom_status_emoji.as_ref())
-                || !item.activities.is_empty()
-                || !item.activity_text.is_empty()
-                || !fallback.is_empty();
+            let secondary = nav_secondary(item);
             let text_height = 20.
                 + if secondary { 18. } else { 0. }
                 + if item.has_active_call { 16. } else { 0. };
             let mut top = rect.center().y - text_height / 2.;
             let name_rect = egui::Rect::from_min_size(egui::pos2(left, top), egui::vec2(width, 20.));
-            fitted_text(ui, name_rect, &item.name, 16., text_color);
+            self.fitted_identity(ui, name_rect, &item.name, 16., text_color, item.recipient_server_tag.as_deref());
             theme::highlighted_control_feedback(&response);
             top += 20.;
             if item.has_active_call {
@@ -1791,7 +2151,7 @@ impl NotDiscordUi {
                 egui::pos2(left, rect.top()),
                 egui::pos2(right.max(left), rect.bottom()),
             );
-            fitted_text(ui, name_rect, &item.name, 16., text_color);
+            self.fitted_identity(ui, name_rect, &item.name, 16., text_color, None);
             theme::highlighted_control_feedback(&response);
         }
         if voice_join.as_ref().is_some_and(|(_,clicked)|*clicked) {
@@ -2114,18 +2474,17 @@ impl NotDiscordUi {
                             egui::Popup::menu(&avatar)
                                 .id(avatar.id.with("account-left-menu"))
                                 .show(|ui| self.account_menu(ui, state));
-                            let name = ui.add_sized(
-                                [128., 32.],
-                                egui::Button::new(
-                                    RichText::new(if user.name.is_empty() {
-                                        "Sin sesión"
-                                    } else {
-                                        &user.name
-                                    })
-                                    .strong(),
-                                )
-                                .truncate(),
-                            );
+                            let name_text = if user.name.is_empty() { "Sin sesión" } else { &user.name };
+                            let name = if self.prefs.color_name_emojis && contains_color_emoji(name_text) {
+                                let (rect, response) = ui.allocate_exact_size(egui::vec2(128., 32.), egui::Sense::click());
+                                let fill = if response.hovered() || response.has_focus() { self.theme.hover } else { self.theme.surface };
+                                ui.painter().rect_filled(rect, 5., fill);
+                                self.paint_identity_emojis(ui, rect.shrink(5.), name_text, 14., self.theme.ink);
+                                response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), name_text));
+                                response.on_hover_text(name_text)
+                            } else {
+                                ui.add_sized([128., 32.], egui::Button::new(RichText::new(name_text).strong()).truncate())
+                            };
                             egui::Popup::menu(&name).show(|ui| self.account_menu(ui, state));
                             if icon_button(ui, Icon::Mic, 32., !state.signed_in, state.self_mute)
                                 .on_hover_text("Silenciar micrófono")
@@ -2189,7 +2548,7 @@ impl NotDiscordUi {
                         if connection_notice_visible(state) { self.draw_connection_notice(ui, state, compact); }
                         if self.updater.control_visible() {
                             ui.separator();
-                            self.updater.button(ui);
+                            self.updater.button(ui, update_would_interrupt_call(state));
                         }
                     });
             });
@@ -2394,9 +2753,12 @@ impl NotDiscordUi {
         let response=response.on_hover_cursor(egui::CursorIcon::PointingHand);
         let live=state.user_presences.get(&member.user.id);
         let presence=live.map(|presence|presence.status.as_str()).unwrap_or(&member.presence);
-        if ui.rect_contains_pointer(rect) {
-            ui.painter().rect_filled(rect, 5., self.theme.surface);
+        let known = state.search_people.iter().find(|person| person.id == member.user.id);
+        if self.prefs.highlight_profiles && ui.is_enabled() && ui.rect_contains_pointer(rect) {
+            let palette = known.and_then(|person| person.nameplate_palette).or(member.user.nameplate_palette);
+            ui.painter().add(self.identity_highlight(rect, self.theme.hover, palette));
         }
+        self.identity_focus(ui, &response);
         let picture = egui::Rect::from_center_size(
             egui::pos2(rect.left() + 8. + avatar_size / 2., rect.center().y),
             egui::Vec2::splat(avatar_size),
@@ -2439,7 +2801,9 @@ impl NotDiscordUi {
             egui::vec2(width, 21.),
         );
         let name_color = self.readable_role(member.role_color);
-        fitted_text(ui, name_rect, &name, name_size, name_color);
+        let tag = known.filter(|person| person.server_tag.is_some() || person.server_tag_removed)
+            .unwrap_or(&member.user).server_tag.as_deref();
+        self.fitted_identity(ui, name_rect, &name, name_size, name_color, tag);
         theme::highlighted_control_feedback(&response);
         let fallback = presence_label(presence);
         self.presence_line(
@@ -2683,6 +3047,8 @@ impl NotDiscordUi {
                 name: item.name.clone(),
                 display_name: item.name.clone(),
                 avatar_url: item.icon_url.clone(),
+                server_tag: item.recipient_server_tag.clone(),
+                nameplate_palette: item.recipient_nameplate,
                 ..Default::default()
             });
         let live = state.user_presences.get(id);
@@ -2696,7 +3062,9 @@ impl NotDiscordUi {
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.add_space(4.);
-                if self.profile_avatar_button(ui, &person, presence,80.).clicked() {
+                let avatar = self.profile_avatar_button(ui, &person, presence,80.);
+                self.identity_focus(ui, &avatar);
+                if avatar.clicked() {
                     self.open_profile_avatar(&person);
                 }
                 ui.add_space(12.);
@@ -2709,7 +3077,17 @@ impl NotDiscordUi {
                 } else {
                     &person.display_name
                 };
-                fitted_text(ui, name_rect, name, 20., self.theme.ink);
+                if self.prefs.highlight_profiles && ui.is_enabled()
+                    && (ui.rect_contains_pointer(name_rect) || avatar.has_focus()) {
+                    let palette = item.recipient_nameplate.or(person.nameplate_palette);
+                    ui.painter().add(self.identity_highlight(
+                        name_rect.expand2(egui::vec2(3., 0.)), self.theme.hover, palette,
+                    ));
+                }
+                let known = state.search_people.iter()
+                    .find(|known| known.id == person.id && (known.server_tag.is_some() || known.server_tag_removed));
+                let tag = known.unwrap_or(&person).server_tag.as_deref();
+                self.fitted_identity(ui, name_rect, name, 20., self.theme.ink, tag);
                 if !person.username.is_empty() {
                     let (rect, _) = ui.allocate_exact_size(
                         egui::vec2(ui.available_width(), 21.),
@@ -2744,7 +3122,8 @@ impl NotDiscordUi {
                         if let Some(emoji) = emoji {
                             self.emoji(ui, emoji, 17.);
                         }
-                        ui.add(egui::Label::new(custom).wrap());
+                        let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 19.), egui::Sense::hover());
+                        self.fitted_identity(ui, rect, custom, 14., self.theme.ink, None);
                     });
                 }
                 ui.add_space(12.);
@@ -2841,21 +3220,23 @@ impl NotDiscordUi {
                 ui.add_space(15.);
                 let details = state.profile_details.as_ref();
                 let webhook=details.is_some_and(|details|details.is_webhook);
-                ui.horizontal(|ui| {
-                    if self.profile_avatar_button(ui,person,details.map(|p|p.presence.as_str()).unwrap_or(""),88.).clicked() {self.open_profile_avatar(person);}
+                let highlight = ui.painter().add(egui::Shape::Noop);
+                let identity = ui.horizontal(|ui| {
+                    let avatar = self.profile_avatar_button(ui,person,details.map(|p|p.presence.as_str()).unwrap_or(""),88.);
+                    self.identity_focus(ui, &avatar);
+                    if avatar.clicked() {self.open_profile_avatar(person);}
                     ui.vertical(|ui| {
-                        ui.label(
-                            RichText::new(if !webhook && !state.selected_guild_id.is_empty()
+                        let name = if !webhook && !state.selected_guild_id.is_empty()
                                 && details.is_some_and(|details|details.guild_id==state.selected_guild_id) {
                                 state.guild_display_name(person)
                             } else if person.display_name.is_empty() {
                                 &person.name
                             } else {
                                 &person.display_name
-                            })
-                            .size(27.)
-                            .strong(),
-                        );
+                            };
+                        let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 34.), egui::Sense::hover());
+                        self.fitted_identity(ui, rect, name, 27., self.theme.ink,
+                            if webhook { None } else { person.server_tag.as_deref() });
                         ui.label(
                             RichText::new(format!("@{}", person.username)).color(self.theme.muted),
                         );
@@ -2867,13 +3248,20 @@ impl NotDiscordUi {
                                 if let Some(e) = &d.custom_status_emoji {
                                     self.emoji(ui, e, 18.);
                                 }
-                                ui.label(&d.custom_status);
+                                let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 19.), egui::Sense::hover());
+                                self.fitted_identity(ui, rect, &d.custom_status, 14., self.theme.ink, None);
                             });
                         } else {
                             ui.label(&state.profile_subtitle);
                         }
                     });
+                    avatar.has_focus()
                 });
+                if self.prefs.highlight_profiles && ui.is_enabled()
+                    && (ui.rect_contains_pointer(identity.response.rect) || identity.inner) {
+                    let palette = if webhook { None } else { person.nameplate_palette };
+                    ui.painter().set(highlight, self.identity_highlight(identity.response.rect, self.theme.hover, palette));
+                }
                 if !state.profile_subtitle.is_empty() {
                     ui.add(egui::Label::new(RichText::new(&state.profile_subtitle).color(self.theme.muted)).wrap());
                 }
@@ -3064,6 +3452,24 @@ fn role_color(color: i32, fallback: Color32) -> Color32 {
 #[cfg(test)]
 mod shell_tests {
     use super::*;
+    #[test]
+    fn conversation_density_measures_live_presence_and_explicit_subtitles_equally() {
+        let live = NavItem {
+            kind: "dm".into(),
+            presence: "idle".into(),
+            has_active_call: true,
+            ..Default::default()
+        };
+        let explicit = NavItem {
+            presence: String::new(),
+            subtitle: "Ausente".into(),
+            ..live.clone()
+        };
+        for compact in [false, true] {
+            assert_eq!(nav_metrics(&live, compact), nav_metrics(&explicit, compact));
+        }
+        assert!(nav_metrics(&live, true).1 < nav_metrics(&live, false).1);
+    }
     #[test]
     fn retry_click_belongs_to_the_offer_that_received_the_press() {
         let (mut app, mut commands) = harness();

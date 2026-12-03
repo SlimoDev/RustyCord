@@ -119,6 +119,7 @@ impl NotDiscordUi {
         if self.search_open {push(Surface::Search,"search-completion");}
         if let Some(dialog)=&self.dialog {
             let id=match dialog {
+                Dialog::GameProfile(_) => "game-profile",
                 Dialog::Settings=>"settings-dialog", Dialog::Sounds=>"sound-settings", Dialog::Media=>"media-settings",
                 Dialog::Members=>"channel-members-dialog", Dialog::DmProfile=>"dm-profile-dialog",
                 Dialog::GuildInvite(_)=>"guild-invite-dialog", Dialog::Sources=>"share-source-selector",
@@ -221,7 +222,7 @@ impl NotDiscordUi {
                 ctx.set_transform_layer(egui::LayerId::new(egui::Order::Foreground,
                     egui::Id::new("settings-dialog")), egui::emath::TSTransform::IDENTITY);
             }
-            Surface::Picker => { self.picker = None; self.emojis = Vec::new(); }
+            Surface::Picker => self.close_content_picker(),
             Surface::Viewer => {
                 if let Some(viewer) = self.viewer.take() {
                     self.pictures.stop();

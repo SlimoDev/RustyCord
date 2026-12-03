@@ -11,6 +11,11 @@ fn browser_link(value: &str) -> bool {
 fn gif_url(value: &str) -> bool {
     notdiscord_core::parsing::gif_page(value) || notdiscord_core::parsing::direct_animation(value)
 }
+fn component_animation<'a>(component: &ChatComponent, message: &'a ChatMessage) -> Option<&'a ChatAttachment> {
+    message.attachments.iter().find(|attachment| {
+        attachment.animated && notdiscord_core::parsing::media_descriptor(attachment).matches_url(&component.url)
+    })
+}
 /// Link-preview text and the media card come from separate bounded parsers.
 /// Suppress only the redundant wrapper for a recognized GIF that has its own
 /// media representation. An article which happens to contain a GIF keeps its
@@ -90,18 +95,18 @@ impl NotDiscordUi {
                                 if !component.url.is_empty() { shown_media.push(&component.url); }
                                 if duplicate { return; }
                                 if component.spoiler {
-                                    ui.collapsing("Mostrar contenido oculto", |ui| self.component_media(ui, component));
-                                } else { self.component_media(ui, component); }
+                                    ui.collapsing("Mostrar contenido oculto", |ui| self.component_media(ui, component, message));
+                                } else { self.component_media(ui, component, message); }
                             }
                             13 => {
-                                if gif_url(&component.url) {
+                                if gif_url(&component.url) || component_animation(component, message).is_some() {
                                     let duplicate = shown_media.iter().any(|known|
                                         notdiscord_core::parsing::same_media_resource(known, &component.url));
                                     if duplicate { return; }
                                     shown_media.push(&component.url);
                                     if component.spoiler {
-                                        ui.collapsing("Mostrar contenido oculto", |ui| self.component_media(ui, component));
-                                    } else { self.component_media(ui, component); }
+                                        ui.collapsing("Mostrar contenido oculto", |ui| self.component_media(ui, component, message));
+                                    } else { self.component_media(ui, component, message); }
                                 } else {
                                     let name = if component.text.is_empty() { "Archivo adjunto" } else { &component.text };
                                     self.received_link(ui, name, &component.url, false);
@@ -145,7 +150,8 @@ impl NotDiscordUi {
         }
         let mut shown_media: Vec<&str> = Vec::new();
         for component in message.components.iter().take(40).filter(|component|
-            matches!(component.kind, 11..=13) && resources::is_image_url(&component.url)) {
+            matches!(component.kind, 11..=13) && (resources::is_image_url(&component.url)
+                || component_animation(component, message).is_some())) {
             let duplicate = message.attachments.iter().any(|attachment|
                 notdiscord_core::parsing::same_media_resource(&attachment.url, &component.url)
                     || attachment.preview_url.as_deref().is_some_and(|poster|
@@ -166,7 +172,19 @@ impl NotDiscordUi {
             else { draw(ui); }
         }
     }
-    fn component_media(&mut self, ui: &mut egui::Ui, component: &ChatComponent) {
+    fn component_media(&mut self, ui: &mut egui::Ui, component: &ChatComponent, message: &ChatMessage) {
+        if let Some(attachment) = component_animation(component, message) {
+            use notdiscord_core::parsing::prefer_media_url;
+            let url = prefer_media_url(&attachment.url, &component.url);
+            let poster = attachment.preview_url.as_deref()
+                .map_or(url, |poster| prefer_media_url(poster, &component.url));
+            if let Some(source) = attachment.animation_url.as_deref() {
+                resources::remember_source(url, prefer_media_url(source, &component.url));
+            }
+            self.media_card(ui, url, poster,
+                true, "GIF", Some((attachment.width.max(0) as u32, attachment.height.max(0) as u32)));
+            return;
+        }
         let gif = gif_url(&component.url);
         if !gif && !component.text.is_empty() { selectable_message_label(ui, RichText::new(&component.text).size(self.prefs.chat_size)); }
         if gif || notdiscord_core::parsing::trusted_media(&component.url) && resources::is_image_url(&component.url) {

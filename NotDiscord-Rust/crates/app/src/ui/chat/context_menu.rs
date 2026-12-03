@@ -183,8 +183,8 @@ impl NotDiscordUi {
             ui.separator();
         }
         if ui.button("Reintentar vista previa").on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
-            self.pictures.retry(poster, 384);
-            self.pictures.retry(url, 384);
+            self.pictures.retry_preview(poster, 384);
+            if url != poster { self.pictures.retry_preview(url, 384); }
             ui.close();
         }
         ui.separator();

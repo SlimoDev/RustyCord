@@ -1,12 +1,12 @@
 //! Bounded catalog work and the sole per-account picker-history writer.
 use super::*;
 use crate::pickers::{CatalogRequest, GifPage};
-use tokio_util::sync::CancellationToken;
 
 #[derive(Default)]
 pub(super) struct GifState {
     cache: VecDeque<Cached>,
-    jobs: HashMap<String, Job>,
+    job: Option<Job>,
+    queued: VecDeque<CatalogRequest>,
     removals: HashSet<String>,
     revision: u64,
     favorite_epoch: u64,
@@ -21,21 +21,25 @@ struct Cached {
 }
 struct Job {
     id: String,
+    endpoint: String,
+    request: CatalogRequest,
     watchers: Vec<CatalogRequest>,
-    cancel: CancellationToken,
     started: Instant,
-    coalesced: bool,
+    favorite_epoch: u64,
 }
 impl GifState {
     #[cfg(test)]
     pub(super) fn is_empty(&self) -> bool {
-        self.cache.is_empty() && self.jobs.is_empty()
+        self.cache.is_empty() && self.job.is_none() && self.queued.is_empty()
     }
     pub(super) fn clear(&mut self) {
-        for job in self.jobs.values() {
-            job.cancel.cancel();
-        }
         *self = Self::default();
+    }
+    fn cancel_opening(&mut self, opening: &str) {
+        self.queued.retain(|request| request.opening != opening);
+        if let Some(job) = &mut self.job {
+            job.watchers.retain(|request| request.opening != opening);
+        }
     }
     fn invalidate_favorites(&mut self) {
         self.cache.retain(|entry| entry.mode != "favorites");
@@ -51,8 +55,10 @@ impl GifState {
         })?;
         let entry = self.cache.remove(index)?;
         let mut page = entry.page.clone();
-        page.has_more |= page.items.len() > request.limit;
-        page.items.truncate(request.limit);
+        if matches!(request.mode.as_str(), "trending" | "search") {
+            page.has_more |= page.items.len() > request.limit;
+            page.items.truncate(request.limit);
+        }
         self.cache.push_back(entry);
         Some(page)
     }
@@ -81,6 +87,49 @@ impl GifState {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn canceling_a_picker_removes_observers_without_releasing_the_active_read() {
+        let old = CatalogRequest { opening: "old".into(), ..Default::default() };
+        let retained = CatalogRequest { opening: "other".into(), ..Default::default() };
+        let mut state = GifState {
+            job: Some(Job {
+                id: "read".into(),
+                endpoint: "gifs/trending-gifs".into(),
+                request: old.clone(),
+                watchers: vec![old.clone(), retained.clone()],
+                started: Instant::now(),
+                favorite_epoch: 0,
+            }),
+            queued: VecDeque::from([old, retained.clone()]),
+            ..Default::default()
+        };
+        state.cancel_opening("old");
+        assert_eq!(state.queued, VecDeque::from([retained.clone()]));
+        assert_eq!(state.job.as_ref().unwrap().watchers, vec![retained]);
+        state.cancel_opening("other");
+        assert!(state.queued.is_empty());
+        assert!(state.job.as_ref().unwrap().watchers.is_empty());
+    }
+
+    #[test]
+    fn a_cached_favorites_read_keeps_all_confirmed_results() {
+        let mut state = GifState::default();
+        let request = CatalogRequest { mode: "favorites".into(), limit: 96, ..Default::default() };
+        state.insert(&request, GifPage {
+            items: vec![pickers::GifItem::default(); 120],
+            ..Default::default()
+        });
+        let cached = state.cached(&request).unwrap();
+        assert_eq!(cached.items.len(), 120);
+        assert!(!cached.has_more);
+    }
+}
+
 impl Controller {
     fn gif_scope(&self, value: &Value) -> bool {
         s(value, "owner") == self.me()
@@ -101,7 +150,7 @@ impl Controller {
             json!({"stamp":request,"page":page,"error":error,"metrics":metrics}),
         );
     }
-    pub(super) fn gif_catalog_action(&mut self, mut action: UiAction) -> Result<(), String> {
+    pub(super) fn gif_catalog_action(&mut self, action: UiAction) -> Result<(), String> {
         let request: CatalogRequest =
             serde_json::from_str(&action.extra).map_err(|_| "Consulta GIF sin correlación")?;
         let scope = serde_json::to_value(&request).unwrap_or_default();
@@ -116,93 +165,94 @@ impl Controller {
             return Err("Consulta GIF inválida".into());
         }
         let endpoint = pickers::endpoint(&request.mode, &request.query, request.limit)?;
-        if self.transport_suspended() && self.gif_state.cached(&request).is_none() {
-            self.gif_reply(&request, None, super::connection::OFFLINE);
+        self.gif_state.cancel_opening(&request.opening);
+        if self.reply_gif_if_available(&request) {
             return Ok(());
         }
-        if request.mode == "favorites" && !self.gif_state.removals.is_empty() {
-            self.gif_reply(
-                &request,
-                None,
-                "Se está conciliando un favorito. Vuelve a abrir Guardados al terminar.",
-            );
+        if let Some(job) = &mut self.gif_state.job
+            && job.endpoint == endpoint
+            && job.request.limit == request.limit
+            && (request.mode != "favorites" || job.favorite_epoch == self.gif_state.favorite_epoch)
+            && job.watchers.len() < 8
+        {
+            job.watchers.push(request);
             return Ok(());
         }
-        // A newer intent replaces old observers from this opening, even when
-        // mode/query changed. Cancel work that no longer has a consumer.
-        for job in self.gif_state.jobs.values_mut() {
-            job.watchers.retain(|old| old.opening != request.opening);
-        }
-        if let Some(page) = self.gif_state.cached(&request) {
-            for job in self.gif_state.jobs.values() {
-                if job.watchers.is_empty() {
-                    job.cancel.cancel();
-                }
-            }
-            let metrics = json!({"cache_hit":true,"coalesced_job":false,"job_elapsed_ms":0,"items":page.items.len(),"estimated_cache_bytes":self.gif_state.cache.iter().map(|entry|entry.bytes).sum::<usize>()});
-            self.gif_reply_metrics(&request, Some(page), "", metrics);
+        if self.gif_state.queued.len() >= 8 {
+            self.gif_reply(&request, None, "Hay demasiadas consultas GIF pendientes. Reintenta.");
             return Ok(());
         }
-        if let Some(job) = self.gif_state.jobs.get_mut(&endpoint) {
-            if job.watchers.len() < 8 {
-                job.watchers.push(request);
-                job.coalesced = true;
-            } else {
-                self.gif_reply(
-                    &request,
-                    None,
-                    "Hay demasiadas consultas GIF pendientes. Reintenta.",
-                );
-            }
-            return Ok(());
-        }
-        for job in self.gif_state.jobs.values() {
-            if job.watchers.is_empty() {
-                job.cancel.cancel();
-            }
-        }
-        if self.gif_state.jobs.len() >= 4 {
-            self.gif_reply(
-                &request,
-                None,
-                "La consulta anterior se está cancelando. Reintenta.",
-            );
-            return Ok(());
-        }
-        let api = self.api()?;
-        let id = uuid::Uuid::new_v4().to_string();
-        let cancel = CancellationToken::new();
-        self.gif_state.jobs.insert(
-            endpoint.clone(),
-            Job {
-                id: id.clone(),
-                watchers: vec![request.clone()],
-                cancel: cancel.clone(),
-                started: Instant::now(),
-                coalesced: false,
-            },
-        );
-        action.kind = "__gifs".into();
-        action.id = endpoint.clone();
-        // The favorites read also serves the explicit status check: one request.
-        let once = request.mode == "favorites";
-        action.extra =
-            json!({"job":id,"stamp":request,"favoriteEpoch":self.gif_state.favorite_epoch})
-                .to_string();
-        self.launch(action,None,async move{tokio::select!{_=cancel.cancelled()=>Ok(json!({"cancelled":true})),value=async{if once {api.get_once(&endpoint).await} else {api.get(&endpoint).await}}=>value.map_err(|error|error.to_string())}});
+        self.gif_state.queued.push_back(request);
+        self.start_next_gif_catalog();
         Ok(())
+    }
+    fn reply_gif_if_available(&mut self, request: &CatalogRequest) -> bool {
+        if request.mode == "favorites" && !self.gif_state.removals.is_empty() {
+            self.gif_reply(request, None, "Se está confirmando un cambio de favoritos. Reintenta al terminar.");
+            return true;
+        }
+        if let Some(page) = self.gif_state.cached(request) {
+            let metrics = json!({"cache_hit":true,"coalesced_job":false,"job_elapsed_ms":0,"items":page.items.len(),"estimated_cache_bytes":self.gif_state.cache.iter().map(|entry|entry.bytes).sum::<usize>()});
+            self.gif_reply_metrics(request, Some(page), "", metrics);
+            return true;
+        }
+        if self.transport_suspended() {
+            self.gif_reply(request, None, super::connection::OFFLINE);
+            return true;
+        }
+        false
+    }
+    fn start_next_gif_catalog(&mut self) {
+        while self.gif_state.job.is_none() {
+            let Some(request) = self.gif_state.queued.pop_front() else { return };
+            if request.owner != self.me()
+                || request.generation != self.state.notification_generation
+                || self.reply_gif_if_available(&request)
+            {
+                continue;
+            }
+            let endpoint = match pickers::endpoint(&request.mode, &request.query, request.limit) {
+                Ok(endpoint) => endpoint,
+                Err(error) => {
+                    self.gif_reply(&request, None, &error);
+                    continue;
+                }
+            };
+            let api = match self.api() {
+                Ok(api) => api,
+                Err(error) => {
+                    self.gif_reply(&request, None, &error);
+                    continue;
+                }
+            };
+            let id = uuid::Uuid::new_v4().to_string();
+            let action = UiAction {
+                kind: "__gifs".into(),
+                id: id.clone(),
+                ..Default::default()
+            };
+            self.gif_state.job = Some(Job {
+                id,
+                endpoint: endpoint.clone(),
+                request: request.clone(),
+                watchers: vec![request],
+                started: Instant::now(),
+                favorite_epoch: self.gif_state.favorite_epoch,
+            });
+            // Changing views discards delivery to the previous observer. It
+            // does not free the request slot before the active read finishes.
+            self.launch(action, None, async move {
+                Ok(match api.get_once(&endpoint).await {
+                    Ok(value) => json!({"result":value}),
+                    Err(error) => json!({"error":error.to_string()}),
+                })
+            });
+        }
     }
     pub(super) fn cancel_gif_catalog(&mut self, extra: &str) {
         let value: Value = serde_json::from_str(extra).unwrap_or_default();
-        if !self.gif_scope(&value) {
-            return;
-        }
-        let opening = s(&value, "opening");
-        for job in self.gif_state.jobs.values_mut() {
-            job.watchers.retain(|request| request.opening != opening);
-            if job.watchers.is_empty() {
-                job.cancel.cancel();
-            }
+        if self.gif_scope(&value) {
+            self.gif_state.cancel_opening(&s(&value, "opening"));
         }
     }
     pub(super) fn complete_gif_catalog(
@@ -210,74 +260,52 @@ impl Controller {
         action: &UiAction,
         value: &Value,
     ) -> Result<(), String> {
-        let extra: Value = serde_json::from_str(&action.extra).unwrap_or_default();
-        if self
-            .gif_state
-            .jobs
-            .get(&action.id)
-            .is_none_or(|job| job.id != s(&extra, "job"))
-        {
+        if self.gif_state.job.as_ref().is_none_or(|job| job.id != action.id) {
             return Ok(());
         }
-        let job = self.gif_state.jobs.remove(&action.id).unwrap();
-        if value["cancelled"].as_bool() == Some(true) {
-            for request in job.watchers {
-                self.gif_reply(&request, None, "Consulta cancelada. Puedes reintentar.");
-            }
-            return Ok(());
+        let job = self.gif_state.job.take().unwrap();
+        self.deliver_gif_catalog(job, value);
+        self.start_next_gif_catalog();
+        Ok(())
+    }
+    fn deliver_gif_catalog(&mut self, job: Job, envelope: &Value) {
+        let request = &job.request;
+        if request.owner != self.me() || request.generation != self.state.notification_generation {
+            return;
         }
-        let request: CatalogRequest =
-            serde_json::from_value(extra["stamp"].clone()).map_err(|_| "Consulta GIF inválida")?;
-        if request.mode == "favorites"
-            && extra["favoriteEpoch"].as_u64() != Some(self.gif_state.favorite_epoch)
-        {
-            for request in job.watchers {
-                self.gif_reply(
-                    &request,
-                    None,
-                    "Los guardados cambiaron durante la carga. Vuelve a abrirlos.",
-                );
-            }
-            return Ok(());
-        }
-        let page = match pickers::parse(value, &request.mode, request.limit) {
+        let error = s(envelope, "error");
+        let page = if !error.is_empty() {
+            Err(error)
+        } else if request.mode == "favorites" && job.favorite_epoch != self.gif_state.favorite_epoch {
+            Err("Los guardados cambiaron durante la carga. Puedes reintentar.".into())
+        } else {
+            pickers::parse(&envelope["result"], &request.mode, request.limit)
+        };
+        let page = match page {
             Ok(page) => page,
             Err(error) => {
                 for request in job.watchers {
                     self.gif_reply(&request, None, &error);
                 }
-                return Ok(());
+                return;
             }
         };
         if request.mode == "favorites" {
-            self.reconcile_picker_favorites(&s(value, "settings"));
+            self.reconcile_picker_favorites(&s(&envelope["result"], "settings"));
             self.data("gif-favorites-update",json!({"owner":self.me(),"generation":self.state.notification_generation,"page":page}));
         }
-        self.gif_state.insert(&request, page.clone());
-        let metrics = json!({"cache_hit":false,"coalesced_job":job.coalesced,"job_elapsed_ms":job.started.elapsed().as_millis().min(u64::MAX as u128)as u64,"items":page.items.len(),"estimated_cache_bytes":self.gif_state.cache.iter().map(|entry|entry.bytes).sum::<usize>()});
+        self.gif_state.insert(request, page.clone());
+        let metrics = json!({"cache_hit":false,"coalesced_job":job.watchers.len()>1,"job_elapsed_ms":job.started.elapsed().as_millis().min(u64::MAX as u128)as u64,"items":page.items.len(),"estimated_cache_bytes":self.gif_state.cache.iter().map(|entry|entry.bytes).sum::<usize>()});
         for request in job.watchers {
             self.gif_reply_metrics(&request, Some(page.clone()), "", metrics.clone());
         }
-        Ok(())
     }
     pub(super) fn gif_failed(&mut self, action: &UiAction) {
         if action.kind == "__gifs" {
-            let extra: Value = serde_json::from_str(&action.extra).unwrap_or_default();
-            if self
-                .gif_state
-                .jobs
-                .get(&action.id)
-                .is_some_and(|job| job.id == s(&extra, "job"))
-                && let Some(job) = self.gif_state.jobs.remove(&action.id)
-            {
-                for request in job.watchers {
-                    self.gif_reply(
-                        &request,
-                        None,
-                        "No se pudo cargar el catálogo. Puedes reintentar.",
-                    );
-                }
-            }
+            let _ = self.complete_gif_catalog(
+                action,
+                &json!({"error":"No se pudo cargar el catálogo. Puedes reintentar."}),
+            );
         } else if action.kind == "__gif-remote-remove" {
             self.gif_state.removals.remove(&action.id);
             self.data("gif-favorite-result",json!({"owner":self.me(),"generation":self.state.notification_generation,"url":action.id,"operation":serde_json::from_str::<Value>(&action.extra).unwrap_or_default()["operation"],"confirmed":false,"error":"No se confirmó la eliminación. Se consultará de nuevo antes de otra escritura."}));

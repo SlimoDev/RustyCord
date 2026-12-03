@@ -95,7 +95,10 @@ impl Controller {
         if action.extra.len()>8192 {return Err("Consulta de juegos demasiado grande.".into());}
         let stamp:Value=serde_json::from_str(&action.extra).map_err(|_|"Consulta de juegos sin correlación.")?;
         if !self.game_scope(&stamp) {return Ok(());}
-        if self.transport_suspended() {return Ok(());}
+        if self.transport_suspended() {
+            self.data("game-catalog", json!({"stamp":stamp, "items":[], "error":"Esperando conexión."}));
+            return Ok(());
+        }
         let editor=s(&stamp,"editor");let opening=s(&stamp,"opening");
         if editor.is_empty()||editor.len()>160||editor.chars().any(char::is_control)
             || uuid::Uuid::parse_str(&opening).is_err()||uuid::Uuid::parse_str(&s(&stamp,"request")).is_err()
@@ -133,6 +136,10 @@ impl Controller {
     fn pump_game_catalog(&mut self)->Result<(),String> {
         while let Some(request)=self.game_catalog.queued.pop_front() {
             if !self.game_scope(&request.stamp) {continue;}
+            if self.transport_suspended() {
+                self.game_reply(&request, Vec::new(), "Esperando conexión.");
+                continue;
+            }
             if let Some(items)=self.game_catalog.cached(&request.lookup) {self.game_reply(&request,items,"");continue;}
             let lookup=match &request.lookup {
                 Lookup::Query(query)=>Lookup::Query(query.clone()),
@@ -154,7 +161,7 @@ impl Controller {
             self.launch(action,None,async move {
                 Ok(tokio::select! {
                     _=cancel.cancelled()=>json!({"cancelled":true}),
-                    result=tokio::time::timeout(Duration::from_secs(10),api.get(&endpoint))=>match result {
+                    result=tokio::time::timeout(Duration::from_secs(10),api.get_once(&endpoint))=>match result {
                         Ok(Ok(value))=>json!({"value":value}),
                         Ok(Err(error))=>json!({"error":match error.status {Some(401|403)=>"Discord no autorizó la consulta de juegos.",Some(404)=>"El catálogo de juegos no está disponible.",Some(429)=>"Discord pidió esperar antes de consultar juegos.",_=>"No se pudo consultar el catálogo de juegos. Puedes reintentar."}}),
                         Err(_)=>json!({"error":"La consulta de juegos tardó demasiado. Puedes reintentar."}),

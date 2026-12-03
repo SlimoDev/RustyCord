@@ -795,13 +795,35 @@ impl Controller {
             Err("Identificador no válido.".into())
         }
     }
-    fn remember(&mut self, p: Person) {
+    fn remember(&mut self, mut p: Person) {
         if p.id.is_empty() {
             return;
         }
         if self.people.len() >= 3000 && !self.people.contains_key(&p.id) {
             if let Some(key) = self.people.keys().next().cloned() {
                 self.people.remove(&key);
+            }
+        }
+        let previous = self.people.get(&p.id);
+        let tag_changed = (p.server_tag.is_some() || p.server_tag_removed)
+            && previous.is_none_or(|known|
+                known.server_tag != p.server_tag || known.server_tag_removed != p.server_tag_removed);
+        let nameplate_changed = p.nameplate_palette.is_some()
+            && previous.is_none_or(|known| known.nameplate_palette != p.nameplate_palette);
+        if let Some(previous) = previous { p.inherit_identity_appearance(previous); }
+        if tag_changed || nameplate_changed {
+            for item in self.state.direct_messages.iter_mut().filter(|item| item.recipient_id == p.id) {
+                if tag_changed { item.recipient_server_tag = p.server_tag.clone(); }
+                if nameplate_changed { item.recipient_nameplate = p.nameplate_palette; }
+            }
+            for person in self.state.search_people.iter_mut()
+                .chain(self.state.relationships.iter_mut().map(|relation| &mut relation.user))
+                .chain(self.state.group_members.iter_mut().map(|member| &mut member.user))
+                .chain(self.state.profile_user.iter_mut())
+                .chain(self.state.profile_details.iter_mut().map(|details| &mut details.user))
+                .filter(|person| person.id == p.id)
+            {
+                person.update_identity_appearance(&p);
             }
         }
         self.people.insert(p.id.clone(), p);
@@ -1459,7 +1481,9 @@ impl Controller {
             .chain(self.state.current_user.iter())
         {
             if ids.insert(p.id.clone()) {
-                list.push(p.clone())
+                let mut person = p.clone();
+                if let Some(known) = self.people.get(&p.id) { person.update_identity_appearance(known); }
+                list.push(person)
             }
         }
         if self.state.selected_guild_id.is_empty() {

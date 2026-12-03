@@ -28,6 +28,10 @@ pub struct NavItem {
     pub subtitle: String,
     pub presence: String,
     pub recipient_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub recipient_server_tag: Option<Box<ServerTag>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub recipient_nameplate: Option<NameplatePalette>,
     pub is_muted: bool,
     pub notifications_disabled: bool,
     pub guild_notifications: crate::notifications::GuildNotifications,
@@ -141,6 +145,55 @@ pub struct Person {
     pub username: String,
     pub display_name: String,
     pub is_bot: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub server_tag: Option<Box<ServerTag>>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub server_tag_removed: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub nameplate_palette: Option<NameplatePalette>,
+}
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "PascalCase")]
+pub struct ServerTag {
+    pub guild_id: String,
+    pub text: String,
+    pub badge: Option<String>,
+}
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum NameplatePalette {
+    Removed,
+    Crimson,
+    Berry,
+    Sky,
+    Teal,
+    Forest,
+    BubbleGum,
+    Violet,
+    Cobalt,
+    Clover,
+    Lemon,
+    White,
+}
+impl Person {
+    pub fn inherit_identity_appearance(&mut self, known: &Self) {
+        if self.server_tag.is_none() && !self.server_tag_removed {
+            self.server_tag = known.server_tag.clone();
+            self.server_tag_removed = known.server_tag_removed;
+        }
+        if self.nameplate_palette.is_none() {
+            self.nameplate_palette = known.nameplate_palette;
+        }
+    }
+    pub fn update_identity_appearance(&mut self, known: &Self) {
+        if known.server_tag.is_some() || known.server_tag_removed {
+            self.server_tag = known.server_tag.clone();
+            self.server_tag_removed = known.server_tag_removed;
+        }
+        if known.nameplate_palette.is_some() {
+            self.nameplate_palette = known.nameplate_palette;
+        }
+    }
 }
 #[derive(Clone, Debug, Serialize, Deserialize, Default, PartialEq)]
 #[serde(default, rename_all = "PascalCase")]
@@ -264,6 +317,15 @@ pub struct MentionGame {
     pub name:String,
     pub icon_url:Option<String>,
     pub restricted:bool,
+    pub profile: Option<Box<GameProfile>>,
+}
+#[derive(Clone, Debug, Serialize, Deserialize, Default, PartialEq)]
+#[serde(default, rename_all = "PascalCase")]
+pub struct GameProfile {
+    pub description: String,
+    pub banner: Option<String>,
+    pub steam_id: Option<u32>,
+    pub communities: Vec<String>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize, Default, PartialEq)]
 #[serde(default, rename_all = "PascalCase")]
@@ -273,6 +335,16 @@ pub struct ChatSticker {
     pub format_type: i32,
 }
 impl ChatSticker {
+    /// Static thumbnail. Format 3 (Lottie) is not an image and must not be
+    /// passed to a bitmap decoder. A name remains available for every format.
+    pub fn preview_url(&self) -> Option<String> {
+        if !crate::parsing::valid_id(&self.id) { return None; }
+        match self.format_type {
+            1 | 2 => Some(format!("https://cdn.discordapp.com/stickers/{}.png?size=128", self.id)),
+            4 => Some(format!("https://media.discordapp.net/stickers/{}.gif?size=128", self.id)),
+            _ => None,
+        }
+    }
     pub fn code(&self) -> String {
         let name = self.name.trim().trim_matches(':');
         if name.is_empty() {

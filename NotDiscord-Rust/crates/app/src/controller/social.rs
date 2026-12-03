@@ -15,6 +15,7 @@ where F: FnOnce(Method, String, Option<Value>) -> R, R: std::future::Future<Outp
 impl Controller {
     fn known_profile_person(&self,id:&str)->Person {
         let mut known=Person {id:id.into(),..Default::default()};
+        if let Some(person) = self.people.get(id) { known.inherit_identity_appearance(person); }
         for person in self.state.messages.iter().rev().map(|message|&message.author)
             .chain(self.people.get(id)).chain(self.state.current_user.iter())
             .chain(self.state.guild_members.iter().map(|member|&member.user))
@@ -26,6 +27,7 @@ impl Controller {
             if known.username.is_empty() {known.username=person.username.clone();}
             if known.display_name.is_empty() {known.display_name=person.display_name.clone();}
             if known.avatar_url.is_none() {known.avatar_url=person.avatar_url.clone();}
+            known.inherit_identity_appearance(person);
             known.is_bot|=person.is_bot;
         }
         if known.name.is_empty() {known.name="Usuario".into();}
@@ -1012,7 +1014,8 @@ impl Controller {
             self.remember(parsing::person(value));
         }
     }
-    pub(super) fn member(&self, user: Person, owner: &str) -> ChannelMember {
+    pub(super) fn member(&self, mut user: Person, owner: &str) -> ChannelMember {
+        if let Some(known) = self.people.get(&user.id) { user.inherit_identity_appearance(known); }
         let p = self
             .state
             .user_presences

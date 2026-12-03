@@ -46,7 +46,7 @@ impl NotDiscordUi {
             });
         }
         for url in media {
-            let gif = notdiscord_core::parsing::direct_gif(&url) || notdiscord_core::parsing::gif_page(&url);
+            let gif = notdiscord_core::parsing::direct_animation(&url) || notdiscord_core::parsing::gif_page(&url);
             self.media_card(ui, &url, &url, gif, if gif { "GIF" } else { "Imagen" }, None);
         }
     }

@@ -35,6 +35,8 @@ use std::{
     time::{Duration, Instant},
 };
 const BUDGET: usize = 8 * 1024 * 1024;
+pub(super) const GIF_PLAYBACK_DISABLED: &str =
+    "Activa «Permitir animaciones GIF y emojis personalizados» en Apariencia.";
 const MAX_TEXTURES: usize = 256;
 const AVATAR_SIDE: u32 = 384;
 const MAX_AVATAR_USERS: usize = 512;
@@ -64,6 +66,7 @@ struct MediaGeometry {
     slot: Option<(u32, u32)>,
     card_natural: Option<Vec2>,
     canvas: Option<(u32, u32)>,
+    poster: Option<String>,
     seen: u64,
 }
 #[derive(Clone)]
@@ -157,8 +160,8 @@ pub struct Pictures {
     animation_failed: Option<(String, String)>,
     animation_generation: Arc<AtomicU64>,
     animation_seen: bool,
-    // A bounded session cache preserves layout through Stop, Retry and texture
-    // eviction. It holds dimensions only, never a second copy of the frames.
+    // A bounded session cache retains geometry and poster URLs for the viewer.
+    // It holds no pixels.
     media_geometry: HashMap<String, MediaGeometry>,
     large: Option<(String, TextureHandle)>,
     avatar_sources: HashMap<String, (String, u64)>,
@@ -217,9 +220,10 @@ fn avatar_color(id: &str) -> egui::Color32 {
 pub struct Animation {
     pub url: String,
     pub canvas: (u32, u32),
-    pub frames: Vec<(TextureHandle, Duration)>,
-    pub index: usize,
-    pub next: Instant,
+    frames: AnimationFrames,
+    texture: TextureHandle,
+    index: usize,
+    next: Instant,
     started: Instant,
 }
 impl Drop for Pictures {
@@ -252,12 +256,13 @@ pub fn is_image_url(value: &str) -> bool {
         return false;
     }
     url::Url::parse(value).is_ok_and(|u| {
-        let path = u.path().to_ascii_lowercase();
-        [
-            ".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".tif", ".tiff", ".ico", ".avif",
-        ]
-        .iter()
-        .any(|extension| path.ends_with(extension))
+        let image = |format: &str| ["png", "jpg", "jpeg", "gif", "webp", "bmp", "tif", "tiff", "ico", "avif"]
+            .iter().any(|kind| format.eq_ignore_ascii_case(kind));
+        let mut formats = u.query_pairs().filter(|(key, _)| key.eq_ignore_ascii_case("format")).peekable();
+        if formats.peek().is_some() {
+            return formats.all(|(_, format)| image(&format));
+        }
+        u.path().rsplit_once('.').is_some_and(|(_, format)| image(format))
     })
 }
 static HTTP: OnceLock<Option<reqwest::blocking::Client>> = OnceLock::new();
@@ -430,7 +435,14 @@ fn http_image_error(status: reqwest::StatusCode) -> Option<String> {
 fn download_bytes_cancellable(url: &str, limit: u64, cancelled: impl Fn() -> bool) -> Result<Vec<u8>, String> {
     if cancelled() { return Err("Carga de imagen cancelada.".into()); }
     let source = gif_source::resolve(url,gif_source::Want::Animation,&cancelled)?;
-    let response = gif_source::get(&source,&cancelled).inspect_err(|_|gif_source::invalidate(url,&source))?;
+    let response = gif_source::follow(&source, &cancelled)?;
+    let status = response.status();
+    if let Some(error) = gif_source::provider_error(status) {
+        if !cancelled() && matches!(status.as_u16(), 401 | 403 | 404 | 410) {
+            gif_source::invalidate(url, &source, &error);
+        }
+        return Err(error);
+    }
     let length = response.content_length();
     response_bytes_cancellable(response, length, limit, cancelled)
 }
@@ -484,17 +496,7 @@ fn download_spool(
     cancelled: impl Fn() -> bool,
 ) -> Result<(EncodedSpool, reqwest::header::HeaderMap), String> {
     let url = gif_source::resolve(url,gif_source::Want::Poster,&cancelled)?;
-    let c = client().ok_or("No se pudo iniciar la descarga de la imagen.")?;
-    if cancelled() { return Err("Carga de imagen cancelada.".into()); }
-    if !cdn_ready() { return Err("Descarga aplazada: sigue vigente la espera indicada por el servidor.".into()); }
-    let response = c.get(&url).send().map_err(|e| {
-        if e.is_timeout() {
-            "La descarga de la imagen tardó demasiado. Puedes reintentar.".to_owned()
-        } else {
-            "No se pudo conectar con el servidor de la imagen.".to_owned()
-        }
-    })?;
-    if response.status().as_u16()==429 { cdn_rate_limited(response.headers()); }
+    let response = gif_source::follow(&url, &cancelled)?;
     if let Some(error) = http_image_error(response.status()) {
         return Err(error);
     }
@@ -673,7 +675,11 @@ impl Pictures {
     }
     #[cfg(any(test, feature = "offline-probes"))]
     pub(super) fn seed_sized_fixture(&mut self, ctx: &egui::Context, url: &str, side: u32) -> egui::TextureId {
-        let pixels = ColorImage::new([2, 2], vec![egui::Color32::from_rgb(30, 180, 70); 4]);
+        self.seed_sized_color_fixture(ctx, url, side, egui::Color32::from_rgb(30, 180, 70))
+    }
+    #[cfg(any(test, feature = "offline-probes"))]
+    pub(super) fn seed_sized_color_fixture(&mut self, ctx: &egui::Context, url: &str, side: u32, color: egui::Color32) -> egui::TextureId {
+        let pixels = ColorImage::new([2, 2], vec![color; 4]);
         let texture = ctx.load_texture("synthetic-custom-emoji", pixels, TextureOptions::NEAREST);
         let id = texture.id();
         if let Some((_, bytes, _)) = self.textures.insert(image_key(url, side), (texture, 16, self.clock)) {
@@ -798,6 +804,11 @@ impl Pictures {
                         decode_animation_checked(&bytes, || {
                             epoch.load(Ordering::Acquire) != generation
                         })
+                    }).and_then(|animation| {
+                        if animation.frames.len() == 1 {
+                            return Err("El origen devolvió un solo fotograma. Puedes ver la imagen fija o abrir el original.".into());
+                        }
+                        Ok(animation)
                     }))).unwrap_or_else(|_|Err("No se pudo decodificar este GIF. Puedes reintentar o abrir el original.".into()));
                 if epoch.load(Ordering::Acquire) != generation { continue; }
                 if done.send((generation, url, frames)).is_err() {
@@ -925,25 +936,20 @@ impl Pictures {
                 }
             };
             let canvas = decoded.canvas;
-            let frames = decoded.frames
-                .into_iter()
-                .enumerate()
-                .map(|(index, (w, h, pixels, delay))| {
-                    let texture = ctx.load_texture(
-                        format!("gif:{url}:{index}"),
-                        ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &pixels),
-                        TextureOptions::LINEAR,
-                    );
-                    (texture, delay)
-                })
-                .collect::<Vec<_>>();
-            if !frames.is_empty() {
+            let frames = decoded.frames;
+            if let Some((w, h, pixels, _)) = frames.first() {
+                let texture = ctx.load_texture(
+                    "gif-playback",
+                    ColorImage::from_rgba_unmultiplied([*w as usize, *h as usize], pixels),
+                    TextureOptions::LINEAR,
+                );
                 if url.len() <= 4096 { self.geometry_entry(&url).canvas = Some(canvas); }
                 let next = Instant::now();
                 self.animation = Some(Animation {
                     url,
                     canvas,
                     frames,
+                    texture,
                     index: 0,
                     next,
                     started: next,
@@ -963,7 +969,7 @@ impl Pictures {
             }
         }
         let entry = self.media_geometry.entry(url.into()).or_insert(MediaGeometry {
-            slot: None, card_natural: None, canvas: None, seen: self.clock,
+            slot: None, card_natural: None, canvas: None, poster: None, seen: self.clock,
         });
         entry.seen = self.clock;
         entry
@@ -985,6 +991,23 @@ impl Pictures {
         let entry = self.geometry_entry(url);
         let natural = entry.canvas.map(|(w, h)| egui::vec2(w as f32, h as f32)).unwrap_or(poster);
         *entry.card_natural.get_or_insert(natural)
+    }
+    pub(super) fn remember_gif_poster(&mut self, url: &str, poster: &str) {
+        if url != poster && url.len() <= 4096 && allowed(poster)
+            && !notdiscord_core::parsing::explicit_video(poster)
+        {
+            let entry = self.geometry_entry(url);
+            if entry.poster.as_deref() != Some(poster) {
+                entry.poster = Some(poster.into());
+            }
+        }
+    }
+    pub(super) fn gif_poster(&self, url: &str) -> Option<&str> {
+        self.media_geometry.get(url)?.poster.as_deref()
+    }
+    pub(super) fn is_gif(&self, url: &str) -> bool {
+        notdiscord_core::parsing::direct_animation(url) || notdiscord_core::parsing::gif_page(url)
+            || self.media_geometry.get(url).is_some_and(|entry| entry.slot.is_some())
     }
     /// Natural size for a GIF/WebP is its validated source canvas, including
     /// after playback has stopped. A reduced texture never defines 100% zoom.
@@ -1205,6 +1228,12 @@ impl Pictures {
         self.failures.retry(key);
         self.custom_animations.retry(url);
     }
+    pub(super) fn retry_preview(&mut self, url: &str, width: u32) {
+        if !self.pending.contains(&image_key(url, width)) {
+            gif_source::retry(url);
+            self.retry(url, width);
+        }
+    }
     pub fn retry_path(&mut self, path: &Path, width: u32) {
         let key=image_key(&format!("local:{}",path.to_string_lossy()),width);
         if self.pending.contains(&key) { return; }
@@ -1266,12 +1295,29 @@ impl Pictures {
     pub fn stop(&mut self) {
         self.image_generation.fetch_add(1, Ordering::AcqRel);
         self.pending.clear();
-        self.animation_generation.fetch_add(1, Ordering::AcqRel);
+        self.stop_animation();
+        self.large = None;
+    }
+    pub(super) fn stop_animation(&mut self) {
+        if self.animation.is_some() || self.animation_pending.is_some() {
+            self.animation_generation.fetch_add(1, Ordering::AcqRel);
+        }
         self.animation = None;
         self.animation_pending = None;
         self.animation_failed = None;
         self.suspended_animation = None;
-        self.large = None;
+    }
+    pub(super) fn stop_animation_for(&mut self, url: &str) {
+        if self.animation.as_ref().is_some_and(|playing| playing.url == url)
+            || self.animation_loading(url) || self.suspended_animation.as_deref() == Some(url)
+        {
+            self.stop_animation();
+        } else if self.animation_error(url).is_some() {
+            self.animation_failed = None;
+        }
+    }
+    pub(super) fn animation_occupied(&self) -> bool {
+        self.animation.is_some() || self.animation_pending.is_some() || self.suspended_animation.is_some()
     }
     pub(super) fn visual_suspension(&self) -> Arc<AtomicBool> { self.visual_suspended.clone() }
     pub(super) fn visuals_suspended(&self) -> bool { self.visual_suspended.load(Ordering::Acquire) }
@@ -1319,8 +1365,9 @@ impl Pictures {
         *self.avatar_cache.lock().unwrap_or_else(|e| e.into_inner()) = cache;
     }
     pub fn play(&mut self, _ctx: &egui::Context, url: String) {
+        if self.animation_loading(&url) { return; }
         gif_source::retry(&url);
-        self.stop();
+        self.stop_animation();
         if self.visuals_suspended() { self.suspended_animation = Some(url); return; }
         let generation = self.animation_generation.load(Ordering::Acquire);
         if self
@@ -1372,12 +1419,21 @@ impl Pictures {
         self.animation_seen = true;
         let now=Instant::now();
         if now >= a.next {
-            let(index,remaining)=animation_clock::source_frame(a.frames.iter().map(|(_,delay)|*delay),now.saturating_duration_since(a.started));
-            a.index=index;
+            let (index, remaining) = animation_clock::source_frame(
+                a.frames.iter().map(|(_, _, _, delay)| *delay), now.saturating_duration_since(a.started),
+            );
+            if a.index != index {
+                let (w, h, pixels, _) = &a.frames[index];
+                a.texture.set_partial(
+                    [0, 0], ColorImage::from_rgba_unmultiplied([*w as usize, *h as usize], pixels),
+                    TextureOptions::LINEAR,
+                );
+                a.index = index;
+            }
             a.next=now+remaining.max(Duration::from_nanos(1_000_000_000/30));
         }
         ctx.request_repaint_after(a.next.saturating_duration_since(Instant::now()));
-        Some(a.frames[a.index].0.clone())
+        Some(a.texture.clone())
     }
     pub fn animated_emoji(&mut self, ctx: &egui::Context, url: &str) -> Option<TextureHandle> {
         if self.visuals_suspended() { return None; }
@@ -1427,7 +1483,7 @@ impl Pictures {
         self.set_visual_suspended(minimized);
         self.custom_animations.finish_frame(minimized);
         if !minimized && self.animation.is_some() && !self.animation_seen {
-            self.stop();
+            self.stop_animation();
         }
     }
 }
@@ -1600,6 +1656,46 @@ mod tests {
             resolved_url(&page).as_deref(),
             Some("https://static.klipy.com/fixture.gif")
         );
+        let stale = "https://static.klipy.com/fixture.gif";
+        gif_source::invalidate(&page, stale, "HTTP 404");
+        assert!(!remember_source(&page, stale));
+        assert_eq!(gif_source::resolve(&page, gif_source::Want::Animation, || false).unwrap_err(), "HTTP 404");
+        let replacement = "https://static.klipy.com/updated-fixture.gif";
+        assert!(remember_source(&page, replacement));
+        assert_eq!(resolved_url(&page).as_deref(), Some(replacement));
+    }
+    #[test]
+    fn stopping_gif_leaves_still_work_intact_and_playback_reuses_its_texture() {
+        let ctx = egui::Context::default();
+        let mut pictures = Pictures::new(ctx.clone());
+        let (send, receive) = mpsc::channel();
+        pictures.animation_ready = receive;
+        let url = "https://cdn.discordapp.com/synthetic.gif";
+        let generation = pictures.animation_generation.load(Ordering::Acquire);
+        pictures.animation_pending = Some((generation, url.into()));
+        send.send((generation, url.into(), Ok(decode_animation_bytes(&gif_frames(2, 2000), || false)))).unwrap();
+        pictures.poll(&ctx);
+        let texture = pictures.animated(&ctx, url).unwrap().id();
+        let animation = pictures.animation.as_mut().unwrap();
+        animation.started = Instant::now() - Duration::from_secs(30);
+        animation.next = Instant::now();
+        let message = notdiscord_core::models::ChatMessage { channel_id: "10".into(), id: "20".into(), ..Default::default() };
+        pictures.begin_message_preview(&message);
+        let frame = pictures.animated(&ctx, url).unwrap();
+        assert_eq!(frame.id(), texture);
+        assert_eq!(pictures.animation.as_ref().unwrap().index, 1);
+        pictures.remember_message_preview(&ctx, url, url, &frame);
+        pictures.end_message_preview();
+        let deleted = notdiscord_core::models::ChatMessage { deleted: true, ..message };
+        pictures.begin_message_preview(&deleted);
+        assert_ne!(pictures.deleted_message_preview(url, url).unwrap().id(), texture);
+        pictures.end_message_preview();
+        pictures.pending.insert("still-image-fixture".into());
+        let image_generation = pictures.image_generation.load(Ordering::Acquire);
+        pictures.stop_animation();
+        assert!(pictures.animation.is_none());
+        assert!(pictures.pending.contains("still-image-fixture"));
+        assert_eq!(pictures.image_generation.load(Ordering::Acquire), image_generation);
     }
     #[test]
     fn animation_errors_are_visible_and_stale_completions_do_not_restore_them() {
@@ -1957,6 +2053,8 @@ mod tests {
         assert!(!is_image_url("https://example.com/image.png"));
         assert!(!is_image_url("https://cdn.discordapp.com/movie.mp4"));
         assert!(!is_image_url("https://cdn.discordapp.com/image.svg"));
+        assert!(is_image_url("https://media.discordapp.net/attachments/1/2/opaque?format=webp"));
+        assert!(!is_image_url("https://cdn.discordapp.com/thumbnail.gif?format=mp4"));
         assert!(
             http_image_error(reqwest::StatusCode::FORBIDDEN)
                 .unwrap()

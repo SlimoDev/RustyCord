@@ -728,13 +728,7 @@ impl NotDiscordUi {
                                     ui.set_max_width(ui.available_width());
                                     if !continuation {
                                         ui.horizontal(|ui| {
-                                            let author = ui.add(
-                                                    egui::Label::new(
-                                                        theme::author_text(message_display_name(m, state), 16.),
-                                                    )
-                                                    .truncate()
-                                                    .sense(egui::Sense::click()),
-                                                );
+                                            let author = self.identity_button(ui, message_display_name(m, state), 16.);
                                             theme::bare_text_link_feedback(ui, &author, author.rect, self.theme.ink);
                                             context_menu::capture(ui, &author, || context_menu::Target::Person(m.author.clone()));
                                             if author.clicked() {
@@ -745,6 +739,13 @@ impl NotDiscordUi {
                                                     "",
                                                     &m.channel_id,
                                                 );
+                                            }
+                                            if m.webhook_id.is_empty() && !m.forwarded {
+                                                let tag = state.search_people.iter()
+                                                    .find(|person| person.id == m.author.id
+                                                        && (person.server_tag.is_some() || person.server_tag_removed))
+                                                    .unwrap_or(&m.author).server_tag.as_deref();
+                                                self.server_tag_inline(ui, tag);
                                             }
                                             ui.label(
                                                 RichText::new(local_time(&m.timestamp))
@@ -783,6 +784,7 @@ impl NotDiscordUi {
                                         let content =
                                             readable_atoms(content, &reply.mentions,&reply.mention_games, state);
                                         let r = reply_preview(
+                                            self,
                                             ui,
                                             &format!("↳ {}: {}", author, short(&content, 110)),
                                             self.prefs.chat_size,
@@ -823,14 +825,16 @@ impl NotDiscordUi {
                                     } else {
                                         self.message_text(ui, &m.content, m, state);
                                         self.draw_message_rich(ui, m, state);
-                                        for sticker in &m.stickers {
-                                            self.message_text(ui, &sticker.code(), m, state);
+                                        for (index, sticker) in m.stickers.iter().enumerate() {
+                                            self.draw_sticker(ui, sticker, index < 3);
                                         }
                                     }
                                     if local { self.draw_local_attachments(ui); }
                                     for a in m.attachments.iter().filter(|attachment| !m.deleted && !m.components_v2
                                         && !m.components.iter().any(|component| matches!(component.kind, 11..=13)
-                                            && !component.url.is_empty() && notdiscord_core::parsing::same_media_resource(&component.url, &attachment.url))) {
+                                            && !component.url.is_empty()
+                                            && (notdiscord_core::parsing::same_media_resource(&component.url, &attachment.url)
+                                                || attachment.animated && notdiscord_core::parsing::media_descriptor(attachment).matches_url(&component.url)))) {
                                         let image = a
                                             .content_type
                                             .as_deref()
@@ -847,7 +851,7 @@ impl NotDiscordUi {
                                                 ui,
                                                 &a.url,
                                                 a.preview_url.as_deref().unwrap_or(&a.url),
-                                                a.animated || a.url.contains(".gif"),
+                                                a.animated || notdiscord_core::parsing::direct_animation(&a.url),
                                                 &a.name,
                                                 Some((
                                                     a.width.max(0) as u32,
@@ -1143,6 +1147,42 @@ impl NotDiscordUi {
         }
         response
     }
+    fn draw_sticker(&mut self, ui: &mut egui::Ui, sticker: &ChatSticker, show_image: bool) {
+        let code = sticker.code();
+        let Some(url) = show_image.then(|| sticker.preview_url()).flatten() else {
+            selectable_message_label(ui, RichText::new(code).color(self.theme.muted));
+            return;
+        };
+        // Reserve the final size before arrival, so downloading cannot move
+        // the reader's scroll anchor. Use only the shared still-image cache.
+        let side = ui.available_width().clamp(1., 128.);
+        let (rect, response) = ui.allocate_exact_size(egui::Vec2::splat(side), egui::Sense::click());
+        if !ui.is_rect_visible(rect) { return; }
+        response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, format!("Sticker {code}")));
+        if let Some(texture) = self.pictures.texture_sized(&url, 128) {
+            let size = texture.size_vec2();
+            let bounds = egui::Rect::from_center_size(rect.center(), size * (side / size.max_elem().max(1.)));
+            egui::Image::new(&texture).paint_at(ui, bounds);
+            if response.on_hover_text(format!("{code} · Copiar nombre")).clicked() {
+                ui.ctx().copy_text(code);
+            }
+        } else {
+            let failed = self.pictures.image_error(&url, 128).is_some();
+            ui.painter().rect_filled(rect, 8., self.theme.selected);
+            super::shell::fitted_text(ui, rect.shrink(6.), &code, 13., self.theme.ink);
+            if failed {
+                ui.painter().text(rect.center_bottom() - egui::vec2(0., 8.), egui::Align2::CENTER_BOTTOM,
+                    "↻ Reintentar", egui::FontId::proportional(12.), self.theme.ink);
+                if response.on_hover_text(format!("{code} · Volver a cargar este sticker")).clicked() {
+                    self.pictures.retry(&url, 128);
+                    ui.ctx().request_repaint();
+                }
+            } else {
+                response.on_hover_text(code);
+            }
+        }
+    }
+
     fn draw_call_record(
         &mut self,
         ui: &mut egui::Ui,
@@ -1383,7 +1423,7 @@ impl NotDiscordUi {
                 self.message_emoji(ui, &emoji, size * 1.4, &format!(":{}:",emoji.name));
             } else {
                 let url = whole.as_str();
-                let gif_preview = (notdiscord_core::parsing::direct_gif(url) || notdiscord_core::parsing::gif_page(url))
+                let gif_preview = (notdiscord_core::parsing::direct_animation(url) || notdiscord_core::parsing::gif_page(url))
                     && super::mentions::plain_text_at(source, source_start + whole.start());
                 if !gif_preview && history_link_activated(&selectable_link_label(ui,
                     theme::markdown_text(url, size, Color32::from_rgb(119,153,255), style), url)) {
@@ -1410,7 +1450,7 @@ impl NotDiscordUi {
         let mut start=0;
         let mut count=0;
         for (index,element) in text.grapheme_indices(true) {
-            if count>=64 || !element.chars().any(|ch|ch=='\u{fe0f}' || (0x1f000..=0x1faff).contains(&(ch as u32))) { continue; }
+            if count>=64 || !super::is_color_emoji(element) { continue; }
             if start<index { selectable_message_label(ui,theme::markdown_text(&text[start..index],size,color,style)); }
             self.message_emoji(ui,&StatusEmoji{name:element.into(),..Default::default()},size*1.3,element);
             count+=1;
@@ -1732,14 +1772,14 @@ impl NotDiscordUi {
         let (rect, slot_response) = ui.allocate_exact_size(size, egui::Sense::hover());
         let mut painted_rect=rect;
         if ui.is_rect_visible(rect) {
-            let texture = self
-                .pictures
-                .animated(ui.ctx(), url)
+            if gif { self.pictures.remember_gif_poster(url, poster); }
+            let texture = (gif && self.prefs.allow_gif_playback)
+                .then(|| self.pictures.animated(ui.ctx(), url)).flatten()
                 .or_else(|| self.pictures.texture(poster))
                 .or_else(|| (poster != url && self.pictures.image_error(poster, 384).is_some())
                     .then(|| self.pictures.texture(url)).flatten());
             if let Some(texture) = texture {
-                self.pictures.remember_message_preview(url,poster,&texture);
+                self.pictures.remember_message_preview(ui.ctx(), url, poster, &texture);
                 // The decoder reduces playback pixels to meet the frame budget.
                 // Fit the source canvas into the same card, not that thumbnail.
                 let image_size = texture.size_vec2();
@@ -1811,7 +1851,7 @@ impl NotDiscordUi {
         }
         if gif {
             ui.horizontal(|ui| {
-                if ui
+                let playback = ui
                     .add_enabled(
                         self.prefs.allow_gif_playback && !self.pictures.animation_loading(url),
                         egui::Button::new(
@@ -1824,21 +1864,24 @@ impl NotDiscordUi {
                                 "Ⅱ Detener"
                             } else if self.pictures.animation_loading(url) {
                                 "Cargando GIF…"
+                            } else if self.pictures.animation_error(url).is_some() {
+                                "Reintentar GIF"
                             } else {
                                 "▶ GIF"
                             },
                         ),
                     )
-                    .on_hover_cursor(egui::CursorIcon::PointingHand)
-                    .clicked()
-                {
+                    .on_hover_cursor(egui::CursorIcon::PointingHand);
+                let playback = if self.prefs.allow_gif_playback { playback }
+                    else { playback.on_disabled_hover_text(resources::GIF_PLAYBACK_DISABLED) };
+                if playback.clicked() {
                     if self
                         .pictures
                         .animation
                         .as_ref()
                         .is_some_and(|a| a.url == url)
                     {
-                        self.pictures.stop();
+                        self.pictures.stop_animation();
                     } else {
                         self.pictures.play(ui.ctx(), url.into());
                     }
@@ -2112,6 +2155,7 @@ impl NotDiscordUi {
                                 egui::Layout::left_to_right(Align::Center),
                                 |ui| {
                                     reply_preview(
+                                        self,
                                         ui,
                                         &format!(
                                             "↳ {}: {}",
@@ -3603,6 +3647,7 @@ fn call_record_description(message: &ChatMessage, me: &str, active: Option<bool>
     )
 }
 fn reply_preview(
+    app: &mut NotDiscordUi,
     ui: &mut egui::Ui,
     text: &str,
     chat_size: f32,
@@ -3611,19 +3656,25 @@ fn reply_preview(
     available: bool,
 ) -> egui::Response {
     let padding = egui::vec2(4., 3.) * (chat_size / 17.);
-    let mut layout = egui::text::LayoutJob::simple(
-        text.into(),
-        egui::FontId::proportional(reply_preview_font_size(chat_size)),
-        foreground,
-        (ui.available_width() - padding.x * 2.).max(1.),
+    let size = reply_preview_font_size(chat_size);
+    let font = egui::FontId::proportional(size);
+    let color_emoji = app.prefs.color_name_emojis && super::shell::contains_color_emoji(text);
+    let galley = (!color_emoji).then(|| {
+        let mut layout = egui::text::LayoutJob::simple(
+            text.into(),
+            font.clone(),
+            foreground,
+            (ui.available_width() - padding.x * 2.).max(1.),
+        );
+        layout.wrap.max_rows = 1;
+        ui.fonts_mut(|fonts| fonts.layout_job(layout))
+    });
+    let label_height = galley.as_ref().map_or_else(
+        || ui.fonts_mut(|fonts| fonts.row_height(&font)),
+        |galley| galley.size().y,
     );
-    layout.wrap.max_rows = 1;
-    let galley = ui.fonts_mut(|fonts| fonts.layout_job(layout));
     let (rect, response) = ui.allocate_exact_size(
-        egui::vec2(
-            ui.available_width().max(1.),
-            galley.size().y + padding.y * 2.,
-        ),
+        egui::vec2(ui.available_width().max(1.), label_height + padding.y * 2.),
         if available {
             egui::Sense::click()
         } else {
@@ -3633,7 +3684,11 @@ fn reply_preview(
     if available && response.hovered() {
         ui.painter().rect_filled(rect, 4., hover);
     }
-    ui.painter().galley(rect.min + padding, galley, foreground);
+    if let Some(galley) = galley {
+        ui.painter().galley(rect.min + padding, galley, foreground);
+    } else if ui.is_rect_visible(rect) {
+        app.paint_identity_emojis(ui, rect.shrink2(padding), text, size, foreground);
+    }
     if available {
         response
             .on_hover_cursor(egui::CursorIcon::PointingHand)
@@ -5843,6 +5898,47 @@ mod tests {
                 .contains("no disponible")
         );
     }
+    #[test]
+    fn clicking_a_game_mention_opens_only_its_local_profile_and_respects_restrictions() {
+        let (mut app, ctx, mut commands) = ui_harness();
+        let (mut m, mut state) = message_fixture();
+        state.current_user = Some(m.author.clone());
+        m.content = "¿Jugamos <@$900>?".into();
+        m.mention_games = notdiscord_core::game_mentions::parse(
+            &serde_json::json!([{"id":"900","name":"Juego ejemplo","description":"Descripción"}]));
+        app.game_mentions.sync(&ctx, &state);
+        message_frame(&mut app, &ctx, &m, &state, vec![]);
+        let frame = message_frame(&mut app, &ctx, &m, &state, vec![]);
+        let at = frame.shapes.iter().find_map(|shape| match &shape.shape {
+            egui::Shape::Text(text) if text.galley.job.text == "Juego ejemplo" =>
+                Some(text.galley.mesh_bounds.translate(text.pos.to_vec2()).center()),
+            _ => None,
+        }).expect("visible game");
+        let prefix = frame.shapes.iter().find_map(|shape| match &shape.shape {
+            egui::Shape::Text(text) if text.galley.job.text.starts_with("¿Jugamos") =>
+                Some(text.galley.mesh_bounds.translate(text.pos.to_vec2()).center()),
+            _ => None,
+        }).expect("visible prefix");
+        assert!(!frame.shapes.iter().any(|shape| matches!(&shape.shape,
+            egui::Shape::Rect(rect) if rect.fill == app.theme.selected
+                && rect.rect.contains(at) && rect.rect.contains(prefix))));
+        for down in [true, false] {
+            message_frame(&mut app, &ctx, &m, &state, pointer(at, down, egui::PointerButton::Primary));
+        }
+        assert!(matches!(&app.dialog, Some(Dialog::GameProfile(id)) if id == "900"));
+        app.flush_game_queries();
+        assert!(commands.try_recv().is_err());
+        state.selected_channel_id = "201".into();
+        let mut open = true;
+        app.draw_game_profile(&ctx, &state, "900", &mut open);
+        assert!(!open);
+        app.dialog = None;
+        m.mention_games[0].restricted = true;
+        state.game_mentions_nsfw_allowed = false;
+        app.open_game_profile("900", &m.mention_games, &state);
+        assert!(app.dialog.is_none());
+    }
+
     #[test]
     fn history_join_belongs_to_the_live_message_and_never_starts_another_call() {
         let (mut app, ctx, mut commands) = ui_harness();

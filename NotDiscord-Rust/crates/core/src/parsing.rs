@@ -6,7 +6,7 @@ mod message_rich;
 pub use message_rich::{message_components, rich_embeds};
 #[path = "parsing/gif_media.rs"]
 mod gif_media;
-pub use gif_media::{animation_rendition, direct_animation, provider_animation_source};
+pub use gif_media::{animation_rendition, direct_animation, explicit_video, provider_animation_source};
 
 pub fn s(value: &Value, key: &str) -> String {
     value
@@ -43,6 +43,33 @@ pub fn account_created_at(id: &str) -> Option<Timestamp> {
         .map(|v| v.fixed_offset())
 }
 
+fn server_tag(value: &Value) -> Option<Box<ServerTag>> {
+    let primary = value.get("primary_guild")?;
+    if primary.get("identity_enabled")?.as_bool()? != true {
+        return None;
+    }
+    let guild_id = primary.get("identity_guild_id")?.as_str()?;
+    let text = primary.get("tag")?.as_str()?;
+    if !valid_id(guild_id)
+        || text.trim().is_empty()
+        || text.chars().count() > 4
+        || text.chars().any(|ch| ch.is_control()
+            || matches!(ch, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'))
+    {
+        return None;
+    }
+    let badge = primary
+        .get("badge")
+        .and_then(Value::as_str)
+        .filter(|hash| hash.len() == 32 && hash.bytes().all(|byte| byte.is_ascii_hexdigit()))
+        .map(str::to_owned);
+    Some(Box::new(ServerTag {
+        guild_id: guild_id.into(),
+        text: text.into(),
+        badge,
+    }))
+}
+
 pub fn person(value: &Value) -> Person {
     let id = s(value, "id");
     let avatar = s(value, "avatar");
@@ -66,6 +93,35 @@ pub fn person(value: &Value) -> Person {
             format!("https://cdn.discordapp.com/embed/avatars/{index}.png")
         })
     };
+    let server_tag = server_tag(value);
+    let server_tag_removed = value.get("primary_guild").is_some_and(|primary| {
+        primary.is_null()
+            || primary.get("identity_enabled").and_then(Value::as_bool) == Some(false)
+            || primary.get("identity_guild_id").is_some_and(Value::is_null)
+            || primary.get("tag").is_some_and(Value::is_null)
+    });
+    let collectibles = value.get("collectibles");
+    let nameplate = collectibles.and_then(|value| value.get("nameplate"));
+    let nameplate_palette = match nameplate
+        .and_then(|plate| plate.get("palette"))
+        .and_then(Value::as_str)
+    {
+        Some("crimson") => Some(NameplatePalette::Crimson),
+        Some("berry") => Some(NameplatePalette::Berry),
+        Some("sky") => Some(NameplatePalette::Sky),
+        Some("teal") => Some(NameplatePalette::Teal),
+        Some("forest") => Some(NameplatePalette::Forest),
+        Some("bubble_gum") => Some(NameplatePalette::BubbleGum),
+        Some("violet") => Some(NameplatePalette::Violet),
+        Some("cobalt") => Some(NameplatePalette::Cobalt),
+        Some("clover") => Some(NameplatePalette::Clover),
+        Some("lemon") => Some(NameplatePalette::Lemon),
+        Some("white") => Some(NameplatePalette::White),
+        _ if nameplate.is_some() || collectibles.is_some_and(Value::is_null) => {
+            Some(NameplatePalette::Removed)
+        }
+        _ => None,
+    };
     Person {
         id,
         name,
@@ -73,6 +129,74 @@ pub fn person(value: &Value) -> Person {
         username,
         display_name,
         is_bot: b(value, "bot"),
+        server_tag,
+        server_tag_removed,
+        nameplate_palette,
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn primary_guild_identity_is_optional_and_can_be_removed_explicitly() {
+    let data = serde_json::json!({"id":"24","primary_guild":{
+        "identity_enabled":true,"identity_guild_id":"24","tag":"TEST",
+        "badge":"0123456789abcdef0123456789abcdef"
+    }});
+    let original = person(&data);
+    let tag = original.server_tag.as_ref().unwrap();
+    assert_eq!((&*tag.guild_id, &*tag.text), ("24", "TEST"));
+    assert!(tag.badge.is_some());
+    let mut partial = person(&serde_json::json!({"id":"24","username":"fixture"}));
+    partial.inherit_identity_appearance(&original);
+    assert_eq!(partial.server_tag, original.server_tag);
+    let mut removed = person(&serde_json::json!({"id":"24","primary_guild":null}));
+    removed.inherit_identity_appearance(&original);
+    assert!(removed.server_tag_removed && removed.server_tag.is_none());
+    let disabled =
+        serde_json::json!({"user":{"id":"24","primary_guild":{"identity_enabled":false}}});
+    let fallback = ProfileDetails {
+        user: original,
+        ..Default::default()
+    };
+    let profile = profile_details(&disabled, &fallback, &[], &[]);
+    assert!(profile.user.server_tag_removed && profile.user.server_tag.is_none());
+    let dm = channel(&serde_json::json!({"id":"54","type":1,"recipients":[data]}));
+    assert_eq!(dm.recipient_server_tag.unwrap().text, "TEST");
+    let untrusted = serde_json::json!({"id":"24","primary_guild":{
+       "identity_enabled":true, "identity_guild_id":"24/../", "tag":"TOOLONG"
+    }});
+    assert!(person(&untrusted).server_tag.is_none());
+}
+
+#[cfg(test)]
+#[test]
+fn official_nameplate_palette_preserves_partial_updates_and_clears_when_removed() {
+    assert_eq!(std::mem::size_of::<Option<NameplatePalette>>(), 1);
+    let input =
+        serde_json::json!({"id":"24","collectibles":{"nameplate":{"palette":"bubble_gum"}}});
+    let original = person(&input);
+    assert_eq!(
+        original.nameplate_palette,
+        Some(NameplatePalette::BubbleGum)
+    );
+    let mut partial = person(&serde_json::json!({"id":"24"}));
+    partial.inherit_identity_appearance(&original);
+    assert_eq!(partial.nameplate_palette, original.nameplate_palette);
+    let fallback = ProfileDetails {
+        user: original,
+        ..Default::default()
+    };
+    for collectibles in [
+        Value::Null,
+        serde_json::json!({"nameplate":null}),
+        serde_json::json!({"nameplate":{"palette":"unknown"}}),
+    ] {
+        let payload = serde_json::json!({"user":{"id":"24","collectibles":collectibles}});
+        let profile = profile_details(&payload, &fallback, &[], &[]);
+        assert_eq!(
+            profile.user.nameplate_palette,
+            Some(NameplatePalette::Removed)
+        );
     }
 }
 pub fn guild_icon(value: &Value) -> Option<String> {
@@ -103,6 +227,8 @@ pub fn channel(value: &Value) -> NavItem {
     let mut name = s(value, "name");
     let mut icon = None;
     let mut recipient_id = String::new();
+    let mut recipient_server_tag = None;
+    let mut recipient_nameplate = None;
     let people: Vec<_> = items(&value["recipients"])
         .iter()
         .take(100)
@@ -124,7 +250,9 @@ pub fn channel(value: &Value) -> NavItem {
     if kind == 1 {
         if let Some(p) = people.first() {
             recipient_id = p.id.clone();
-            icon = p.avatar_url.clone()
+            icon = p.avatar_url.clone();
+            recipient_server_tag = p.server_tag.clone();
+            recipient_nameplate = p.nameplate_palette;
         }
     }
     if kind == 3 && !s(value, "icon").is_empty() {
@@ -160,6 +288,8 @@ pub fn channel(value: &Value) -> NavItem {
             .filter(|message| message.is_object())
             .map(|value| message_preview(&message(value))),
         recipient_id,
+        recipient_server_tag,
+        recipient_nameplate,
         recipient_avatars: avatars,
         ..NavItem::default()
     }
@@ -329,6 +459,7 @@ pub fn profile_details(
         // the conversation, nor merge another user's response into it.
         if !p.user.id.is_empty() && !id.is_empty() && id!=p.user.id {return p;}
         let resolved=person(user);
+        p.user.update_identity_appearance(&resolved);
         if p.user.id.is_empty() {p.user.id=id;}
         if user.get("username").is_some_and(Value::is_string) && !resolved.username.is_empty() {p.user.username=resolved.username;}
         if user.get("global_name").is_some() {p.user.display_name=resolved.display_name;}
@@ -398,6 +529,7 @@ pub fn profile_details(
 pub fn safe_media_url(value: &str) -> bool {
     url::Url::parse(value).is_ok_and(|u| {
         value.len() <= 4096
+            && !value.chars().any(char::is_control)
             && u.scheme() == "https"
             && u.port_or_known_default() == Some(443)
             && u.username().is_empty()
@@ -436,18 +568,18 @@ pub fn gif_page(value: &str) -> bool {
         ) && u.path().starts_with("/gifs/")
 }
 pub fn direct_gif(value: &str) -> bool {
-    if !safe_media_url(value) {
+    if !trusted_media(value) {
         return false;
     }
     let u = url::Url::parse(value).unwrap();
-    let Some(host) = u.host_str() else {
+    if u.query_pairs().any(|(k, v)| k.eq_ignore_ascii_case("animated") && v.eq_ignore_ascii_case("false")) {
         return false;
-    };
-    (is_media_host(host) || matches!(host, "cdn.discordapp.com" | "media.discordapp.net") || discord_external_proxy(&u))
-        && u.path().to_ascii_lowercase().ends_with(".gif")
-        && !u
-            .query_pairs()
-            .any(|(k, v)| k.eq_ignore_ascii_case("format") && !v.eq_ignore_ascii_case("gif"))
+    }
+    let mut formats = u.query_pairs().filter(|(key, _)| key.eq_ignore_ascii_case("format")).peekable();
+    if formats.peek().is_some() {
+        return formats.all(|(_, value)| value.eq_ignore_ascii_case("gif"));
+    }
+    u.path().to_ascii_lowercase().ends_with(".gif")
 }
 pub fn trusted_media(value: &str) -> bool {
     safe_media_url(value)
@@ -559,7 +691,7 @@ pub fn deduplicate_media(files: Vec<ChatAttachment>) -> Vec<ChatAttachment> {
                 old.animation_url=Some(old.animation_url.as_ref().map(|current|prefer_media_url(current,animation)).unwrap_or(animation).to_owned());
             }
             if let Some(preview) = &old.preview_url {
-                if direct_gif(&old.url) && direct_gif(preview) { old.url = prefer_media_url(&old.url, preview).to_owned(); }
+                if direct_animation(&old.url) && direct_animation(preview) { old.url = prefer_media_url(&old.url, preview).to_owned(); }
             }
             old.animated |= file.animated;
             if old.width <= 0 { old.width = file.width; }
@@ -568,6 +700,19 @@ pub fn deduplicate_media(files: Vec<ChatAttachment>) -> Vec<ChatAttachment> {
     }
     result
 }
+/// Discord may send an attachment with a GIF MIME type and an opaque URL.
+/// The MIME type applies to the original, not a proxy's transformed rendition.
+pub fn opaque_discord_attachment(value: &str) -> bool {
+    safe_media_url(value) && url::Url::parse(value).is_ok_and(|url| {
+        matches!(url.host_str(), Some("cdn.discordapp.com" | "media.discordapp.net"))
+            && url.path().starts_with("/attachments/")
+            && url.path_segments().and_then(|mut segments| segments.next_back())
+                .is_some_and(|name| !name.is_empty() && !name.contains('.'))
+            && !url.query_pairs().any(|(key, value)| key.eq_ignore_ascii_case("format")
+                || key.eq_ignore_ascii_case("animated") && value.eq_ignore_ascii_case("false"))
+    })
+}
+
 pub fn attachments(value: &Value) -> Vec<ChatAttachment> {
     items(value)
         .iter()
@@ -575,24 +720,22 @@ pub fn attachments(value: &Value) -> Vec<ChatAttachment> {
         .map(|v| {
             let original = s(v, "url");
             let proxy = s(v, "proxy_url");
-            let animated = direct_gif(&original) || direct_gif(&proxy);
-            let mut chosen = if animated {
-                if direct_gif(&original) {
-                    original
-                } else {
-                    proxy.clone()
-                }
-            } else if !proxy.is_empty() {
+            let ct = s(v, "content_type");
+            let gif_mime = ct.split(';').next().is_some_and(|mime| mime.trim().eq_ignore_ascii_case("image/gif"));
+            let original_animation = direct_animation(&original) || gif_mime && opaque_discord_attachment(&original);
+            let proxy_animation = direct_animation(&proxy);
+            let animated = original_animation || proxy_animation;
+            let chosen = if original_animation && proxy_animation {
+                prefer_media_url(&original, &proxy).to_owned()
+            } else if proxy_animation || !original_animation && !proxy.is_empty() {
                 proxy.clone()
             } else {
                 original
             };
-            if animated && direct_gif(&proxy) { chosen = prefer_media_url(&chosen, &proxy).to_owned(); }
-            let ct = s(v, "content_type");
-            let ct = if animated {
+            let ct = if animated && (direct_gif(&chosen) || gif_mime && !direct_animation(&chosen)) {
                 "image/gif".into()
-            } else if ct.eq_ignore_ascii_case("image/gif") {
-                "image/unknown".into()
+            } else if animated {
+                "image/webp".into()
             } else {
                 ct
             };
@@ -605,7 +748,7 @@ pub fn attachments(value: &Value) -> Vec<ChatAttachment> {
                 height: i(v, "height"),
                 size: v["size"].as_i64().unwrap_or(0),
                 animated,
-                preview_url: (!proxy.is_empty() && proxy != chosen).then_some(proxy),
+                preview_url: (trusted_media(&proxy) && proxy != chosen && !explicit_video(&proxy)).then_some(proxy),
                 animation_url: animated.then_some(chosen),
             }
         })
@@ -618,33 +761,52 @@ pub fn embeds(value: &Value) -> Vec<ChatAttachment> {
         let thumb = &v["thumbnail"];
         let page = s(v, "url");
         let gif_context = gif_page(&page) || s(v,"type")=="gifv";
-        let mut preview = s(thumb, "proxy_url");
-        if preview.is_empty() {
-            preview = s(thumb, "url")
-        }
-        let direct = [
+        let video = &v["video"];
+        let animation = [
             provider_animation_source(v).unwrap_or_default(),
             s(image, "url"),
             s(image, "proxy_url"),
-            s(&v["video"], "url"),
-            s(&v["video"], "proxy_url"),
+            s(video, "url"),
+            s(video, "proxy_url"),
+            page.clone(),
         ]
         .into_iter()
-        .filter(|v| direct_gif(v) || gif_context && animation_rendition(v)).reduce(|current, candidate| prefer_media_url(&current, &candidate).to_owned());
-        if gif_page(&page) || direct.is_some() {
-            let is_page = gif_page(&page);
-            let poster = if trusted_media(&preview){preview}else{direct.clone().unwrap_or_default()};
-            let animation_url=direct.clone();
+        .enumerate()
+        .filter_map(|(index, url)| {
+            if direct_animation(&url) {
+                Some((0, url))
+            } else if (gif_context || index == 0) && animation_rendition(&url) {
+                Some((1, url))
+            } else {
+                None
+            }
+        })
+        .reduce(|(rank, current), (next_rank, next)| {
+            if next_rank < rank {
+                (next_rank, next)
+            } else if next_rank == rank {
+                (rank, prefer_media_url(&current, &next).to_owned())
+            } else {
+                (rank, current)
+            }
+        })
+        .map(|(_, url)| url);
+        if gif_page(&page) || animation.is_some() {
+            let poster = [thumb, image].into_iter().flat_map(|source| {
+                [s(source, "proxy_url"), s(source, "url")]
+            }).find(|url| trusted_media(url) && !explicit_video(url));
+            let geometry = [thumb, image, video].into_iter()
+                .find(|source| i(source, "width") > 0 && i(source, "height") > 0);
             out.push(ChatAttachment {
                 id: format!("embed-{}", out.len()),
                 name: "GIF".into(),
-                url: if is_page { page } else { direct.unwrap() },
+                url: if gif_page(&page) { page } else { animation.clone().unwrap() },
                 content_type: Some("image/gif".into()),
-                width: i(if is_page { thumb } else { image }, "width"),
-                height: i(if is_page { thumb } else { image }, "height"),
+                width: geometry.map_or(0, |source| i(source, "width")),
+                height: geometry.map_or(0, |source| i(source, "height")),
                 animated: true,
-                preview_url: trusted_media(&poster).then_some(poster),
-                animation_url,
+                preview_url: poster.or_else(|| animation.clone()),
+                animation_url: animation,
                 ..ChatAttachment::default()
             });
             continue;
@@ -1392,7 +1554,40 @@ mod tests {
         assert!(!direct_gif("https://media.tenor.com/a.gif?format=webp"));
         assert!(!direct_gif("https://example.com/a.gif"));
         assert!(gif_page("https://tenor.com/view/123"));
-        assert!(!safe_media_url("https://x@y.com/a"))
+        assert!(!safe_media_url("https://x@y.com/a"));
+        assert!(direct_gif("https://media.discordapp.net/attachments/10/20/asset?format=gif"));
+        assert!(!direct_animation("https://media.tenor.com/a.gif?animated=false"));
+        assert!(!direct_animation("https://media.tenor.com/a.gif?format=gif&format=png"));
+        assert!(direct_animation("https://media.discordapp.net/asset.gif?format=webp&animated=true"));
+    }
+    #[test]
+    fn gif_attachments_keep_opaque_original_and_separate_transformed_poster() {
+        let original = "https://cdn.discordapp.com/attachments/10/20/synthetic?ex=ffffffff";
+        let poster = "https://media.discordapp.net/attachments/10/20/synthetic?format=webp";
+        let parsed = attachments(&serde_json::json!([{
+            "id": "20", "filename": "synthetic.gif", "content_type": "image/gif",
+            "url": original, "proxy_url": poster, "width": 40, "height": 30
+        }]));
+        assert!(parsed[0].animated);
+        assert_eq!(parsed[0].url, original);
+        assert_eq!(parsed[0].preview_url.as_deref(), Some(poster));
+        assert_eq!(parsed[0].animation_url.as_deref(), Some(original));
+    }
+    #[test]
+    fn gifv_uses_real_gif_over_video_and_webp_thumbnail() {
+        let page = "https://klipy.com/gifs/synthetic";
+        let video = "https://static.klipy.com/synthetic.mp4";
+        let animated = "https://static.klipy.com/synthetic.gif";
+        let still = "https://static.klipy.com/synthetic.webp";
+        let parsed = embeds(&serde_json::json!([{
+            "type": "gifv", "url": page, "video": {"url": video, "proxy_url": animated},
+            "image": {"url": still}, "thumbnail": {"url": still, "proxy_url": video, "width": 96, "height": 64}
+        }]));
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].url, page);
+        assert_eq!(parsed[0].animation_url.as_deref(), Some(animated));
+        assert_eq!(parsed[0].preview_url.as_deref(), Some(still));
+        assert_eq!((parsed[0].width, parsed[0].height), (96, 64));
     }
     #[test]
     fn profile_unavailable_not_empty_success() {
@@ -1402,7 +1597,7 @@ mod tests {
     }
     #[test]
     fn partial_bot_profiles_keep_observed_identity_and_explicit_fields_update_only_their_user() {
-        let fallback=ProfileDetails {user:Person {id:"200".into(),name:"Bot visible".into(),username:"bot_user".into(),display_name:"Bot visible".into(),is_bot:true,avatar_url:Some("https://cdn.discordapp.com/avatars/200/known.png".into())},
+        let fallback=ProfileDetails {user:Person {id:"200".into(),name:"Bot visible".into(),username:"bot_user".into(),display_name:"Bot visible".into(),is_bot:true,avatar_url:Some("https://cdn.discordapp.com/avatars/200/known.png".into()),..Default::default()},
             bio:"Known bio".into(),mutual_guilds_available:true,mutual_guilds:vec![NavItem{id:"500".into(),name:"Known guild".into(),..Default::default()}],..Default::default()};
         let partial=profile_details(&json!({"user":{"id":"200"}}),&fallback,&[],&[]);
         assert_eq!(partial.user,fallback.user);assert_eq!(partial.bio,"Known bio");assert_eq!(partial.mutual_guilds,fallback.mutual_guilds);

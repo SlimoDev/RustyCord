@@ -239,6 +239,7 @@ struct ChatPosition {
 }
 #[derive(Clone)]
 enum Dialog {
+    GameProfile(String),
     Settings,
     Sounds,
     Media,
@@ -264,22 +265,13 @@ enum Dialog {
 }
 #[derive(Default)]
 struct Picker {
+    gif_view: dialogs::GifPickerView,
     open_id: String,
-    request_id: String,
-    remote_items: Vec<Value>,
-    items_revision: u64,
-    history_revision: u64,
-    remote_favorites: HashSet<String>,
-    has_more: bool,
-    items_dirty: bool,
     gif: bool,
     query: String,
     category: String,
     guild: String,
     items: Vec<Value>,
-    categories: Vec<Value>,
-    note: String,
-    limit: u32,
     pending: bool,
     react: Option<(String, String)>,
 }
@@ -299,6 +291,29 @@ struct NotificationPolicy {
     epoch: u64,
     presence: String,
 }
+const EMOJI_TEXTURE_BUDGET: usize = 2 * 1024 * 1024;
+const EMOJI_TEXTURE_LIMIT: usize = 256;
+
+struct EmojiTexture {
+    handle: egui::TextureHandle,
+    bytes: usize,
+    used: u64,
+    frame: u64,
+}
+
+fn remember_failed_emoji(failures: &mut HashMap<(String, u32), Instant>, key: (String, u32)) {
+    if failures.len() >= EMOJI_TEXTURE_LIMIT {
+        if let Some(old) = failures
+            .iter()
+            .min_by_key(|(_, at)| **at)
+            .map(|(key, _)| key.clone())
+        {
+            failures.remove(&old);
+        }
+    }
+    failures.insert(key, Instant::now());
+}
+
 pub struct NotDiscordUi {
     state: AppSnapshot,
     command: tokio::sync::mpsc::UnboundedSender<UiAction>,
@@ -397,8 +412,9 @@ pub struct NotDiscordUi {
     // Search metadata borrows the bundled TSV; opening the picker does not
     // duplicate thousands of labels into separate heap allocations.
     emojis: Vec<(&'static str, &'static str, &'static str)>,
-    emoji_textures: HashMap<(String, u32), egui::TextureHandle>,
+    emoji_textures: HashMap<(String, u32), EmojiTexture>,
     emoji_weight: usize,
+    emoji_clock: u64,
     emoji_request: std::sync::mpsc::SyncSender<resources::EmojiRequest>,
     emoji_ready: Receiver<resources::EmojiResult>,
     emoji_pending: HashMap<(String, u32), u64>,
@@ -588,6 +604,7 @@ impl NotDiscordUi {
             emojis,
             emoji_textures: HashMap::new(),
             emoji_weight: 0,
+            emoji_clock: 0,
             emoji_request,
             emoji_ready,
             emoji_pending: HashMap::new(),
@@ -834,8 +851,7 @@ impl NotDiscordUi {
                         menus::clear(ctx);
                         self.remote_gif_favorites.clear();
                         self.gif_favorites = Default::default();
-                        self.picker=None;
-                        if let Some(importer) = &mut self.txt_import { importer.cancel(); }
+                        self.close_content_picker();
                         self.clear_edit_prompt(ctx);
                     }
                     // This ordered policy lane can be newer than a coalesced
@@ -966,7 +982,7 @@ impl NotDiscordUi {
                         self.picker_history = PickerHistory::default();
                         self.remote_gif_favorites.clear();
                         self.gif_favorites = Default::default();
-                        self.picker = None;
+                        self.close_content_picker();
                         self.dialog = None;
                         self.forward_pending = false;
                         self.forward_result = Value::Null;
@@ -1036,29 +1052,35 @@ impl NotDiscordUi {
             self.emoji_pending.remove(&key);
             if let Some((w, h, rgba)) = result {
                 if self.emoji_textures.contains_key(&key) { continue; }
-                if self.emoji_weight + rgba.len() > 2 * 1024 * 1024 {
-                    self.emoji_textures.clear();
-                    self.emoji_weight = 0;
+                let frame = ctx.cumulative_frame_nr();
+                while self.emoji_weight + rgba.len() > EMOJI_TEXTURE_BUDGET
+                    || self.emoji_textures.len() >= EMOJI_TEXTURE_LIMIT {
+                    let old = self.emoji_textures.iter()
+                        .filter(|(_, texture)| texture.frame.saturating_add(1) < frame)
+                        .min_by_key(|(_, texture)| texture.used)
+                        .map(|(key, _)| key.clone());
+                    let Some(old) = old else { break; };
+                    if let Some(texture) = self.emoji_textures.remove(&old) {
+                        self.emoji_weight -= texture.bytes;
+                    }
+                }
+                if self.emoji_weight + rgba.len() > EMOJI_TEXTURE_BUDGET
+                    || self.emoji_textures.len() >= EMOJI_TEXTURE_LIMIT {
+                    remember_failed_emoji(&mut self.emoji_failed, key);
+                    continue;
                 }
                 let texture = ctx.load_texture(
                     format!("emoji:{:?}", key),
                     egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &rgba),
                     egui::TextureOptions::LINEAR,
                 );
+                self.emoji_clock += 1;
                 self.emoji_weight += rgba.len();
-                self.emoji_textures.insert(key, texture);
+                self.emoji_textures.insert(key, EmojiTexture {
+                    handle: texture, bytes: rgba.len(), used: self.emoji_clock, frame,
+                });
             } else {
-                if self.emoji_failed.len() >= 256 {
-                    if let Some(old) = self
-                        .emoji_failed
-                        .iter()
-                        .min_by_key(|(_, at)| **at)
-                        .map(|(key, _)| key.clone())
-                    {
-                        self.emoji_failed.remove(&old);
-                    }
-                }
-                self.emoji_failed.insert(key, Instant::now());
+                remember_failed_emoji(&mut self.emoji_failed, key);
             }
         }
     }
@@ -1502,6 +1524,44 @@ impl NotDiscordUi {
         autoscroll::exclude(ui,response.rect);
         response
     }
+    fn unicode_emoji_texture(
+        &mut self,
+        ctx: &egui::Context,
+        value: &str,
+        size: f32,
+    ) -> (Option<egui::TextureHandle>, bool) {
+        let pixels = (size * ctx.pixels_per_point()).ceil() as u32;
+        let side = [16, 24, 32, 48, 64, 96, 128, 192]
+            .into_iter()
+            .find(|side| *side >= pixels)
+            .unwrap_or(192);
+        let key = (value.to_owned(), side);
+        if let Some(texture) = self.emoji_textures.get_mut(&key) {
+            self.emoji_clock += 1;
+            texture.used = self.emoji_clock;
+            texture.frame = ctx.cumulative_frame_nr();
+            return (Some(texture.handle.clone()), false);
+        }
+        let pending = self.emoji_pending.contains_key(&key);
+        let failed = self.emoji_failed.get(&key);
+        if !pending
+            && !self.pictures.visuals_suspended()
+            && failed.is_none_or(|at| at.elapsed() >= Duration::from_secs(60))
+        {
+            let generation = self
+                .emoji_generation
+                .load(std::sync::atomic::Ordering::Acquire);
+            if self
+                .emoji_request
+                .try_send((generation, key.clone()))
+                .is_ok()
+            {
+                self.emoji_pending.insert(key, generation);
+                return (None, false);
+            }
+        }
+        (None, failed.is_some() && !pending)
+    }
     fn emoji_at_resolution_inner(&mut self, ui: &mut egui::Ui, emoji: &StatusEmoji, size: f32, source_side: u32) -> egui::Response {
         if !ui.is_rect_visible(egui::Rect::from_min_size(
             ui.cursor().min,
@@ -1512,7 +1572,7 @@ impl NotDiscordUi {
         if let Some(url) = emoji.image_url() {
             let url=if source_side==32 {url}else{url.replace("?size=32",&format!("?size={source_side}"))};
             let deferred=self.pictures.has_emoji_section();
-            let playing = emoji.animated && self.prefs.allow_gif_playback && self.pictures.custom_emoji_playing()
+            let playing = emoji.animated && self.prefs.animate_visuals() && self.pictures.custom_emoji_playing()
                 && !ui.ctx().input(|input|input.viewport().minimized.unwrap_or(false));
             let animated = if playing && !deferred {
                 self.pictures.animated_emoji(ui.ctx(), &url)
@@ -1526,7 +1586,7 @@ impl NotDiscordUi {
                 let (rect,response)=ui.allocate_exact_size(egui::Vec2::splat(size),egui::Sense::hover());
                 let shape=ui.painter().add(egui::Shape::image(texture.id(),rect,
                     egui::Rect::from_min_max(egui::Pos2::ZERO,egui::pos2(1.,1.)),Color32::WHITE));
-                if deferred && emoji.animated && self.prefs.allow_gif_playback {
+                if deferred && emoji.animated && self.prefs.animate_visuals() {
                     self.pictures.stage_emoji(ui.painter().clone(),shape,rect,url.clone());
                 }
                 response.on_hover_text(format!(":{}:",emoji.name))
@@ -1542,26 +1602,10 @@ impl NotDiscordUi {
                 })
             } else {response}
         } else {
-            let key = (
-                emoji.name.clone(),
-                (size * ui.ctx().pixels_per_point()).ceil().clamp(16., 192.) as u32,
-            );
-            if !self.emoji_textures.contains_key(&key)
-                && !self.emoji_pending.contains_key(&key)
-                && !self.pictures.visuals_suspended()
-                && self
-                    .emoji_failed
-                    .get(&key)
-                    .is_none_or(|at| at.elapsed() >= Duration::from_secs(60))
-            {
-                let generation = self.emoji_generation.load(std::sync::atomic::Ordering::Acquire);
-                if self.emoji_request.try_send((generation, key.clone())).is_ok() {
-                    self.emoji_pending.insert(key.clone(), generation);
-                }
-            }
-            if let Some(t) = self.emoji_textures.get(&key) {
-                ui.add(egui::Image::new(t).fit_to_exact_size(egui::vec2(size, size)))
-            } else if self.emoji_failed.contains_key(&key) && !self.emoji_pending.contains_key(&key) {
+            let (texture, failed) = self.unicode_emoji_texture(ui.ctx(), &emoji.name, size);
+            if let Some(t) = texture {
+                ui.add(egui::Image::new(&t).fit_to_exact_size(egui::vec2(size, size)))
+            } else if failed {
                 // Preserve readable fallback on systems where native color
                 // rasterization actually failed; never preload it while pending.
                 ui.label(RichText::new(&emoji.name).size(size))
@@ -1585,18 +1629,16 @@ impl NotDiscordUi {
         }
     }
 }
+fn update_would_interrupt_call(state: &AppSnapshot) -> bool {
+    state.voice_connected || state.voice_connecting || state.screen_sharing || state.camera_enabled
+}
+
 impl eframe::App for NotDiscordUi {
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         // Reap completed text loads even after their window closes/minimizes;
         // cancellation alone cannot release an active worker's resource lease.
         self.poll_text_jobs();
         self.updater.poll(ctx,self.preview.is_none());
-        if self.updater.take_shutdown_request() {
-            match self.prepare_orderly_close() {
-                Ok(())=>ctx.send_viewport_cmd(egui::ViewportCommand::Close),
-                Err(error)=>self.updater.cancel_prepared(error),
-            }
-        }
         crate::platform::remember_root_window(ctx, frame);
         let minimized = ctx.input(|input| input.viewport().minimized.unwrap_or(false));
         let suspension_changed = self.pictures.visuals_suspended() != minimized;
@@ -1611,8 +1653,7 @@ impl eframe::App for NotDiscordUi {
             self.search_open = false;
             self.search_focused = false;
             self.mention_closed = true;
-            self.picker = None;
-            self.emojis = Vec::new();
+            self.close_content_picker();
             ctx.memory_mut(|memory| {
                 if let Some(focused) = memory.focused() { memory.surrender_focus(focused); }
             });
@@ -1625,6 +1666,7 @@ impl eframe::App for NotDiscordUi {
             }
         }
         self.pictures.begin_frame();
+        if !self.prefs.allow_gif_playback { self.pictures.stop_animation(); }
         self.pictures.set_download_limit(self.prefs.image_download_limit_bytes());
         if !minimized { chat::prepare_composer_input(ctx); }
         if let Some((path, _, _)) = &self.preview {
@@ -1650,6 +1692,19 @@ impl eframe::App for NotDiscordUi {
             }
         }
         self.process_updates(ctx);
+        if self.updater.take_shutdown_request() {
+            if update_would_interrupt_call(&self.state) {
+                self.updater.cancel_prepared("Termina la llamada antes de instalar la actualización.");
+            } else {
+                match self.prepare_orderly_close() {
+                    Ok(())=>ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+                    Err(error)=>self.updater.cancel_prepared(error),
+                }
+            }
+        }
+        if !matches!(self.dialog, Some(Dialog::GameProfile(_))) {
+            self.game_mentions.close_profile();
+        }
         self.game_mentions.sync(ctx,&self.state);
         if !minimized {
             let scripts = if self.snapshot_fonts_pending && self.cjk_loaded != 3 {
@@ -1898,13 +1953,36 @@ static EMOJI_CATALOG_TSV: &str = include_str!(concat!(
     ));
 fn load_emoji_catalog() -> Vec<(&'static str, &'static str, &'static str)> {
     EMOJI_CATALOG_TSV
-    .lines()
-    .filter(|l| !l.starts_with('#'))
-    .filter_map(|l| {
-        let mut fields = l.splitn(3, '\t');
-        Some((fields.next()?, fields.next()?, fields.next()?))
-    })
-    .collect()
+        .lines()
+        .filter_map(emoji_catalog_row)
+        .collect()
+}
+
+fn emoji_catalog_row(line: &str) -> Option<(&str, &str, &str)> {
+    let mut fields = line.splitn(3, '\t');
+    let emoji = fields.next()?;
+    let category = fields.next()?;
+    let search = fields.next()?;
+    (!emoji.is_empty() && !category.is_empty() && (!emoji.starts_with('#') || emoji == "#️⃣"))
+        .then_some((emoji, category, search))
+}
+
+pub(super) fn is_color_emoji(element: &str) -> bool {
+    if element.is_ascii() || element.contains('\u{fe0e}') {
+        return false;
+    }
+    if element.chars().next().is_none_or(|first| {
+        (first as u32) < 0x2000 && !matches!(first, '#' | '*' | '0'..='9' | '©' | '®')
+    }) {
+        return false;
+    }
+    static PRESENTATION: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    PRESENTATION
+        .get_or_init(|| {
+            regex::Regex::new(r"^(?:\p{Emoji_Presentation}|\p{Emoji}\x{fe0f}|[0-9#*]\x{20e3})")
+                .expect("Unicode emoji presentation character classes")
+        })
+        .is_match(element)
 }
 
 #[cfg(test)]
@@ -2201,12 +2279,23 @@ mod tests {
     #[test]
     fn emoji_catalog_is_bundled_not_runtime_source_path() {
         let catalog = load_emoji_catalog();
-        assert!(catalog.len() > 1000);
+        assert_eq!(catalog.len(), 3781);
         assert!(
             catalog
                 .iter()
                 .any(|e| e.0 == "😀" && e.2.contains("sonriendo"))
         );
+        assert!(catalog.iter().any(|e| e.0 == "#️⃣"));
+        assert!(emoji_catalog_row("# explicación\tCategoría\tTérmino").is_none());
+    }
+    #[test]
+    fn unicode_emoji_distinguishes_text_presentation_and_preserves_sequences() {
+        for value in ["⭐", "☕", "☺️", "#️⃣", "🇵🇪", "👍🏽", "👩‍👩‍👦", "1\u{20e3}"] {
+            assert!(is_color_emoji(value), "{value}");
+        }
+        for value in ["#", "1", "☺", "⭐\u{fe0e}", "café", "ش"] {
+            assert!(!is_color_emoji(value), "{value}");
+        }
     }
     #[test]
     fn unicode_catalog_rows_borrow_the_bundled_metadata_instead_of_allocating_strings() {

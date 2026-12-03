@@ -170,14 +170,18 @@ impl NotDiscordUi {
         // Transform both paint and hit testing. The window keeps the physical
         // geometry it had when opened; the shell uses the current global zoom.
         ctx.set_transform_layer(layer, settings_transform(opening_zoom, current_zoom));
-        let available = ctx.content_rect().size() * (current_zoom / opening_zoom.max(0.1));
+        let scale = current_zoom / opening_zoom.max(0.1);
+        let bounds = egui::Rect::from_min_max(ctx.content_rect().min * scale, ctx.content_rect().max * scale);
+        let available = bounds.size();
         let maximum = (available - egui::vec2(32., 64.)).max(egui::vec2(280., 180.));
+        let initial = egui::vec2(620., 720.).min(maximum);
         let mut close = false;
         egui::Window::new("Ajustes de NotDiscord")
             .order(egui::Order::Foreground)
             .id(egui::Id::new("settings-dialog"))
-            .open(open).default_size(egui::vec2(620., 720.).min(maximum)).max_size(maximum)
-            .constrain(false).resizable(true).collapsible(false)
+            .open(open).default_size(initial).max_size(maximum)
+            .default_pos(bounds.center() - initial * 0.5)
+            .constrain_to(bounds).resizable(true).collapsible(false)
             .show(ctx, |ui| {
                 theme::vertical_scroll(ui).id_salt("appearance-settings-scroll").max_height((maximum.y - 60.).clamp(100., 630.)).show(ui, |ui| {
                     ui.heading("Apariencia y accesibilidad");
@@ -195,6 +199,13 @@ impl NotDiscordUi {
                     ui.label(RichText::new("Este menú conserva su escala mientras esté abierto. Al volver a abrirlo usará la escala nueva.").small().color(self.theme.muted));
                     ui.add(egui::Slider::new(&mut self.prefs.chat_size, 14.0..=22.0).step_by(1.).text("Texto de mensajes"));
                     ui.checkbox(&mut self.prefs.compact, "Diseño compacto");
+                    ui.separator();
+                    ui.label(RichText::new("Perfiles y adornos").strong());
+                    ui.checkbox(&mut self.prefs.color_name_emojis, "Emojis en color en nombres y estados");
+                    ui.checkbox(&mut self.prefs.show_server_tags, "Mostrar etiquetas oficiales de servidor");
+                    ui.checkbox(&mut self.prefs.highlight_profiles, "Resaltar nombres y perfiles al interactuar");
+                    ui.checkbox(&mut self.prefs.lightweight_appearance, "Modo ligero de adornos");
+                    ui.label(RichText::new("El modo ligero conserva el texto de las etiquetas, con un fondo plano y sin emblemas.").small().color(self.theme.muted));
                     ui.separator();
                     ui.label(RichText::new("Notificaciones y escritura").strong());
                     ui.checkbox(&mut self.prefs.windows_notifications, "Notificaciones de mensajes y llamadas en Windows");
@@ -217,6 +228,7 @@ impl NotDiscordUi {
                     ui.separator();
                     ui.label(RichText::new("Imágenes y animaciones").strong());
                     ui.checkbox(&mut self.prefs.allow_gif_playback, "Permitir animaciones GIF y emojis personalizados");
+                    ui.checkbox(&mut self.prefs.reduce_motion, "Reducir movimiento");
                     ui.label(RichText::new("Los emojis personalizados se animan sólo al pasar el puntero por su sección visible.").small().color(self.theme.muted));
                     let limit_setting = ui.group(|ui| {
                         ui.label("Descarga de imágenes y GIFs");

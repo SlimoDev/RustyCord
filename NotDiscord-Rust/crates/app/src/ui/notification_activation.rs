@@ -19,7 +19,7 @@ impl NotDiscordUi {
         // chat selected by this deliberate Windows notification activation.
         self.dialog = None;
         self.viewer = None;
-        self.picker = None;
+        self.close_content_picker();
         self.search_open = false;
         self.search_focused = false;
         self.ctx.memory_mut(|memory| {

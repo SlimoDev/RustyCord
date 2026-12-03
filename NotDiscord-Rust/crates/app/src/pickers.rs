@@ -1,12 +1,12 @@
 use base64::Engine;
-use notdiscord_core::parsing::{i, items, s};
+use notdiscord_core::parsing::{i, is_media_host, s};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 #[path="pickers/favorites_wire.rs"]
 pub mod favorites_wire;
 
 pub fn safe_link(value: &str) -> bool {
-    if value.len() > 4096 {
+    if value.len() > 4096 || value.chars().any(char::is_control) {
         return false;
     }
     let Ok(u) = url::Url::parse(value) else {
@@ -30,19 +30,7 @@ pub fn safe_link(value: &str) -> bool {
             | "www.klipy.com"
             | "cdn.discordapp.com"
             | "media.discordapp.net"
-    ) || media_host(h)
-}
-pub fn media_host(h: &str) -> bool {
-    matches!(
-        h,
-        "static.klipy.com"
-            | "static1.klipy.com"
-            | "static2.klipy.com"
-            | "media.tenor.co"
-            | "c.tenor.com"
-    ) || regex::Regex::new(r"^(media\d{0,2}\.tenor\.com|(?:media\d{0,2}|i)\.giphy\.com)$")
-        .unwrap()
-        .is_match(h)
+    ) || is_media_host(h)
 }
 pub fn is_page(value: &str) -> bool {
     safe_link(value) && notdiscord_core::parsing::gif_page(value)
@@ -107,14 +95,17 @@ impl GifItem {
         })
     }
 }
-pub fn endpoint(mode: &str, text: &str, limit: usize) -> Result<String, String> {
-    let limit = if limit <= 20 {
+fn remote_limit(limit: usize) -> usize {
+    if limit <= 20 {
         20
     } else if limit <= 50 {
         50
     } else {
         100
-    };
+    }
+}
+pub fn endpoint(mode: &str, text: &str, limit: usize) -> Result<String, String> {
+    let limit = remote_limit(limit);
     let q = format!("media_format=gif&locale=es-ES&limit={limit}");
     Ok(match mode {
         "categories" => format!("gifs/trending?{q}"),
@@ -127,86 +118,131 @@ pub fn endpoint(mode: &str, text: &str, limit: usize) -> Result<String, String> 
         _ => return Err("Consulta de GIF no válida.".into()),
     })
 }
-fn preview(value: &str) -> String {
-    if !safe_link(value) || is_page(value) {
-        return String::new();
-    }
-    let u = url::Url::parse(value).unwrap();
-    let path = u.path().to_ascii_lowercase();
-    if path.ends_with(".mp4") || path.ends_with(".webm") {
-        String::new()
-    } else {
-        value.into()
-    }
-}
 fn text(value: &Value, key: &str) -> String {
     notdiscord_core::parsing::limited(&s(value, key), 4096)
+}
+fn rendition(value: &Value) -> String {
+    normalized(
+        value
+            .as_str()
+            .or_else(|| value.get("url").and_then(Value::as_str))
+            .unwrap_or(""),
+    )
+}
+pub fn thumbnail(url: &str) -> Option<&str> {
+    let parsed = url::Url::parse(url).ok()?;
+    let host = parsed.host_str()?;
+    if !safe_link(url)
+        || !(is_media_host(host) || matches!(host, "cdn.discordapp.com" | "media.discordapp.net"))
+    {
+        return None;
+    }
+    let path = parsed.path().to_ascii_lowercase();
+    let video_format = parsed.query_pairs().any(|(key, format)| {
+        key.eq_ignore_ascii_case("format")
+            && ["mp4", "webm", "mov"].iter().any(|video| format.eq_ignore_ascii_case(video))
+    });
+    (!video_format && ![".mp4", ".webm", ".mov", ".html"].iter().any(|suffix| path.ends_with(suffix)))
+        .then_some(url)
+}
+fn preview(value: &str) -> String {
+    thumbnail(value).unwrap_or_default().into()
+}
+fn catalog_preview(value: &Value, fallback: &[&str]) -> String {
+    let fields = ["preview", "thumbnail_url", "thumbnail", "poster", "gif_preview"];
+    let formats = ["nanogifpreview", "tinygifpreview", "gifpreview", "tinygif_still", "gif_still"];
+    let images = ["fixed_width_small_still", "fixed_width_still", "original_still"];
+    fields
+        .into_iter()
+        .map(|key| rendition(&value[key]))
+        .chain(formats.into_iter().map(|key| rendition(&value["media_formats"][key])))
+        .chain(images.into_iter().map(|key| rendition(&value["images"][key])))
+        .chain(["xs", "sm", "md", "hd"].into_iter().flat_map(|size| {
+            ["jpg", "png", "webp", "gif"].into_iter().map(move |format| rendition(&value["file"][size][format]))
+        }))
+        .chain(fallback.iter().map(|url| (*url).to_owned()))
+        .find(|candidate| thumbnail(candidate).is_some())
+        .unwrap_or_default()
+}
+fn catalog_list<'a>(value: &'a Value, keys: &[&str]) -> Option<&'a [Value]> {
+    value.as_array().or_else(|| {
+        keys.iter().find_map(|key| value.get(key).and_then(Value::as_array))
+    }).or_else(|| {
+        value.get("data").and_then(|data| {
+            data.as_array().or_else(|| keys.iter().find_map(|key| data.get(key).and_then(Value::as_array)))
+        })
+    }).map(Vec::as_slice)
 }
 pub fn parse(value: &Value, mode: &str, limit: usize) -> Result<GifPage, String> {
     if mode == "favorites" {
         let encoded=value.get("settings").and_then(Value::as_str).ok_or("Discord no entregó el estado de guardados; la lista confirmada se conserva")?;
         return Ok(GifPage{items:favorites(encoded)?,note:"Incluye tus guardados de Discord. Las estrellas nuevas se guardan en NotDiscord para esta cuenta.".into(),..Default::default()});
     }
-    let categories = items(&value["categories"])
-        .iter()
-        .take(50)
-        .filter_map(|c| {
-            let name = text(c, "name");
-            (!name.is_empty() && name.encode_utf16().count() <= 150).then(|| GifCategory {
-                name,
-                thumbnail_url: preview(&normalized(&text(c, "src"))),
+    if mode == "categories" {
+        let values = catalog_list(value, &["categories", "tags"])
+            .ok_or("Discord entregó un formato de categorías de GIF desconocido.")?;
+        let categories = values
+            .iter()
+            .take(50)
+            .filter_map(|entry| {
+                let name = entry.as_str().or_else(|| ["name", "searchterm", "tag"]
+                    .into_iter()
+                    .find_map(|key| entry[key].as_str()))?.trim();
+                if name.is_empty() || name.chars().take(151).count() > 150 {
+                    return None;
+                }
+                let source = rendition(&entry["src"]);
+                Some(GifCategory { name: name.into(), thumbnail_url: catalog_preview(entry, &[&source]) })
             })
-        })
-        .collect();
-    let values = if value.is_array() {
-        value
-    } else {
-        &value["gifs"]
-    };
-    let list = items(values)
+            .collect::<Vec<_>>();
+        if categories.is_empty() && !values.is_empty() {
+            return Err("Discord no entregó categorías de GIF utilizables.".into());
+        }
+        return Ok(GifPage { categories, ..Default::default() });
+    }
+    let values = catalog_list(value, &["gifs", "results", "items"])
+        .ok_or("Discord entregó un formato de resultados de GIF desconocido.")?;
+    let mut list = values
         .iter()
-        .take(limit.clamp(1, 96))
+        .take(100)
         .filter_map(|v| {
-            let link = normalized(&text(v, "url"));
             let animation = notdiscord_core::parsing::provider_animation_source(v).unwrap_or_default();
-            let src = ["gif_src", "gifSrc", "src"]
-                .iter()
-                .map(|key| normalized(&text(v, key)))
+            let src = ["gif_src", "gifSrc", "src"].into_iter()
+                .map(|key| rendition(&v[key]))
                 .find(|s| !s.is_empty())
                 .unwrap_or_default();
-            let link = if link.is_empty() { src.clone() } else { link };
+            let link = ["url", "itemurl", "item_url"].into_iter()
+                .map(|key| rendition(&v[key]))
+                .find(|url| !url.is_empty())
+                .unwrap_or_else(|| if animation.is_empty() { src.clone() } else { animation.clone() });
             if link.is_empty() {
                 return None;
             }
-            let mut candidate = normalized(&text(v, "preview"));
-            if preview(&candidate).is_empty() {
-                candidate = src.clone()
-            }
-            let mut thumbnail = preview(&candidate);
-            if thumbnail.is_empty() && is_page(&link) {
-                thumbnail = link.clone()
-            }
-            let title = text(v, "title");
+            let thumbnail_url = catalog_preview(v, &[&src, &animation, &link]);
+            let title = ["title", "content_description", "description", "name"]
+                .into_iter().map(|key| text(v, key))
+                .find(|title| !title.trim().is_empty()).unwrap_or_else(|| "GIF".into());
             Some(GifItem {
                 id: text(v, "id"),
                 url: link,
-                title: if title.is_empty() {
-                    "GIF".into()
-                } else {
-                    title
-                },
-                thumbnail_url: thumbnail,
+                title,
+                thumbnail_url,
                 width: i(v, "width").clamp(0, 8192),
                 height: i(v, "height").clamp(0, 8192),
                 animation_url: animation,
             })
         })
         .collect::<Vec<_>>();
+    if list.is_empty() && !values.is_empty() {
+        return Err("Discord no entregó resultados de GIF utilizables.".into());
+    }
+    let limit = limit.clamp(1, 96);
+    let has_more = limit < 96 && (list.len() > limit || values.len() >= remote_limit(limit));
+    list.truncate(limit);
     Ok(GifPage {
-        has_more: list.len() >= limit && limit < 96,
+        has_more,
         items: list,
-        categories,
-        note: String::new(),
+        ..Default::default()
     })
 }
 pub fn favorites(encoded: &str) -> Result<Vec<GifItem>, String> {
@@ -254,8 +290,8 @@ pub fn favorites(encoded: &str) -> Result<Vec<GifItem>, String> {
             }
             if !link.is_empty() {
                 let mut thumbnail = preview(&src);
-                if thumbnail.is_empty() && is_page(&link) {
-                    thumbnail = link.clone()
+                if thumbnail.is_empty() {
+                    thumbnail = preview(&link)
                 }
                 found.push((
                     order,
@@ -530,8 +566,43 @@ mod tests {
     fn invalid_preview_does_not_become_animation() {
         let data = serde_json::json!([{"url":"https://tenor.com/view/a","gif_src":"https://media.tenor.com/a.mp4","preview":"https://media.tenor.com/a.webm"}]);
         let page = parse(&data, "trending", 20).unwrap();
-        assert_eq!(page.items[0].thumbnail_url, "https://tenor.com/view/a");
+        assert_eq!(page.items[0].url, "https://tenor.com/view/a");
+        assert!(page.items[0].thumbnail_url.is_empty());
         assert!(page.items[0].animation_url.is_empty());
+    }
+    #[test]
+    fn picker_parses_search_and_gallery_shapes_with_separate_preview_renditions() {
+        let results = serde_json::json!({
+            "data": {"results": [{
+                "itemurl": "https://klipy.com/gifs/example",
+                "title": "Fixture",
+                "preview": {"url":"https://media.tenor.com/invalid?format=webm"},
+                "media_formats": {
+                    "tinygifpreview": {"url":"//static.klipy.com/poster"},
+                    "gif": {"url":"https://static.klipy.com/animated.gif"}
+                }
+            }]}
+        });
+        let page = parse(&results, "search", 20).unwrap();
+        assert_eq!(page.items[0].url, "https://klipy.com/gifs/example");
+        assert_eq!(page.items[0].thumbnail_url, "https://static.klipy.com/poster");
+        assert_eq!(page.items[0].animation_url, "https://static.klipy.com/animated.gif");
+
+        let categories = serde_json::json!({"categories":[{
+            "searchterm":"Saludos", "src":{"url":"https://media.tenor.com/saludos.webp"}
+        }]});
+        let page = parse(&categories, "categories", 20).unwrap();
+        assert_eq!(page.categories[0].name, "Saludos");
+        assert_eq!(page.categories[0].thumbnail_url, "https://media.tenor.com/saludos.webp");
+    }
+    #[test]
+    fn empty_catalog_is_distinct_from_unsupported_or_unusable_responses() {
+        for mode in ["search", "trending", "categories"] {
+            assert!(parse(&serde_json::json!({"status":"unavailable"}), mode, 20).is_err());
+            assert!(parse(&serde_json::json!([]), mode, 20).is_ok());
+        }
+        let data = serde_json::json!({"gifs":[{"url":"https://media.tenor.com.example/a.gif"}]});
+        assert!(parse(&data, "search", 20).is_err());
     }
     #[test]
     fn accepted_remote_limits_and_display_cap() {

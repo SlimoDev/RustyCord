@@ -540,7 +540,7 @@ impl Controller {
                 let p = parsing::person(&value);
                 self.remember(p.clone());
                 if p.id == self.me() {
-                    self.state.current_user = Some(p);
+                    self.state.current_user = self.people.get(&p.id).cloned();
                     if let Some(allowed)=value["nsfw_allowed"].as_bool() {self.state.game_mentions_nsfw_allowed=allowed;}
                     if let Some(entitlement)=value.get("premium_type") {
                         let premium=entitlement.as_i64().filter(|premium|(0..=3).contains(premium)).and_then(|premium|i32::try_from(premium).ok());
@@ -847,6 +847,12 @@ impl Controller {
             if let Some(p) = self.people.get(&n.recipient_id) {
                 n.name = p.name.clone();
                 n.icon_url = p.avatar_url.clone();
+                if p.server_tag.is_some() || p.server_tag_removed {
+                    n.recipient_server_tag = p.server_tag.clone();
+                }
+                if p.nameplate_palette.is_some() {
+                    n.recipient_nameplate = p.nameplate_palette;
+                }
             }
             if let Some(p) = self.state.user_presences.get(&n.recipient_id) {
                 n.presence = p.status.clone();
@@ -2290,6 +2296,7 @@ mod tests {
             display_name: "Nombre completo".into(),
             avatar_url: Some("https://example.invalid/own-fixture.png".into()),
             is_bot: true,
+            ..Default::default()
         };
         c.remember(user.clone());
         c.muted.insert("30".into(), true);

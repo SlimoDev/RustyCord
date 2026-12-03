@@ -890,10 +890,11 @@ fn offline_windows_emoji_soak() {
             .emoji_textures
             .get(&key)
             .expect("Windows emoji rasterization")
+            .handle
             .id();
         for _ in 0..8 {
             emoji_frame(&mut app, &ctx, Some(("😀", 32.)));
-            assert_eq!(app.emoji_textures[&key].id(), texture_id);
+            assert_eq!(app.emoji_textures[&key].handle.id(), texture_id);
             assert!(app.emoji_pending.is_empty());
         }
         progress.report("emoji-reuse", false, emoji_metrics(&app, &ctx));
@@ -906,7 +907,7 @@ fn offline_windows_emoji_soak() {
     let emoji_ids: Vec<_> = app
         .emoji_textures
         .values()
-        .map(|texture| texture.id())
+        .map(|texture| texture.handle.id())
         .collect();
     drop(app);
     consume_texture_updates(&ctx);

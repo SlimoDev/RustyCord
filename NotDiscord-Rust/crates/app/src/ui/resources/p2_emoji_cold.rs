@@ -260,7 +260,7 @@ fn windows_emoji_cold_phase_probe() {
     let emoji_ids: Vec<_> = app
         .emoji_textures
         .values()
-        .map(|texture| texture.id())
+        .map(|texture| texture.handle.id())
         .collect();
     drop(app);
     consume_updates(&ctx);

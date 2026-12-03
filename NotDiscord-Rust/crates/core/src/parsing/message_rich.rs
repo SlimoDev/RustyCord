@@ -59,6 +59,14 @@ fn media_link(value: &Value, message: &Value, budget: &mut Budget) -> String {
             return budget.link(attachment, "url");
         }
     }
+    // A transformed proxy can be the static representation of an animation
+    // or a video. Preserve the original animated image for playback.
+    if direct_animation(raw) || gif_page(raw) {
+        let proxy = value.get("proxy_url").and_then(Value::as_str).unwrap_or_default();
+        if !direct_animation(proxy) || prefer_media_url(raw, proxy) == raw {
+            return budget.link(value, "url");
+        }
+    }
     if value.get("proxy_url").and_then(Value::as_str).is_some_and(trusted_media) {
         return budget.link(value, "proxy_url");
     }

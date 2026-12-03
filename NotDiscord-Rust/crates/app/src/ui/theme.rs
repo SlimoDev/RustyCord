@@ -15,6 +15,9 @@ pub(super) fn author_text(text: impl Into<String>, size: f32) -> egui::RichText 
     egui::RichText::new(text).size(size)
         .family(egui::FontFamily::Name(AUTHOR_FONT.into())).strong()
 }
+pub(super) fn author_font_id(size: f32) -> egui::FontId {
+    egui::FontId::new(size, egui::FontFamily::Name(AUTHOR_FONT.into()))
+}
 
 /// Keep real bold Latin glyphs separate from the ordinary body family, and
 /// retain all currently loaded proportional fallbacks for names in other scripts.
@@ -160,6 +163,11 @@ pub struct Preferences {
     pub zoom: f32,
     pub chat_size: f32,
     pub compact: bool,
+    pub color_name_emojis: bool,
+    pub show_server_tags: bool,
+    pub highlight_profiles: bool,
+    pub reduce_motion: bool,
+    pub lightweight_appearance: bool,
     pub allow_gif_playback: bool,
     pub image_download_limit_mib: u32,
     pub windows_notifications: bool,
@@ -180,6 +188,11 @@ impl Default for Preferences {
             zoom: 1.,
             chat_size: 16.,
             compact: false,
+            color_name_emojis: true,
+            show_server_tags: true,
+            highlight_profiles: true,
+            reduce_motion: false,
+            lightweight_appearance: true,
             allow_gif_playback: true,
             image_download_limit_mib: super::media_limit::DEFAULT_MIB,
             windows_notifications: true,
@@ -192,6 +205,10 @@ impl Default for Preferences {
     }
 }
 impl Preferences {
+    pub(super) fn animate_visuals(&self) -> bool {
+        self.allow_gif_playback && !self.reduce_motion
+    }
+
     pub(super) fn image_download_limit_bytes(&self) -> u64 {
         super::media_limit::bytes(self.image_download_limit_mib)
     }
@@ -289,6 +306,42 @@ fn surface_alpha(color: Color32, opacity: f32) -> Color32 {
         1.
     };
     Color32::from_rgba_unmultiplied(r, g, b, (opacity * 255.).round() as u8)
+}
+
+pub(super) fn nameplate_tint(
+    palette: notdiscord_core::models::NameplatePalette,
+    surface: Color32,
+    foregrounds: &[Color32],
+) -> Option<Color32> {
+    use notdiscord_core::models::NameplatePalette::*;
+    let rgb = match palette {
+        Removed => return None,
+        Crimson => (233, 75, 96),
+        Berry => (198, 85, 144),
+        Sky => (91, 176, 249),
+        Teal => (60, 193, 181),
+        Forest => (64, 150, 96),
+        BubbleGum => (242, 137, 188),
+        Violet => (157, 107, 222),
+        Cobalt => (84, 113, 231),
+        Clover => (156, 189, 87),
+        Lemon => (226, 194, 78),
+        White => (255, 255, 255),
+    };
+    let [r, g, b, alpha] = surface.to_srgba_unmultiplied();
+    let base = Color32::from_rgb(r, g, b);
+    let accent = Color32::from_rgb(rgb.0, rgb.1, rgb.2);
+    [0.17, 0.08].into_iter().find_map(|amount| {
+        let tinted = mix(base, accent, amount);
+        let background = luminance(tinted);
+        foregrounds
+            .iter()
+            .all(|foreground| {
+                let foreground = luminance(*foreground);
+                (foreground.max(background) + 0.05) / (foreground.min(background) + 0.05) >= 4.5
+            })
+            .then(|| Color32::from_rgba_unmultiplied(tinted.r(), tinted.g(), tinted.b(), alpha))
+    })
 }
 fn readable(c: Color32, surfaces: &[Color32], min: f64, toward: Color32) -> Color32 {
     for i in 0..=100 {
@@ -412,7 +465,8 @@ impl Theme {
         style.visuals.window_stroke.color = self.line;
         style.visuals.hyperlink_color = self.accent;
         style.visuals.interact_cursor = Some(egui::CursorIcon::PointingHand);
-        style.spacing.item_spacing = egui::vec2(7., 5.);
+        style.animation_time = if p.reduce_motion { 0. } else { egui::Style::default().animation_time };
+        style.spacing.item_spacing = egui::vec2(7., if p.compact { 3. } else { 5. });
         style.spacing.button_padding = egui::vec2(9., 7.);
         // Solid bars reserve their gutter, so hovering never covers content or
         // changes either the track width or the handle width. Equal floating

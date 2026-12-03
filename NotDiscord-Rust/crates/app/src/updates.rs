@@ -225,115 +225,66 @@ impl UpdateManager {
         !self.busy && !matches!(self.status, Status::Ready)
     }
 
-    /// Shared footer control. The surrounding sidebar uses control_visible too.
-    pub fn button(&mut self, ui: &mut egui::Ui) {
-        if !self.control_visible() {
-            return;
-        }
+    /// The footer has one action. Searching (including a failed initial
+    /// search) remains in the account menu. Never discard a valid manifest
+    /// after a failed download or offer an install for an unpublished package.
+    fn install_control(&self, call_busy: bool) -> Option<(bool, String, String)> {
+        let manifest = self.manifest.as_ref().filter(|m| m.release.is_some())?;
+        let install = || format!("↻ Actualizar {}", manifest.version);
         let (enabled, label, hint) = match &self.status {
-            Status::Idle => (
-                false,
-                "Actualizar".into(),
-                "Consultar la versión publicada".into(),
-            ),
-            Status::Checking => (
-                false,
-                "Consultando…".into(),
-                "Consultando GitHub sin iniciar sesión".into(),
-            ),
-            Status::Current => (
-                false,
-                "Actualizar".into(),
-                format!(
-                    "{} · al día. Usa ↻ para consultar de nuevo",
-                    installed_label()
-                ),
-            ),
-            Status::Available {
-                version,
-                downloadable,
-            } => (
-                *downloadable,
-                "Actualizar".into(),
-                if *downloadable {
-                    format!(
-                        "Instalar {version} desde la rama {}. La aplicación se cerrará y abrirá de nuevo",
-                        source_branch()
-                    )
-                } else {
-                    format!(
-                        "Versión {version} publicada; su paquete de instalación aún no está disponible"
-                    )
-                },
-            ),
+            Status::Checking => (false, "Buscando…".into(), "Consultando GitHub".into()),
             Status::Downloading { received, total } => (
                 false,
-                format!(
-                    "Descargando {} %",
-                    received.saturating_mul(100) / (*total).max(1)
-                ),
-                "La llamada continúa hasta que el paquete esté preparado".into(),
+                format!("Descargando {} %", received.saturating_mul(100) / (*total).max(1)),
+                "Descargando el instalador".into(),
             ),
-            Status::Preparing => (
-                false,
-                "Preparando…".into(),
-                "Comprobando el paquete antes de cerrar".into(),
+            Status::Preparing => (false, "Preparando…".into(), "Verificando el paquete".into()),
+            Status::Ready => (false, "Reiniciando…".into(), "Guardando cambios".into()),
+            _ if call_busy => (false, install(), "Termina la llamada antes de instalar".into()),
+            Status::Error(error) => (true, install(), format!("{error}\nPulsa para intentar instalar de nuevo.")),
+            Status::Available { downloadable: true, .. } => (
+                true, install(), "Instalar y volver a abrir NotDiscord".into(),
             ),
-            Status::Ready => (
-                false,
-                "Reiniciando…".into(),
-                "Guardando cambios y cerrando conexiones".into(),
-            ),
-            Status::Error(error) => (false, "Actualizar".into(), error.clone()),
+            _ => return None,
         };
-        ui.horizontal(|ui| {
-            let response = ui
-                .add_enabled(enabled, egui::Button::new(label))
-                .on_hover_text(&hint)
-                .on_disabled_hover_text(&hint);
-            if response.clicked() {
-                self.start_update(ui.ctx());
-            }
-            if ui
-                .add_enabled(
-                    self.can_check(),
-                    egui::Button::new("↻"),
-                )
-                .on_hover_text("Consultar o reintentar la búsqueda de actualizaciones")
-                .clicked()
-            {
-                self.check(ui.ctx());
-            }
-        });
-        match &self.status {
-            Status::Available {
-                version,
-                downloadable,
-            } => {
-                ui.add(
-                    egui::Label::new(
-                        egui::RichText::new(if *downloadable {
-                            format!("Disponible: {version}")
-                        } else {
-                            format!("{version}: paquete pendiente")
-                        })
-                        .small(),
-                    )
-                    .truncate(),
-                );
-            }
-            Status::Error(error) => {
-                ui.add(
-                    egui::Label::new(
-                        egui::RichText::new("Error de actualización · reintenta ↻").small(),
-                    )
-                    .truncate(),
-                )
-                .on_hover_text(error);
-            }
-            _ => {}
+        Some((enabled && !self.busy, label, hint))
+    }
+
+    pub fn button(&mut self, ui: &mut egui::Ui, call_busy: bool) {
+        let Some((enabled, label, hint)) = self.install_control(call_busy) else { return; };
+        let mut button = egui::Button::new(label).min_size(egui::vec2(ui.available_width(), 30.));
+        if matches!(self.status, Status::Error(_)) {
+            button = button.stroke(egui::Stroke::new(1_f32, ui.visuals().warn_fg_color));
+        }
+        if ui.add_enabled(enabled, button).on_hover_text(&hint).on_disabled_hover_text(&hint).clicked() {
+            self.start_update(ui.ctx());
         }
     }
+}
+
+#[test]
+fn footer_has_one_versioned_action_and_keeps_retry_after_a_download_error() {
+    let mut updater = UpdateManager::default();
+    assert!(updater.install_control(false).is_none());
+    let mut manifest = installed().clone();
+    manifest.version = "9.8.7".into();
+    manifest.release = Some(Release {
+        kind: "installer".into(), tag: String::new(), url: String::new(),
+        sha256: String::new(), bytes: 1, executable_sha256: String::new(),
+    });
+    updater.manifest = Some(manifest);
+    updater.status = Status::Available { version: "9.8.7".into(), downloadable: true };
+    let (enabled, title, _) = updater.install_control(false).unwrap();
+    assert!(enabled);
+    assert_eq!(title, "↻ Actualizar 9.8.7");
+    assert!(!updater.install_control(true).unwrap().0);
+    updater.status = Status::Error("Sin conexión".into());
+    let retry = updater.install_control(false).unwrap();
+    assert!(retry.0 && retry.1 == title && retry.2.contains("Sin conexión"));
+    updater.busy = true;
+    assert!(!updater.install_control(false).unwrap().0);
+    updater.manifest.as_mut().unwrap().release = None;
+    assert!(updater.install_control(false).is_none());
 }
 
 fn client() -> Result<reqwest::blocking::Client, String> {

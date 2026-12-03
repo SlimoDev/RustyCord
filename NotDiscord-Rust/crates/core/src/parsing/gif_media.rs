@@ -2,6 +2,16 @@
 //! URLs. A preview/MP4 URL must never be substituted for the GIF/WebP rendition.
 use super::*;
 
+pub fn explicit_video(value: &str) -> bool {
+    url::Url::parse(value).is_ok_and(|url| {
+        let video = |format: &str| ["mp4", "webm", "mov", "m4v", "mkv", "avi", "ogv"]
+            .iter().any(|kind| format.eq_ignore_ascii_case(kind));
+        let format = url.query_pairs().find(|(key, _)| key.eq_ignore_ascii_case("format"));
+        format.map_or_else(|| url.path().rsplit_once('.').is_some_and(|(_, format)| video(format)),
+            |(_, format)| video(&format))
+    })
+}
+
 pub fn direct_animation(value: &str) -> bool {
     direct_gif(value)
         || animation_rendition(value)
@@ -28,15 +38,11 @@ pub fn animation_rendition(value: &str) -> bool {
     }) {
         return false;
     }
-    let format = url
-        .query_pairs()
-        .find(|(key, _)| key.eq_ignore_ascii_case("format"))
-        .map(|(_, value)| value.into_owned());
-    let webp = format
-        .as_deref()
-        .is_some_and(|value| value.eq_ignore_ascii_case("webp"))
-        || format.is_none() && url.path().to_ascii_lowercase().ends_with(".webp");
-    webp && !value.chars().any(char::is_control)
+    let mut formats = url.query_pairs().filter(|(key, _)| key.eq_ignore_ascii_case("format")).peekable();
+    if formats.peek().is_some() {
+        return formats.all(|(_, value)| value.eq_ignore_ascii_case("webp"));
+    }
+    url.path().to_ascii_lowercase().ends_with(".webp")
 }
 fn animation_url(value: &Value) -> Option<String> {
     let raw = value

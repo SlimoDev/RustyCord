@@ -136,7 +136,7 @@ fn main() -> eframe::Result {
     }
     let mut viewport = eframe::egui::ViewportBuilder::default()
         .with_inner_size([1360.0, 860.0])
-        .with_min_inner_size([1000.0, 650.0])
+        .with_min_inner_size([760.0, 650.0])
         .with_maximized(preview.is_none())
         .with_transparent(true)
         .with_decorations(false);

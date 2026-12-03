@@ -15,6 +15,7 @@ struct Entry {
     sources: Sources,
     checked: Option<Instant>,
     error: Option<String>,
+    failed_rendition: Option<String>,
     pending: bool,
 }
 #[derive(Default)]
@@ -60,12 +61,14 @@ pub fn remember_source(page: &str, media: &str) -> bool {
         }
     }
     let entry = entries.entry(page.into()).or_default();
-    let changed = entry.sources.animation.as_deref() != Some(media);
+    if entry.sources.animation.as_deref() == Some(media) || entry.failed_rendition.as_deref() == Some(media) {
+        return false;
+    }
     entry.sources.animation = Some(media.into());
     entry.checked = Some(Instant::now());
     entry.error = None;
     cache().changed.notify_all();
-    changed
+    true
 }
 /// Used by explicit retry, without deleting a usable poster or a known rendition.
 pub(super) fn retry(page: &str) {
@@ -79,7 +82,7 @@ pub(super) fn retry(page: &str) {
         }
     }
 }
-pub(super) fn invalidate(page: &str, source: &str) {
+pub(super) fn invalidate(page: &str, source: &str, error: &str) {
     let mut entries = cache()
         .entries
         .lock()
@@ -87,12 +90,12 @@ pub(super) fn invalidate(page: &str, source: &str) {
     if let Some(entry) = entries.get_mut(page) {
         if entry.sources.animation.as_deref() == Some(source) {
             entry.sources.animation = None;
+            entry.failed_rendition = Some(source.into());
+            entry.error = Some(error.into());
         }
         if entry.sources.poster.as_deref() == Some(source) {
             entry.sources.poster = None;
         }
-        entry.checked = None;
-        entry.error = None;
     }
 }
 pub fn resolved_url(value: &str) -> Option<String> {
@@ -108,7 +111,9 @@ pub(super) fn resolve(
     cancelled: impl Fn() -> bool,
 ) -> Result<String, String> {
     if allowed(value) {
-        return if matches!(want, Want::Poster) || animation_rendition(value) {
+        return if matches!(want, Want::Poster) || animation_rendition(value)
+            || notdiscord_core::parsing::opaque_discord_attachment(value)
+        {
             Ok(value.into())
         } else {
             Err("El enlace no contiene una animación GIF o WebP compatible; MP4/WebM no se envían al decodificador de GIF.".into())
@@ -139,21 +144,11 @@ pub(super) fn resolve(
             }
         }
         let entry = entries.entry(value.into()).or_default();
-        if entry
-            .checked
-            .is_some_and(|at| at.elapsed() < Duration::from_secs(15 * 60))
-        {
-            if let Some(source) = entry.sources.choose(want) {
-                return Ok(source);
-            }
-            if entry
-                .checked
-                .is_some_and(|at| at.elapsed() < Duration::from_secs(30))
-            {
-                if let Some(error) = &entry.error {
-                    return Err(error.clone());
-                }
-            }
+        if let Some(source) = entry.sources.choose(want) {
+            return Ok(source);
+        }
+        if let Some(error) = &entry.error {
+            return Err(error.clone());
         }
         if entry.pending {
             drop(
@@ -224,7 +219,19 @@ pub(super) fn resolve(
 }
 /// Redirects are followed explicitly so each target is revalidated before any
 /// request. No arbitrary host, HTTP downgrade, credentials or unbounded loop.
-pub(super) fn get(
+pub(super) fn provider_error(status: reqwest::StatusCode) -> Option<String> {
+    (!status.is_success()).then(|| {
+        let code = status.as_u16();
+        match code {
+            401|403=>format!("El proveedor devolvió HTTP {code} y no permite resolver o descargar la animación. Puedes reintentar o abrir el original; la vista previa no demuestra que la animación esté disponible."),
+            404|410=>format!("El proveedor devolvió HTTP {code}: el enlace multimedia puede haber caducado. Puedes reintentar o abrir el original."),
+            429=>"El proveedor limitó las consultas multimedia (HTTP 429). Espera antes de reintentar.".into(),
+            _=>format!("El proveedor multimedia devolvió HTTP {code}. Puedes reintentar."),
+        }
+    })
+}
+
+pub(super) fn follow(
     value: &str,
     cancelled: &impl Fn() -> bool,
 ) -> Result<reqwest::blocking::Response, String> {
@@ -259,20 +266,13 @@ pub(super) fn get(
             continue;
         }
         if response.status().as_u16()==429 { admission::rate_limited(response.headers()); }
-        if !response.status().is_success() {
-            return Err(match response.status().as_u16(){
-                401|403=>format!("El proveedor devolvió HTTP {} y no permite resolver o descargar la animación. Puedes reintentar o abrir el original; la vista previa no demuestra que la animación esté disponible.",response.status().as_u16()),
-                404|410=>format!("El proveedor devolvió HTTP {}: el enlace multimedia puede haber caducado. Puedes reintentar o abrir el original.",response.status().as_u16()),
-                429=>"El proveedor limitó las consultas multimedia (HTTP 429). Espera antes de reintentar.".into(),
-                _=>format!("El proveedor multimedia devolvió HTTP {}. Puedes reintentar.",response.status().as_u16()),
-            });
-        }
         return Ok(response);
     }
     Err("El proveedor superó el límite de redirecciones multimedia.".into())
 }
 fn read_page(page: &str, cancelled: &impl Fn() -> bool) -> Result<Sources, String> {
-    let response = get(page, cancelled)?;
+    let response = follow(page, cancelled)?;
+    if let Some(error) = provider_error(response.status()) { return Err(error); }
     if allowed(response.url().as_str()) && animation_rendition(response.url().as_str()) {
         return Ok(Sources {
             animation: Some(response.url().to_string()),
@@ -280,11 +280,12 @@ fn read_page(page: &str, cancelled: &impl Fn() -> bool) -> Result<Sources, Strin
         });
     }
     let length = response.content_length();
+    let page = response.url().as_str().to_owned();
     let bytes = response_bytes_cancellable(response, length, PAGE_BYTES, cancelled)?;
     if cancelled() {
         return Err("Carga de animación cancelada.".into());
     }
-    Ok(from_html(&String::from_utf8_lossy(&bytes), page))
+    Ok(from_html(&String::from_utf8_lossy(&bytes), &page))
 }
 fn unescape(value: &str) -> String {
     value
@@ -317,7 +318,7 @@ fn from_html(html: &str, page: &str) -> Sources {
             continue;
         }
         match key.as_str() {
-            "og:image" | "og:image:url" | "twitter:image" => {
+            "og:image" | "og:image:url" | "twitter:image" if !notdiscord_core::parsing::explicit_video(&content) => {
                 if sources.poster.is_none() {
                     sources.poster = Some(content);
                 }
@@ -325,7 +326,7 @@ fn from_html(html: &str, page: &str) -> Sources {
             "og:video" | "og:video:url" | "og:video:secure_url" | "twitter:player:stream" => {
                 if animation_rendition(&content) {
                     sources.animation.get_or_insert(content);
-                } else {
+                } else if notdiscord_core::parsing::explicit_video(&content) {
                     sources.video_only = true;
                 }
             }
@@ -384,11 +385,11 @@ fn find_page_media(
                     .filter_map(|key| object.get(*key).and_then(|v| v.as_str()))
                     .any(|url| notdiscord_core::parsing::same_media_resource(url, page));
             let content = object.get("contentUrl").and_then(|v| v.as_str());
-            if matches || main_entity && content.is_some() {
+            if matches || main_entity {
                 if let Some(source) = provider_animation_source(value) {
                     sources.animation.get_or_insert(source);
                 }
-                if content.is_some_and(|url| allowed(url) && !animation_rendition(url)) {
+                if content.is_some_and(|url| allowed(url) && notdiscord_core::parsing::explicit_video(url)) {
                     sources.video_only = true;
                 }
             }
@@ -401,12 +402,12 @@ fn find_page_media(
                     continue;
                 }
                 if matches!(
-                    key.as_str(),
+                    lower.as_str(),
                     "related"
                         | "recommendations"
                         | "related_items"
                         | "suggestions"
-                        | "itemListElement"
+                        | "itemlistelement"
                 ) {
                     continue;
                 }

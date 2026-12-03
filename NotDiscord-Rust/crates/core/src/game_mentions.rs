@@ -1,5 +1,5 @@
-//! Minimal Discord game catalog projection. No installed-game or profile data.
-use crate::{models::MentionGame, parsing::{items,s,valid_id}};
+//! Bounded read-only game fields. Never infer a store ID from a Discord ID.
+use crate::{models::{MentionGame, GameProfile}, parsing::{items,s,valid_id}};
 use serde_json::Value;
 
 pub fn search_route(query: &str)->Option<String> {
@@ -17,22 +17,73 @@ pub fn resolve_route(ids:&[String])->Option<String> {
     for id in ids {encoded.append_pair("game_ids",id);}
     Some(format!("games?{}",encoded.finish()))
 }
+fn asset(id: &str, image: &Value, size: u32) -> Option<String> {
+    let value = image["value"].as_str()?;
+    match image["type"].as_str()? {
+        "hash" if value.len() == 32 && value.bytes().all(|c| c.is_ascii_hexdigit()) =>
+            Some(format!("https://cdn.discordapp.com/app-icons/{id}/{value}.png?size={size}")),
+        "url" if value.len() <= 2048 && crate::parsing::trusted_media(value) => Some(value.into()),
+        _ => None,
+    }
+}
+
+fn steam_product(website: &Value) -> Option<u32> {
+    let url = website["url"].as_str()?;
+    let id = url.strip_prefix("https://store.steampowered.com/app/")?
+        .split(['/', '?', '#']).next()?;
+    if !valid_id(id) { return None; }
+    id.parse::<u32>().ok().filter(|id| *id != 0)
+}
+
+fn profile(id: &str, item: &Value) -> Option<Box<GameProfile>> {
+    let description = item["summary_localized"]["es-ES"].as_str()
+        .or_else(|| item["summary_localized"]["es-419"].as_str())
+        .or_else(|| item["description"].as_str()).unwrap_or("");
+    let profile = GameProfile {
+        description: description.chars().take(768).filter(|c| !c.is_control() || *c == '\n').collect(),
+        banner: asset(id, &item["media"]["banner"], 256)
+            .or_else(|| asset(id, &item["media"]["cover"], 256)),
+        steam_id: items(&item["websites"]).iter().take(16).find_map(steam_product),
+        communities: items(&item["community_guild_ids"]).iter().take(8)
+            .filter_map(Value::as_str).filter(|id| valid_id(id)).map(String::from).collect(),
+    };
+    (profile != GameProfile::default()).then(|| Box::new(profile))
+}
+
 pub fn parse(value:&Value)->Vec<MentionGame> {
     let mut result=Vec::new();
     for item in items(value).iter().take(100) {
         let id=s(item,"id");let name:String=s(item,"name").chars().filter(|c|!c.is_control()).take(128).collect();
         if !valid_id(&id)||name.trim().is_empty()||excluded(&id)||result.iter().any(|game:&MentionGame|game.id==id){continue;}
-        let icon=item.get("icon").or_else(||item.get("media").and_then(|media|media.get("icon")));
-        let icon_url=icon.and_then(|icon|match s(icon,"type").as_str(){
-            "hash"=>{let hash=s(icon,"value");(hash.len()==32&&hash.bytes().all(|b|b.is_ascii_hexdigit())).then(||format!("https://cdn.discordapp.com/app-icons/{id}/{hash}.png?size=64"))},
-            "url"=>{let url=s(icon,"value");(url.len()<=2048&&crate::parsing::trusted_media(&url)).then_some(url)},
-            _=>None,
-        });
-        result.push(MentionGame{id,name,icon_url,restricted:restricted(&item["content_classification"])});
+        let icon_url = asset(&id, &item["icon"], 64)
+            .or_else(|| asset(&id, &item["media"]["icon"], 64));
+        let profile = profile(&id, item);
+        result.push(MentionGame{id,name,icon_url,profile,restricted:restricted(&item["content_classification"])});
         if result.len()==20{break;}
     }
     result
 }
+#[test]
+fn profile_links_and_stickers_use_only_their_own_known_identifiers() {
+    let value = serde_json::json!([{"id":"900","name":"Fixture", "description":"Short",
+        "community_guild_ids":["10","bad"], "media":{"banner":{"type":"url","value":"https://example.com/x"}},
+        "websites":[{"url":"https://store.steampowered.com.example.com/app/1"},
+                    {"url":"https://store.steampowered.com/app/698780/Name/?foo=1"}]}]);
+    let games = parse(&value);
+    let p = games[0].profile.as_ref().unwrap();
+    assert_eq!(p.steam_id, Some(698780));
+    assert_eq!(p.communities, ["10"]);
+    assert!(p.banner.is_none());
+    let mut sticker = crate::models::ChatSticker { id: "42".into(), format_type: 1, ..Default::default() };
+    assert!(sticker.preview_url().unwrap().contains("/42.png"));
+    sticker.format_type = 3;
+    assert!(sticker.preview_url().is_none());
+    sticker.format_type = 4;
+    assert!(sticker.preview_url().unwrap().starts_with("https://media.discordapp.net/"));
+    sticker.id = "../".into();
+    assert!(sticker.preview_url().is_none());
+}
+
 fn restricted(value:&Value)->bool {
     let flags=value["discord_classifications"].as_u64().or_else(||value["discord_classifications"].as_str().and_then(|s|s.parse().ok()));
     flags.is_some_and(|flags|flags&25!=0)
