@@ -1,0 +1,225 @@
+{
+  "revision": "02739d928d4fd4bb0a26127e6ae11f44d9e16b1a",
+  "measurements": [
+    {
+      "after_bytes": 3256320,
+      "before_bytes": 3059712,
+      "changes": 120,
+      "max_fraction_error": 0,
+      "mode": "density",
+      "p50_ms": 1.085,
+      "p95_ms": 1.2504,
+      "peak_bytes": 3256320,
+      "wrong_attachment": 0
+    },
+    {
+      "after_bytes": 3207168,
+      "before_bytes": 3018752,
+      "changes": 120,
+      "max_fraction_error": 0,
+      "mode": "density",
+      "p50_ms": 1.0933,
+      "p95_ms": 1.2483,
+      "peak_bytes": 3207168,
+      "wrong_attachment": 0
+    },
+    {
+      "after_bytes": 3190784,
+      "before_bytes": 3026944,
+      "changes": 120,
+      "max_fraction_error": 0,
+      "mode": "density",
+      "p50_ms": 1.0842,
+      "p95_ms": 1.2074,
+      "peak_bytes": 3190784,
+      "wrong_attachment": 0
+    },
+    {
+      "after_bytes": 3190784,
+      "before_bytes": 3055616,
+      "changes": 120,
+      "max_fraction_error": 0,
+      "mode": "density",
+      "p50_ms": 1.0892,
+      "p95_ms": 1.3032,
+      "peak_bytes": 3190784,
+      "wrong_attachment": 0
+    },
+    {
+      "after_bytes": 3252224,
+      "before_bytes": 3076096,
+      "changes": 120,
+      "max_fraction_error": 0,
+      "mode": "density",
+      "p50_ms": 1.0543,
+      "p95_ms": 1.1797000000000002,
+      "peak_bytes": 3252224,
+      "wrong_attachment": 0
+    },
+    {
+      "after_bytes": 5300224,
+      "before_bytes": 3035136,
+      "changes": 120,
+      "max_fraction_error": 0.475064218044281,
+      "mode": "row",
+      "p50_ms": 0.7085,
+      "p95_ms": 0.8605,
+      "peak_bytes": 7446528,
+      "wrong_attachment": 21
+    },
+    {
+      "after_bytes": 5308416,
+      "before_bytes": 3018752,
+      "changes": 120,
+      "max_fraction_error": 0.475064218044281,
+      "mode": "row",
+      "p50_ms": 0.7088,
+      "p95_ms": 0.9742999999999999,
+      "peak_bytes": 7376896,
+      "wrong_attachment": 21
+    },
+    {
+      "after_bytes": 5386240,
+      "before_bytes": 3072000,
+      "changes": 120,
+      "max_fraction_error": 0.475064218044281,
+      "mode": "row",
+      "p50_ms": 0.7081999999999999,
+      "p95_ms": 0.9248000000000001,
+      "peak_bytes": 7454720,
+      "wrong_attachment": 21
+    },
+    {
+      "after_bytes": 5345280,
+      "before_bytes": 3059712,
+      "changes": 120,
+      "max_fraction_error": 0.475064218044281,
+      "mode": "row",
+      "p50_ms": 0.7151,
+      "p95_ms": 0.9077999999999999,
+      "peak_bytes": 7368704,
+      "wrong_attachment": 21
+    },
+    {
+      "after_bytes": 5271552,
+      "before_bytes": 3088384,
+      "changes": 120,
+      "max_fraction_error": 0.475064218044281,
+      "mode": "row",
+      "p50_ms": 0.7010000000000001,
+      "p95_ms": 0.8631,
+      "peak_bytes": 7409664,
+      "wrong_attachment": 21
+    },
+    {
+      "after_bytes": 5255168,
+      "before_bytes": 3092480,
+      "changes": 120,
+      "max_fraction_error": 0.001846611499786377,
+      "mode": "scale",
+      "p50_ms": 1.0058999999999998,
+      "p95_ms": 1.2054,
+      "peak_bytes": 7303168,
+      "wrong_attachment": 0
+    },
+    {
+      "after_bytes": 5210112,
+      "before_bytes": 3014656,
+      "changes": 120,
+      "max_fraction_error": 0.001846611499786377,
+      "mode": "scale",
+      "p50_ms": 0.9999,
+      "p95_ms": 1.276,
+      "peak_bytes": 7311360,
+      "wrong_attachment": 0
+    },
+    {
+      "after_bytes": 5169152,
+      "before_bytes": 3051520,
+      "changes": 120,
+      "max_fraction_error": 0.001846611499786377,
+      "mode": "scale",
+      "p50_ms": 0.9993000000000001,
+      "p95_ms": 1.2891000000000001,
+      "peak_bytes": 7270400,
+      "wrong_attachment": 0
+    },
+    {
+      "after_bytes": 5230592,
+      "before_bytes": 3080192,
+      "changes": 120,
+      "max_fraction_error": 0.001846611499786377,
+      "mode": "scale",
+      "p50_ms": 1.0062,
+      "p95_ms": 1.3256,
+      "peak_bytes": 7315456,
+      "wrong_attachment": 0
+    },
+    {
+      "after_bytes": 5242880,
+      "before_bytes": 3076096,
+      "changes": 120,
+      "max_fraction_error": 0.001846611499786377,
+      "mode": "scale",
+      "p50_ms": 0.9904000000000001,
+      "p95_ms": 1.2477,
+      "peak_bytes": 7335936,
+      "wrong_attachment": 0
+    },
+    {
+      "after_bytes": 3129344,
+      "before_bytes": 3088384,
+      "changes": 120,
+      "max_fraction_error": 0,
+      "mode": "steady",
+      "p50_ms": 0.33809999999999996,
+      "p95_ms": 0.42000000000000004,
+      "peak_bytes": 3104768,
+      "wrong_attachment": 0
+    },
+    {
+      "after_bytes": 3174400,
+      "before_bytes": 3059712,
+      "changes": 120,
+      "max_fraction_error": 0,
+      "mode": "steady",
+      "p50_ms": 0.3332,
+      "p95_ms": 0.3688,
+      "peak_bytes": 3149824,
+      "wrong_attachment": 0
+    },
+    {
+      "after_bytes": 3072000,
+      "before_bytes": 3026944,
+      "changes": 120,
+      "max_fraction_error": 0,
+      "mode": "steady",
+      "p50_ms": 0.3351,
+      "p95_ms": 0.39120000000000005,
+      "peak_bytes": 3026944,
+      "wrong_attachment": 0
+    },
+    {
+      "after_bytes": 3080192,
+      "before_bytes": 3006464,
+      "changes": 120,
+      "max_fraction_error": 0,
+      "mode": "steady",
+      "p50_ms": 0.3427,
+      "p95_ms": 0.4594,
+      "peak_bytes": 3055616,
+      "wrong_attachment": 0
+    },
+    {
+      "after_bytes": 3112960,
+      "before_bytes": 3022848,
+      "changes": 120,
+      "max_fraction_error": 0,
+      "mode": "steady",
+      "p50_ms": 0.3355,
+      "p95_ms": 0.4,
+      "peak_bytes": 3063808,
+      "wrong_attachment": 0
+    }
+  ]
+}
