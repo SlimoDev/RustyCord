@@ -1,0 +1,62 @@
+<!doctype html>
+<html lang="es">
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>NotDiscord · Comparar el rediseño</title>
+<style>
+:root {color-scheme:dark;font:16px/1.45 system-ui;background:#12151e;color:#f4f5fc}
+body{max-width:1480px;margin:auto;padding:24px clamp(12px,3vw,56px)}
+header,nav,aside{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+header{color:#b9c0ff;justify-content:space-between}h1{font-size:clamp(26px,3vw,36px);margin:12px 0}
+button,select{padding:9px 14px;border:1px solid #575f78;border-radius:8px;color:inherit;font:inherit;background:#232733;cursor:pointer}
+select{font-weight:650;min-width:min(100%,260px)}button:hover{background:#343c55}
+button[aria-pressed=true]{background:#babfff;color:#171932;font-weight:650}
+:focus-visible{outline:3px solid #ffa962;outline-offset:3px}[hidden]{display:none!important}
+main{display:flex;align-items:flex-start;justify-content:center;gap:12px}
+figure{margin:0;min-width:0;border:1px solid #464d64;border-radius:10px;overflow:hidden;background:#1d2130}
+figcaption{padding:6px 12px;color:#c7d2e8;font-size:14px}img{vertical-align:middle;display:block;max-width:100%;height:auto}
+p,footer{color:#c6cee3}footer{margin-top:20px;font-size:14px}a{color:#c3c7ff}
+@media(max-width:860px){main{flex-direction:column}}
+</style>
+<header><b>NotDiscord · Windows</b><span>0.17.0 → 0.18.0</span></header>
+<h1>Juegos y controles de llamada</h1>
+<nav aria-label="Comparación">
+<select id="views" aria-label="Pantalla"></select>
+<button id="old">Antes</button><button id="newer">Después</button><button id="both">Comparar ambas</button>
+</nav>
+<p id="desc" aria-live="polite"></p>
+<main id="shots"></main>
+<footer>Las imágenes se generaron con la interfaz de cada versión y datos ficticios, al 100 % y sin cuenta. Pulsa una captura para abrirla a tamaño original. <a href="../juegos-0.18.0.md">Pruebas y mediciones</a></footer>
+<script>
+const screens=[
+["juego","Perfil del juego","La ficha anterior usaba una miniatura. La nueva distingue la portada y la imagen seleccionada. La muestra 0.18.0 incluye datos adicionales."],
+["lectura","Chat fijado antes y después de leer","Ambas imágenes son de la 0.18.0. Luna conserva la chincheta y la selección al leerse. Vera y el grupo siguen en negrita."],
+["voz","Franja de llamada","Compara el ancho de la franja sobre la cuenta mientras el chat privado sigue abierto."],
+["borrador","Mención de juego","El mismo juego aparece en el chat y en el borrador. El identificador se conserva al enviar.",true],
+["llamada","Controles de llamada","Micrófono, auriculares, pantalla, cámara y colgar. Los botones muestran el nombre de la acción al pasar el cursor.",true],
+["cuatro","Llamada en ventana pequeña","Cuatro participantes y los controles de llamada. El historial y el campo para escribir permanecen disponibles.",true],
+["aviso","Aviso de error","Ejemplo de un error de envío simulado. Se puede cerrar desde la parte superior sin desplazar la conversación.",true],
+["ligero","Modo ligero","La portada se conserva. La opción Mostrar imágenes del juego abre la galería.",true],
+["juego-estrecho","Ventana estrecha","La ficha se distribuye en una sola columna que se desplaza verticalmente.",true]
+];
+const el=id=>document.getElementById(id), views=el("views"), choices=["old","newer","both"];let mode="both";
+for (const [key,name] of screens){const op=document.createElement("option");op.textContent=name;op.value=key;views.append(op)}
+function draw(){
+ const [key,name,description,onlyNew]=screens[views.selectedIndex];
+ const active=onlyNew?"newer":mode;
+ el("desc").textContent=description;
+ for (const id of choices){el(id).hidden=onlyNew;el(id).setAttribute("aria-pressed",active===id)}
+ el("shots").replaceChildren();
+ for(const id of ["old","newer"]){
+  if(active!=="both"&&active!==id)continue;
+  const dir=id==="old"?"../interfaz-0.17.0/after":"after", version=id==="old"?"0.17.0":"0.18.0";
+  const figure=document.createElement("figure"), caption=document.createElement("figcaption"), a=document.createElement("a"), img=document.createElement("img");
+  const reading=key==="lectura", unread=id==="old";
+  const path=reading?"after/"+(unread?"sin-leer":"leido")+".png":dir+"/"+key+".png";
+  const label=reading?(unread?"Sin leer":"Leído"):version;
+  a.href=img.src=path;img.alt=name+" · "+label;caption.textContent=label;
+  a.append(img);figure.append(caption,a);el("shots").append(figure);
+ }
+}
+for (const id of choices) el(id).onclick=()=>{mode=id;draw()};
+views.onchange=draw;draw();
+</script></html>

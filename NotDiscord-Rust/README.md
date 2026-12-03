@@ -1,8 +1,10 @@
-# NotDiscord Rust 0.17.0
+# NotDiscord Rust 0.18.0
 
-[Descargar el instalador de NotDiscord 0.17.0 para Windows x64](https://github.com/SlimoDev/RustyCord/releases/download/NotDiscord-v0.17.0/NotDiscord-Setup-0.17.0.exe). También está disponible desde **Buscar actualizaciones**. El [acta de publicación](evidence/publication-0.17.0.json) identifica el commit compilado, el SHA-256 de la descarga y las comprobaciones realizadas.
+[Descargar el instalador de NotDiscord 0.18.0 para Windows x64](https://github.com/SlimoDev/RustyCord/releases/download/NotDiscord-v0.18.0/NotDiscord-Setup-0.18.0.exe). También está disponible desde **Buscar actualizaciones**. El [acta de publicación](evidence/publication-0.18.0.json) identifica el commit compilado, el SHA-256 de la descarga y las comprobaciones realizadas.
 
 Versión principal para Windows en Rust, rama `NotDiscord`. NotDiscord+ conserva su versión anterior en `codex/notdiscord-plus`; esta entrega no actualiza su rama ni su paquete.
+
+0.18.0 reserva la negrita para chats sin leer, muestra las menciones por nombre, amplía los perfiles de juegos y mejora los controles y avisos de llamada. Consulta el [informe con imágenes y mediciones](docs/juegos-0.18.0.md).
 
 0.17.0 reorganiza la interfaz, permite cerrar a la bandeja de Windows y añade un selector para enviar stickers. Consulta el [informe con imágenes y mediciones](docs/interfaz-0.17.0.md).
 

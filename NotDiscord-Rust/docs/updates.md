@@ -1,10 +1,12 @@
 # Versiones e instalación de NotDiscord
 
-El actualizador ofrece [NotDiscord 0.17.0 para Windows x64](https://github.com/SlimoDev/RustyCord/releases/tag/NotDiscord-v0.17.0). El [acta de publicación](../evidence/publication-0.17.0.json) registra el tamaño y el SHA-256 verificados antes de anunciar el instalador.
+El actualizador ofrece [NotDiscord 0.18.0 para Windows x64](https://github.com/SlimoDev/RustyCord/releases/tag/NotDiscord-v0.18.0). El [acta de publicación](../evidence/publication-0.18.0.json) registra el tamaño y el SHA-256 verificados antes de anunciar el instalador.
 
 Esta entrega actualiza sólo **NotDiscord estándar**. NotDiscord+ conserva su rama,
 ejecutable y accesos directos anteriores; todavía no participa en el actualizador
 ni en la configuración y exclusión bidireccionales nuevas.
+
+0.18.0 reserva la negrita para chats sin leer, muestra las menciones por nombre, amplía los perfiles de juegos y mejora los controles y avisos de llamada. Consulta el [informe con imágenes y mediciones](juegos-0.18.0.md).
 
 0.17.0 reorganiza la interfaz, permite cerrar a la bandeja de Windows y añade un selector para enviar stickers. Consulta el [informe con imágenes y mediciones](interfaz-0.17.0.md).
 
