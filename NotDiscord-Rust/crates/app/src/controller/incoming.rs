@@ -207,7 +207,7 @@ fn notice_with_epoch(notice: &DesktopNotice, account: &str, generation: u64, epo
 }
 
 impl Controller {
-    pub(super) async fn dispatch(&mut self, kind: &str, value: Value) -> Result<(), String> {
+    pub(super) async fn dispatch(&mut self, kind: &str, mut value: Value) -> Result<(), String> {
         self.moderation_gateway_delta(kind, &value);
         if self
             .api
@@ -417,6 +417,7 @@ impl Controller {
                 self.publish();
             }
             "READY_CATALOG" => {
+                self.seed_sticker_guilds(value.as_object_mut().and_then(|fields| fields.remove("guild_sticker_catalogues")));
                 self.fresh_call_discovery_transport();
                 self.sidebar_cancel.cancel();self.sidebar_cancel=tokio_util::sync::CancellationToken::new();
                 self.sidebar_epoch=self.sidebar_epoch.wrapping_add(1);
@@ -427,7 +428,11 @@ impl Controller {
             }
             "GUILD_CREATE"|"GUILD_UPDATE"|"GUILD_DELETE" => {
                 let guild = s(&value, "id");
-                if kind == "GUILD_DELETE" || value.get("stickers").is_some() || value.get("premium_tier").is_some() {
+                if kind == "GUILD_DELETE" || b(&value, "unavailable") {
+                    self.forget_sticker_catalogue(&guild);
+                } else if let Some(source) = value.get("stickers").or_else(|| value["properties"].get("stickers")) {
+                    self.observe_sticker_catalogue(&guild, source);
+                } else if value.get("premium_tier").is_some() {
                     self.invalidate_sticker_catalogue(Some(&guild));
                 }
                 self.invalidate_guild_editor(&guild);
@@ -539,7 +544,7 @@ impl Controller {
                     if guild==self.state.selected_guild_id {self.data("guild-emojis",serde_json::to_value(list).unwrap());self.publish();}
                 }
             }
-            "GUILD_STICKERS_UPDATE" => self.invalidate_sticker_catalogue(Some(&s(&value, "guild_id"))),
+            "GUILD_STICKERS_UPDATE" => self.observe_sticker_catalogue(&s(&value, "guild_id"), &value["stickers"]),
             "USER_UPDATE" => {
                 let p = parsing::person(&value);
                 self.remember(p.clone());

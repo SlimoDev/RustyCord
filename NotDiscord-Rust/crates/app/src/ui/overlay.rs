@@ -221,9 +221,7 @@ impl NotDiscordUi {
                 self.dialog = None;
                 self.sounds.stop_preview();
                 self.sound_importer.cancel();
-                ctx.data_mut(|data| data.remove::<f32>(egui::Id::new("settings-opening-zoom")));
-                ctx.set_transform_layer(egui::LayerId::new(egui::Order::Foreground,
-                    egui::Id::new("settings-dialog")), egui::emath::TSTransform::IDENTITY);
+                Self::clear_appearance_preview(ctx);
             }
             Surface::Picker => self.close_content_picker(),
             Surface::StickerPicker => self.close_sticker_picker(),

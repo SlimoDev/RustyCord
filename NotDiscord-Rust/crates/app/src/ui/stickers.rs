@@ -18,6 +18,15 @@ enum Phase {
     Sent,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Filter {
+    All,
+    CurrentServer,
+    Discord,
+    OtherServers,
+    Recent,
+}
+
 pub(super) struct Picker {
     scope: Scope,
     phase: Phase,
@@ -25,7 +34,7 @@ pub(super) struct Picker {
     recents: Vec<String>,
     message: String,
     query: String,
-    recent_only: bool,
+    filter: Filter,
     selected: Option<String>,
     initial_focus: bool,
     visible_rows: Range<usize>,
@@ -42,7 +51,7 @@ impl Picker {
             recents: Vec::new(),
             message: String::new(),
             query: String::new(),
-            recent_only: false,
+            filter: Filter::All,
             selected: None,
             initial_focus: true,
             visible_rows: 0..0,
@@ -52,7 +61,6 @@ impl Picker {
     }
 
     fn choices(&self) -> Vec<&StickerChoice> {
-        let all = || self.sources.guild.iter().chain(&self.sources.official);
         let query = self.query.trim().to_lowercase();
         let matches = |choice: &&StickerChoice| {
             query.is_empty()
@@ -60,14 +68,21 @@ impl Picker {
                     .into_iter()
                     .any(|field| field.to_lowercase().contains(&query))
         };
-        if self.recent_only {
-            self.recents
+        match self.filter {
+            Filter::All => self.sources.iter().filter(matches).collect(),
+            Filter::CurrentServer => self.sources.guild.iter().filter(matches).collect(),
+            Filter::Discord => self.sources.official.iter().filter(matches).collect(),
+            Filter::OtherServers => self.sources.external.iter().filter(matches).collect(),
+            Filter::Recent => self
+                .recents
                 .iter()
-                .filter_map(|id| all().find(|choice| choice.sticker.id == *id))
+                .filter_map(|id| {
+                    self.sources
+                        .iter()
+                        .find(|choice| choice.sendable && choice.sticker.id == *id)
+                })
                 .filter(matches)
-                .collect()
-        } else {
-            all().filter(matches).collect()
+                .collect(),
         }
     }
 
@@ -96,7 +111,6 @@ impl NotDiscordUi {
             && !state.connection_phase.suspended()
             && state.network_safety == notdiscord_core::safety::SafetyState::Allowed
             && notdiscord_core::parsing::valid_id(&state.selected_channel_id)
-            && (!state.selected_guild_id.is_empty() || state.upload_limit.premium_type == Some(2))
     }
 
     pub(super) fn open_sticker_picker(&mut self, state: &AppSnapshot) {
@@ -136,9 +150,7 @@ impl NotDiscordUi {
                     *id == picker.search_id()
                         || picker
                             .sources
-                            .guild
                             .iter()
-                            .chain(&picker.sources.official)
                             .any(|choice| *id == picker.choice_id(&choice.sticker.id))
                 }) {
                     memory.surrender_focus(focused);
@@ -204,46 +216,71 @@ impl NotDiscordUi {
             && !state.busy;
         let mut open = true;
         let mut action = None;
-        super::dialogs::centered_dialog(ctx, "Enviar sticker", ID, egui::vec2(624., 528.))
-            .open(&mut open).resizable(false).show(ctx, |ui| {
-            ui.spacing_mut().item_spacing = egui::vec2(GAP, GAP);
-            let (stripe, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 4.), egui::Sense::hover());
-            theme::gradient(ui, stripe, self.theme.accent, self.theme.surface);
-            match picker.phase {
-                Phase::Ready => {
-                    ui.label("El sticker se envía al instante como mensaje independiente, sin texto.");
-                    if !picker.sources.warning.is_empty() {
-                        ui.horizontal_wrapped(|ui| {
-                            ui.label(&picker.sources.warning);
-                            if ui.add_enabled(can_request, egui::Button::new("Volver a cargar")).clicked() {
-                                action = Some("sticker-catalogue");
-                            }
-                        });
+        super::dialogs::centered_dialog(ctx, "Stickers", ID, egui::vec2(624., 528.))
+            .open(&mut open)
+            .resizable(false)
+            .show(ctx, |ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(GAP, GAP);
+                let (stripe, _) = ui.allocate_exact_size(
+                    egui::vec2(ui.available_width(), 4.),
+                    egui::Sense::hover(),
+                );
+                theme::gradient(ui, stripe, self.theme.accent, self.theme.surface);
+                match picker.phase {
+                    Phase::Ready => {
+                        if !picker.sources.warning.is_empty() {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(&picker.sources.warning);
+                                if ui
+                                    .add_enabled(can_request, egui::Button::new("Volver a cargar"))
+                                    .clicked()
+                                {
+                                    action = Some("sticker-catalogue");
+                                }
+                            });
+                        }
+                        self.draw_sticker_choices(ui, &mut picker);
+                        if self.draw_sticker_selection(ui, &picker, can_request) {
+                            action = Some("sticker-send");
+                        }
                     }
-                    self.draw_sticker_choices(ui, &mut picker);
-                    if self.draw_sticker_selection(ui, &picker, can_request) {
-                        action = Some("sticker-send");
+                    Phase::Loading => {
+                        ui.label("Cargando el catálogo de stickers…");
+                    }
+                    Phase::Sending => {
+                        ui.label("Enviando sticker…");
+                    }
+                    Phase::Checking => {
+                        ui.label("Comprobando los mensajes recientes…");
+                    }
+                    Phase::Unknown => {
+                        ui.label(&picker.message);
+                        if ui
+                            .add_enabled(
+                                can_request && state.channel_access.allows("history"),
+                                theme::primary(&self.theme, "Comprobar envío"),
+                            )
+                            .clicked()
+                        {
+                            action = Some("sticker-check");
+                        }
+                    }
+                    Phase::Reload | Phase::Sent => {
+                        ui.label(&picker.message);
+                        let label = if picker.phase == Phase::Sent {
+                            "Elegir otro sticker"
+                        } else {
+                            "Volver a cargar"
+                        };
+                        if ui
+                            .add_enabled(can_request, theme::primary(&self.theme, label))
+                            .clicked()
+                        {
+                            action = Some("sticker-catalogue");
+                        }
                     }
                 }
-                Phase::Loading => { ui.label("Consultando los stickers disponibles para este chat…"); }
-                Phase::Sending => { ui.label("Enviando sticker…"); }
-                Phase::Checking => { ui.label("Comprobando los mensajes recientes…"); }
-                Phase::Unknown => {
-                    ui.label(&picker.message);
-                    if ui.add_enabled(can_request && state.channel_access.allows("history"),
-                        theme::primary(&self.theme, "Comprobar envío")).clicked() {
-                        action = Some("sticker-check");
-                    }
-                }
-                Phase::Reload | Phase::Sent => {
-                    ui.label(&picker.message);
-                    let label = if picker.phase == Phase::Sent { "Elegir otro sticker" } else { "Volver a cargar" };
-                    if ui.add_enabled(can_request, theme::primary(&self.theme, label)).clicked() {
-                        action = Some("sticker-catalogue");
-                    }
-                }
-            }
-        });
+            });
         if !open {
             self.sticker_command("sticker-close", &picker.scope, "");
             return;
@@ -325,27 +362,35 @@ impl NotDiscordUi {
         if std::mem::take(&mut picker.initial_focus) {
             search.request_focus();
         }
-        let before = picker.recent_only;
-        ui.horizontal(|ui| {
-            if theme::tab(ui, &self.theme, "Todos", !picker.recent_only).clicked() {
-                picker.recent_only = false;
-            }
-            if theme::tab(ui, &self.theme, "Recientes", picker.recent_only).clicked() {
-                picker.recent_only = true;
+        let before = picker.filter;
+        ui.horizontal_wrapped(|ui| {
+            for (filter, label) in [
+                (Filter::All, "Todos"),
+                (Filter::CurrentServer, "Este servidor"),
+                (Filter::Discord, "Packs de Discord"),
+                (Filter::OtherServers, "Otros servidores"),
+                (Filter::Recent, "Recientes"),
+            ] {
+                if theme::tab(ui, &self.theme, label, picker.filter == filter).clicked() {
+                    picker.filter = filter;
+                }
             }
         });
+        if picker.filter == Filter::OtherServers {
+            ui.label("Aquí aparecen catálogos que Discord ya compartió durante la conexión.");
+        }
 
-        let reset_scroll = search.changed() || picker.recent_only != before;
+        let reset_scroll = search.changed() || picker.filter != before;
         let choices = picker.choices();
         if choices.is_empty() {
             picker.selected = None;
             ui.add_space(GAP);
             let message = if !picker.query.trim().is_empty() {
                 "No hay stickers que coincidan con la búsqueda."
-            } else if picker.recent_only {
+            } else if picker.filter == Filter::Recent {
                 "Aquí aparecerán los stickers enviados que puedas volver a usar."
             } else {
-                "No hay stickers confirmados para este chat."
+                "Discord no proporcionó stickers para mostrar."
             };
             ui.label(message);
             return;
@@ -427,9 +472,7 @@ impl NotDiscordUi {
         let selected = picker.selected.as_ref().and_then(|id| {
             picker
                 .sources
-                .guild
                 .iter()
-                .chain(&picker.sources.official)
                 .find(|choice| choice.sticker.id == *id)
         });
         let Some(choice) = selected else {
@@ -439,11 +482,28 @@ impl NotDiscordUi {
         let mut send = false;
         ui.horizontal_wrapped(|ui| {
             send = ui
-                .add_enabled(can_request, theme::primary(&self.theme, "Enviar sticker"))
+                .add_enabled(
+                    can_request && choice.sendable,
+                    theme::primary(&self.theme, "Enviar sticker"),
+                )
                 .clicked();
             ui.label(egui::RichText::new(&choice.sticker.name).strong());
+            if !choice.sendable {
+                ui.label("Envío no disponible en este chat.");
+            }
+            if let Some(note) = sticker_preview_note(choice) {
+                ui.label(note);
+            }
         });
         send
+    }
+}
+
+fn sticker_preview_note(choice: &StickerChoice) -> Option<&'static str> {
+    match choice.sticker.format_type {
+        1 | 2 | 4 => None,
+        3 => Some("Lottie sin miniatura."),
+        _ => Some("Formato sin miniatura."),
     }
 }
 
@@ -506,7 +566,7 @@ mod tests {
         app.set_fixture_sticker_picker(&state());
         let picker = app.sticker_picker.as_mut().unwrap();
         picker.recents.insert(0, "999".into());
-        picker.recent_only = true;
+        picker.filter = Filter::Recent;
         assert_eq!(
             picker
                 .choices()
@@ -520,8 +580,38 @@ mod tests {
         assert_eq!(picker.choices()[0].sticker.name, "Saludos");
         picker.query = "Fiesta".into();
         assert!(picker.choices().is_empty());
-        picker.recent_only = false;
+        picker.filter = Filter::All;
         assert_eq!(picker.choices()[0].sticker.name, "Celebración");
+    }
+
+    #[test]
+    fn direct_chat_can_browse_without_nitro_and_official_cards_stay_out_of_recents() {
+        let (mut app, _, mut commands) = super::super::tests::harness();
+        let mut state = state();
+        state.selected_guild_id.clear();
+        state.upload_limit.premium_type = None;
+        app.state = state.clone();
+        app.open_sticker_picker(&state);
+        assert_eq!(commands.try_recv().unwrap().kind, "sticker-catalogue");
+
+        let picker = app.sticker_picker.as_mut().unwrap();
+        picker.sources.official = notdiscord_core::stickers::official_choices(
+            &serde_json::json!({"sticker_packs":[{"id":"20","name":"Pack de pruebas","stickers":[
+                {"id":"401","name":"Despedida","type":1,"pack_id":"20","format_type":3}
+            ]}]}),
+            false,
+        )
+        .unwrap();
+        picker.recents.push("401".into());
+        picker.filter = Filter::Discord;
+        picker.query = "pruebas".into();
+        assert_eq!(picker.choices().len(), 1);
+        let choice = picker.choices()[0];
+        assert!(!choice.sendable);
+        assert_eq!(sticker_preview_note(choice), Some("Lottie sin miniatura."));
+        picker.filter = Filter::Recent;
+        assert!(picker.choices().is_empty());
+        assert!(commands.try_recv().is_err());
     }
 
     #[test]
@@ -584,12 +674,20 @@ fn draw_choice(
     if !ui.is_rect_visible(rect) {
         return response;
     }
+    let mut description = format!("{} · {}", choice.sticker.name, choice.pack);
+    if !choice.sendable {
+        description.push_str(" · Envío no disponible");
+    }
+    if let Some(note) = sticker_preview_note(choice) {
+        description.push_str(" · ");
+        description.push_str(note);
+    }
     response.widget_info(|| {
         egui::WidgetInfo::selected(
             egui::WidgetType::SelectableLabel,
             true,
             selected,
-            format!("{} · {}", choice.sticker.name, choice.pack),
+            description.clone(),
         )
     });
     let fill = if selected {
@@ -651,7 +749,7 @@ fn draw_choice(
     super::shell::fitted_text(ui, source, &choice.pack, 12., theme.muted);
     response
         .on_hover_cursor(egui::CursorIcon::PointingHand)
-        .on_hover_text(format!("{} · {}", choice.sticker.name, choice.pack))
+        .on_hover_text(description)
 }
 
 #[cfg(any(test, feature = "offline-probes"))]
@@ -685,6 +783,7 @@ impl NotDiscordUi {
             },
             pack: "Este servidor".into(),
             keywords: keywords.into(),
+            sendable: true,
         })
         .collect();
         picker.recents = vec!["401".into(), "403".into()];

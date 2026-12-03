@@ -769,6 +769,15 @@ impl Pictures {
         self.used += 16;
         id
     }
+    #[cfg(test)]
+    pub(super) fn seed_card(&mut self, ctx: &egui::Context, url: &str, image: ColorImage) -> egui::TextureId {
+        let bytes = image.pixels.len() * 4;
+        let texture = ctx.load_texture("synthetic-attachment", image, TextureOptions::LINEAR);
+        let id = texture.id();
+        assert!(self.textures.insert(image_key(url, 384), (texture, bytes, self.clock)).is_none());
+        self.used += bytes;
+        id
+    }
     #[cfg(any(test, feature = "offline-probes"))]
     pub(super) fn pending_fixture_requests(&self) -> usize { self.pending.len() }
     #[cfg(any(test, feature = "offline-probes"))]

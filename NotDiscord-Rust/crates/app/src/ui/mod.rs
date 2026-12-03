@@ -427,6 +427,7 @@ pub struct NotDiscordUi {
     focus_scroll_pending: bool,
     pending_scroll: Option<f32>,
     restore_anchor: Option<(String, f32)>,
+    media_reading: chat::MediaReading,
     scroll_bottom: bool,
     mention_index: usize,
     mention_closed: bool,
@@ -502,6 +503,8 @@ impl NotDiscordUi {
         let prefs = Preferences::load(&data_dir);
         let sound_preferences = crate::sounds::SoundPreferences::load(&data_dir);
         let theme = Theme::from_preferences(&prefs);
+        // NotDiscord owns the zoom shortcuts so scale and preferences agree.
+        ctx.options_mut(|options| options.zoom_with_keyboard = false);
         theme.apply(ctx, &prefs);
         // Unicode search metadata is needed only while its picker is open.
         let emojis = Vec::new();
@@ -623,6 +626,7 @@ impl NotDiscordUi {
             focus_scroll_pending: false,
             pending_scroll: None,
             restore_anchor: None,
+            media_reading: Default::default(),
             scroll_bottom: true,
             mention_index: 0,
             mention_closed: false,
@@ -1884,25 +1888,8 @@ impl NotDiscordUi {
             self.focus_id.clear();
             self.focus_until = None;
         }
-        let zoom = (!minimized && !self.background_blocked()).then(|| ctx.input(|i| {
-            if i.modifiers.ctrl {
-                if i.key_pressed(egui::Key::Plus) || i.key_pressed(egui::Key::Equals) {
-                    Some(self.prefs.zoom + 0.1)
-                } else if i.key_pressed(egui::Key::Minus) {
-                    Some(self.prefs.zoom - 0.1)
-                } else if i.key_pressed(egui::Key::Num0) {
-                    Some(1.)
-                } else {
-                    None
-                }
-            } else {
-                None
-            }
-        })).flatten();
-        if let Some(zoom) = zoom {
-            self.prefs.zoom = zoom.clamp(0.8, 1.5);
-            let _ = self.prefs.save(&self.data_dir);
-            self.theme.apply(ctx, &self.prefs);
+        if !minimized {
+            self.handle_interface_zoom_shortcuts(ctx);
         }
         let previous_members = self.shell_rows.has_members().then(|| self.state.guild_members.clone());
         self.project_visual_presence();

@@ -1,5 +1,5 @@
 use super::*;
-use notdiscord_core::stickers::{self as catalog, StickerChoice};
+use notdiscord_core::stickers::{self as catalog, GuildCatalogue, StickerChoice};
 use serde::{Deserialize, Serialize};
 
 const MAX_UNCONFIRMED: usize = 16;
@@ -32,38 +32,45 @@ impl Scope {
 struct Destination {
     nav: u64,
     guild: String,
-    official_packs: bool,
+    can_send_official: bool,
 }
 
 #[derive(Default, Serialize, Deserialize)]
 pub(crate) struct Sources {
     pub guild: Vec<StickerChoice>,
     pub official: Vec<StickerChoice>,
+    pub external: Vec<StickerChoice>,
     pub warning: String,
 }
 
 impl Sources {
-    fn contains(&self, id: &str) -> bool {
+    pub(crate) fn iter(&self) -> impl Iterator<Item = &StickerChoice> {
         self.guild
             .iter()
             .chain(&self.official)
-            .any(|choice| choice.sticker.id == id)
+            .chain(&self.external)
+    }
+
+    fn contains_sendable(&self, id: &str) -> bool {
+        self.guild
+            .iter()
+            .chain(&self.official)
+            .any(|choice| choice.sticker.id == id && choice.sendable)
     }
 
     fn drop_ambiguous_ids(&mut self) {
-        let duplicates: HashSet<_> = self
-            .guild
-            .iter()
-            .map(|choice| choice.sticker.id.as_str())
-            .filter(|id| self.official.iter().any(|choice| choice.sticker.id == *id))
-            .map(str::to_owned)
-            .collect();
-        self.guild
-            .retain(|choice| !duplicates.contains(&choice.sticker.id));
-        self.official
-            .retain(|choice| !duplicates.contains(&choice.sticker.id));
-        self.official
-            .truncate(catalog::MAX_CATALOGUE_ITEMS.saturating_sub(self.guild.len()));
+        let mut seen = HashSet::new();
+        let mut duplicates = HashSet::new();
+        for choice in self.iter() {
+            let id = &choice.sticker.id;
+            if !seen.insert(id) {
+                duplicates.insert(id.clone());
+            }
+        }
+        let unique = |choice: &StickerChoice| !duplicates.contains(&choice.sticker.id);
+        self.guild.retain(unique);
+        self.official.retain(unique);
+        self.external.retain(unique);
     }
 }
 
@@ -113,37 +120,102 @@ pub(super) struct State {
     selection: Option<Selection>,
     pending: Vec<Pending>,
     used_openings: VecDeque<String>,
+    observed_guilds: HashMap<String, Vec<StickerChoice>>,
 }
 
 async fn read_sources(api: Api, destination: Destination) -> Sources {
     let mut result = Sources::default();
+    let mut warnings = Vec::new();
     if !destination.guild.is_empty() {
         let route = format!("guilds/{}/stickers", destination.guild);
         match api.get_once_bounded(&route, catalog::CATALOGUE_BYTES).await {
             Ok(value) => match catalog::guild_choices(&value, &destination.guild) {
                 Ok(stickers) => result.guild = stickers,
-                Err(error) => result.warning = error.into(),
+                Err(error) => warnings.push(error.to_owned()),
             },
-            Err(error) => result.warning = error.to_string(),
+            Err(error) => warnings.push(format!("Stickers del servidor: {error}")),
         }
     }
-    if destination.official_packs {
-        match api
-            .get_once_bounded("sticker-packs", catalog::CATALOGUE_BYTES)
-            .await
-        {
-            Ok(value) => match catalog::official_choices(&value) {
-                Ok(stickers) => result.official = stickers,
-                Err(error) => result.warning = error.into(),
-            },
-            Err(error) => result.warning = error.to_string(),
-        }
+    match api
+        .get_once_bounded("sticker-packs", catalog::OFFICIAL_CATALOGUE_BYTES)
+        .await
+    {
+        Ok(value) => match catalog::official_choices(&value, destination.can_send_official) {
+            Ok(stickers) => result.official = stickers,
+            Err(error) => warnings.push(error.to_owned()),
+        },
+        Err(error) => warnings.push(format!("Packs de Discord: {error}")),
     }
-    result.drop_ambiguous_ids();
+    result.warning = warnings.join("\n");
     result
 }
 
 impl Controller {
+    pub(super) fn seed_sticker_guilds(&mut self, value: Option<Value>) {
+        self.invalidate_sticker_catalogue(None);
+        self.stickers.observed_guilds.clear();
+        let entries = value
+            .and_then(|value| serde_json::from_value::<Vec<GuildCatalogue>>(value).ok())
+            .unwrap_or_default();
+        for entry in entries {
+            self.store_observed_stickers(&entry.id, entry.choices);
+        }
+    }
+
+    fn store_observed_stickers(&mut self, id: &str, choices: Vec<StickerChoice>) {
+        let guilds = &mut self.stickers.observed_guilds;
+        guilds.remove(id);
+        let used: usize = guilds.values().map(Vec::len).sum();
+        if parsing::valid_id(id)
+            && !choices.is_empty()
+            && choices.len() <= catalog::MAX_OBSERVED_GUILD_STICKERS.saturating_sub(used)
+        {
+            guilds.insert(id.to_owned(), choices);
+        }
+    }
+
+    pub(super) fn observe_sticker_catalogue(&mut self, id: &str, source: &Value) {
+        let choices = catalog::guild_choices(source, id).unwrap_or_default();
+        self.store_observed_stickers(id, choices);
+        self.invalidate_observed_stickers(id);
+    }
+
+    pub(super) fn forget_sticker_catalogue(&mut self, id: &str) {
+        self.stickers.observed_guilds.remove(id);
+        self.invalidate_observed_stickers(id);
+    }
+
+    fn invalidate_observed_stickers(&mut self, id: &str) {
+        let visible_source_changed = self.stickers.selection.as_ref().is_some_and(|selection| {
+            selection.destination.guild != id
+                && self.state.guilds.iter().any(|guild| guild.id == id)
+        });
+        self.invalidate_sticker_catalogue((!visible_source_changed).then_some(id));
+    }
+
+    fn observed_stickers(&self, current_guild: &str) -> Vec<StickerChoice> {
+        self.state
+            .guilds
+            .iter()
+            .filter(|guild| guild.id != current_guild)
+            .filter_map(|guild| {
+                self.stickers
+                    .observed_guilds
+                    .get(&guild.id)
+                    .map(|choices| (guild, choices))
+            })
+            .flat_map(|(guild, choices)| {
+                let name: String = guild.name.chars().take(64).collect();
+                choices.iter().cloned().map(move |mut choice| {
+                    choice.pack = name.clone();
+                    choice.sendable = false;
+                    choice
+                })
+            })
+            .take(catalog::MAX_OBSERVED_GUILD_STICKERS)
+            .collect()
+    }
+
     fn sticker_destination(&self, scope: &Scope) -> Result<Destination, String> {
         if !scope.matches(&self.state) || self.state.demo || self.state.busy {
             return Err("El chat cambió o aún se está cargando.".into());
@@ -196,7 +268,7 @@ impl Controller {
         Ok(Destination {
             nav: self.nav,
             guild: guild.clone(),
-            official_packs: catalog::official_packs_allowed(
+            can_send_official: catalog::official_packs_allowed(
                 self.state.upload_limit.premium_type,
                 external,
             ),
@@ -350,11 +422,14 @@ impl Controller {
             );
             return;
         }
-        let Some(sources) = value.and_then(|value| serde_json::from_value::<Sources>(value).ok())
+        let Some(mut sources) =
+            value.and_then(|value| serde_json::from_value::<Sources>(value).ok())
         else {
             self.sticker_reply(&read.scope, "reload", "No se pudo cargar el catálogo.");
             return;
         };
+        sources.external = self.observed_stickers(&read.destination.guild);
+        sources.drop_ambiguous_ids();
         let recents = self
             .picker
             .as_ref()
@@ -407,7 +482,7 @@ impl Controller {
             selection.scope == *scope
                 && selection.destination == destination
                 && selection.at.elapsed() < CATALOGUE_VALIDITY
-                && selection.sources.contains(id)
+                && selection.sources.contains_sendable(id)
         });
         if !authorized {
             self.sticker_reply(
@@ -671,7 +746,7 @@ mod tests {
         let destination = Destination {
             nav: controller.nav,
             guild: "50".into(),
-            official_packs: false,
+            can_send_official: false,
         };
         controller.stickers.read = Some(Read {
             scope: scope.clone(),
@@ -692,6 +767,47 @@ mod tests {
         assert!(controller.stickers.selection.is_none());
         assert!(controller.stickers.read.is_none());
         assert!(controller.sticker_destination(&scope).is_err());
+    }
+
+    #[tokio::test]
+    async fn other_servers_are_read_only_and_removed_when_the_guild_leaves() {
+        let (mut controller, _, _) = fixture();
+        controller.state.guilds = vec![NavItem {
+            id: "50".into(),
+            name: "Servidor de pruebas".into(),
+            ..Default::default()
+        }];
+        let stickers = json!([{"id":"41","name":"Hi","type":2,"format_type":1,"available":true}]);
+        for id in ["50", "51"] {
+            controller
+                .dispatch(
+                    "GUILD_STICKERS_UPDATE",
+                    json!({"guild_id":id,"stickers":stickers}),
+                )
+                .await
+                .unwrap();
+        }
+        let mut sources = Sources {
+            external: controller.observed_stickers("60"),
+            ..Default::default()
+        };
+        assert_eq!(sources.external.len(), 1);
+        assert_eq!(sources.external[0].pack, "Servidor de pruebas");
+        assert!(!sources.external[0].sendable);
+        assert!(!sources.contains_sendable("41"));
+        assert!(controller.observed_stickers("50").is_empty());
+
+        sources.guild = catalog::guild_choices(&stickers, "60").unwrap();
+        assert!(sources.contains_sendable("41"));
+        sources.drop_ambiguous_ids();
+        assert_eq!(sources.iter().count(), 0);
+
+        controller
+            .dispatch("GUILD_DELETE", json!({"id":"50"}))
+            .await
+            .unwrap();
+        assert!(controller.observed_stickers("60").is_empty());
+        assert!(!controller.stickers.observed_guilds.contains_key("50"));
     }
 
     #[test]

@@ -2,6 +2,24 @@ use super::*;
 
 mod display;
 
+fn settings_layer() -> egui::LayerId {
+    egui::LayerId::new(egui::Order::Foreground, egui::Id::new("settings-dialog"))
+}
+
+fn color_editor_layer() -> egui::LayerId {
+    egui::LayerId::new(egui::Order::Foreground, egui::Id::new("color-editor"))
+}
+
+fn settings_opening_zoom_id() -> egui::Id {
+    egui::Id::new("settings-opening-zoom")
+}
+
+type Palette = (Option<Color32>, Option<Color32>, Option<Color32>, u32, bool, bool, bool, u8);
+
+fn settings_palette_id() -> egui::Id {
+    egui::Id::new("settings-palette")
+}
+
 fn settings_transform(open_zoom: f32, current_zoom: f32) -> egui::emath::TSTransform {
     let scale = if open_zoom.is_finite() && current_zoom.is_finite() && current_zoom > 0. {
         open_zoom / current_zoom
@@ -58,6 +76,49 @@ impl ColorEditor {
     }
 }
 impl NotDiscordUi {
+    pub(super) fn handle_interface_zoom_shortcuts(&mut self, ctx: &egui::Context) {
+        let settings = matches!(self.dialog, Some(Dialog::Settings));
+        let allow_steps = settings || !self.background_blocked();
+        let zoom = ctx.input_mut(|input| {
+            use egui::{Key, Modifiers};
+            // The zoom slider and text field keep their point scale during any
+            // active pointer gesture, including when keys are also pressed.
+            if input.pointer.any_down() { return None; }
+            if input.consume_key(Modifiers::CTRL, Key::Num0) {
+                Some(theme::NORMAL_ZOOM)
+            } else if allow_steps && (input.consume_key(Modifiers::CTRL, Key::Plus)
+                || input.consume_key(Modifiers::CTRL, Key::Equals))
+            {
+                Some(self.prefs.zoom + 0.1)
+            } else if allow_steps && input.consume_key(Modifiers::CTRL, Key::Minus) {
+                Some(self.prefs.zoom - 0.1)
+            } else {
+                None
+            }
+        });
+        if let Some(zoom) = zoom {
+            let zoom = theme::normalize_zoom(zoom);
+            let changed = zoom != self.prefs.zoom;
+            self.prefs.zoom = zoom;
+            if !settings {
+                if changed && self.settings_backup.is_none() {
+                    let _ = self.prefs.save(&self.data_dir);
+                }
+                ctx.set_zoom_factor(zoom);
+            }
+        }
+    }
+
+    pub(super) fn clear_appearance_preview(ctx: &egui::Context) {
+        ctx.data_mut(|data| {
+            data.remove::<f32>(settings_opening_zoom_id());
+            data.remove::<Palette>(settings_palette_id());
+            data.remove::<i32>(display::scale_drag_id());
+        });
+        ctx.set_transform_layer(settings_layer(), egui::emath::TSTransform::IDENTITY);
+        ctx.set_transform_layer(color_editor_layer(), egui::emath::TSTransform::IDENTITY);
+    }
+
     fn color_row(&mut self, ui: &mut egui::Ui, field: ColorField) {
         ui.label(field.label());
         ui.horizontal(|ui| {
@@ -75,8 +136,8 @@ impl NotDiscordUi {
     pub(super) fn cancel_color_editor(&mut self) {
         if let Some(editor) = self.color_editor.take() { *editor.field.value(&mut self.prefs) = editor.original; }
     }
-    fn draw_color_editor(&mut self, ctx: &egui::Context, transform: egui::emath::TSTransform) {
-        let layer = egui::LayerId::new(egui::Order::Foreground, egui::Id::new("color-editor"));
+    fn draw_color_editor(&mut self, ctx: &egui::Context, bounds: egui::Rect, transform: egui::emath::TSTransform) {
+        let layer = color_editor_layer();
         let Some(mut editor) = self.color_editor.take() else {
             ctx.set_transform_layer(layer, egui::emath::TSTransform::IDENTITY);
             return;
@@ -91,7 +152,7 @@ impl NotDiscordUi {
         let (mut open, mut accept, mut cancel, mut changed) = (true, false, false, false);
         egui::Window::new("Cambiar color").id(egui::Id::new("color-editor")).order(egui::Order::Foreground)
             .open(&mut open).collapsible(false).resizable(false)
-            .pivot(egui::Align2::CENTER_CENTER).default_pos(ctx.content_rect().center())
+            .pivot(egui::Align2::CENTER_CENTER).default_pos(bounds.center()).constrain_to(bounds.shrink(8.))
             .show(ctx, |ui| {
                 ui.label(RichText::new(editor.field.label()).small().color(self.theme.muted));
                 if egui::color_picker::color_picker_hsva_2d(ui, &mut editor.hsva, egui::color_picker::Alpha::Opaque) {
@@ -167,21 +228,23 @@ impl NotDiscordUi {
         // Avoid cloning and reinstalling the global style for unchanged controls.
         let palette = |p: &Preferences| (
             theme::parse_color(&p.background), theme::parse_color(&p.separator),
-            theme::parse_color(&p.accent_color), p.opacity.to_bits(), p.zoom.to_bits(),
+            theme::parse_color(&p.accent_color), p.opacity.to_bits(),
             p.compact, p.reduce_motion, p.discord_layout, p.palette_id,
         );
-        type Palette = (Option<Color32>, Option<Color32>, Option<Color32>, u32, u32, bool, bool, bool, u8);
-        let paint_key = egui::Id::new("settings-palette");
-        let key = egui::Id::new("settings-opening-zoom");
+        let paint_key = settings_palette_id();
         let current_zoom = ctx.zoom_factor();
         let opening_zoom =
-            ctx.data_mut(|data| *data.get_temp_mut_or_insert_with(key, || current_zoom));
-        let layer = egui::LayerId::new(egui::Order::Foreground, egui::Id::new("settings-dialog"));
+            ctx.data_mut(|data| *data.get_temp_mut_or_insert_with(settings_opening_zoom_id(), || current_zoom));
+        let screen = ctx.content_rect();
+        // Keep room for the settings controls and footer if the main window
+        // is already zoomed in too far for the settings window to fit.
+        let unzoomed = screen.size() * current_zoom;
+        let fit_zoom = (unzoomed.x / 440.).min(unzoomed.y / 420.).max(0.1);
+        let transform = settings_transform(opening_zoom.min(fit_zoom), current_zoom);
         // Transform both paint and hit testing. The window keeps the physical
         // geometry it had when opened; the shell uses the current global zoom.
-        ctx.set_transform_layer(layer, settings_transform(opening_zoom, current_zoom));
-        let scale = current_zoom / opening_zoom.max(0.1);
-        let bounds = egui::Rect::from_min_max(ctx.content_rect().min * scale, ctx.content_rect().max * scale);
+        ctx.set_transform_layer(settings_layer(), transform);
+        let bounds = transform.inverse() * screen;
         let available = bounds.size();
         let maximum = (available - egui::vec2(64., 128.)).max(egui::vec2(264., 160.));
         let initial = egui::vec2(712., 616.).min(maximum);
@@ -325,34 +388,56 @@ impl NotDiscordUi {
                 });
                 ui.separator();
                 ui.horizontal_wrapped(|ui| {
-                    if ui.button("Restablecer").clicked() { self.prefs = Preferences::default(); }
+                    let reset = ui.button("Restablecer");
+                    if reset.clicked() {
+                        self.prefs = Preferences::default();
+                    }
                     let spare = ui.max_rect().right() - ui.cursor().left() - 220.;
                     if spare > 0. { ui.add_space(spare); }
-                    if ui.button("Cancelar").clicked() { if let Some(p) = self.settings_backup.take() { self.prefs = p; } close = true; }
-                    if ui.add(theme::primary(&self.theme,"Guardar cambios")).clicked() || super::input_ownership::take_action(ctx,"appearance-save") {
-                        if theme::parse_color(&self.prefs.background).is_none() || theme::parse_color(&self.prefs.separator).is_none() || theme::parse_color(&self.prefs.accent_color).is_none() { self.error = "Usa colores como #10151C.".into(); }
-                        else { match self.prefs.save(&self.data_dir) { Ok(()) => { self.settings_backup = None; self.send("ui-settings", "", serde_json::to_string(&self.prefs).unwrap_or_default(), "", ""); close = true; }, Err(e) => self.error = e } }
+                    let cancel = ui.button("Cancelar");
+                    if cancel.clicked() {
+                        if let Some(prefs) = self.settings_backup.take() {
+                            self.prefs = prefs;
+                        }
+                        close = true;
+                    }
+                    let save = ui.add(theme::primary(&self.theme,"Guardar cambios"));
+                    #[cfg(test)]
+                    ctx.data_mut(|data| data.insert_temp(egui::Id::new("settings-test-footer"), [reset.rect, cancel.rect, save.rect]));
+                    if save.clicked() || super::input_ownership::take_action(ctx,"appearance-save") {
+                        if [&self.prefs.background, &self.prefs.separator, &self.prefs.accent_color]
+                            .into_iter().any(|color| theme::parse_color(color).is_none())
+                        {
+                            self.error = "Usa colores como #10151C.".into();
+                        } else {
+                            match self.prefs.save(&self.data_dir) {
+                                Ok(()) => {
+                                    self.settings_backup = None;
+                                    self.send("ui-settings", "", serde_json::to_string(&self.prefs).unwrap_or_default(), "", "");
+                                    close = true;
+                                }
+                                Err(error) => self.error = error,
+                            }
+                        }
                     }
                 });
             });
-        self.draw_color_editor(ctx, settings_transform(opening_zoom, current_zoom));
+        self.draw_color_editor(ctx, bounds, transform);
         let current = palette(&self.prefs);
         if current.0.is_some() && ctx.data(|data| data.get_temp::<Palette>(paint_key)) != Some(current) {
             ctx.data_mut(|data| data.insert_temp(paint_key, current));
             self.theme = Theme::from_preferences(&self.prefs);
-            self.theme.apply(ctx, &self.prefs);
+            self.theme.apply_style(ctx, &self.prefs);
+        }
+        if *open {
+            ctx.set_zoom_factor(theme::normalize_zoom(self.prefs.zoom));
         }
         if close {
             self.dialog = None;
         }
         if close || !*open || !matches!(self.dialog, Some(Dialog::Settings)) {
             self.cancel_color_editor();
-            ctx.set_transform_layer(egui::LayerId::new(egui::Order::Foreground, egui::Id::new("color-editor")), egui::emath::TSTransform::IDENTITY);
-            ctx.data_mut(|data| {
-                data.remove::<f32>(key);
-                data.remove::<Palette>(paint_key);
-            });
-            ctx.set_transform_layer(layer, egui::emath::TSTransform::IDENTITY);
+            Self::clear_appearance_preview(ctx);
         }
     }
 }
@@ -415,7 +500,7 @@ mod tests {
     }
     #[test]
     fn settings_footer_remains_visible_at_minimum_size_and_high_zoom() {
-        let sizes = [(1280.,800.,1.), (760.,650.,1.), (760.,650.,1.25), (760.,650.,1.5)];
+        let sizes = [(1280.,800.,1.), (760.,650.,1.), (760.,650.,1.25), (760.,650.,1.5), (760.,650.,4.)];
         for (desktop, (width,height,zoom)) in [false, true].into_iter().flat_map(|d| sizes.map(|s| (d,s))) {
             let (mut app,_,_commands) = super::super::tests::harness();
             let ctx = app.ctx.clone();
@@ -448,8 +533,8 @@ mod tests {
     }
     #[test]
     fn open_settings_cancel_the_global_zoom_in_physical_coordinates() {
-        for opening in [0.8, 1., 1.5] {
-            for current in [0.8, 1., 1.5] {
+        for opening in [0.8, 1., 1.5, 4.] {
+            for current in [0.8, 1., 1.5, 4.] {
                 let point = egui::pos2(240., 360.);
                 let transformed = settings_transform(opening, current) * point;
                 assert!((transformed.x * current - point.x * opening).abs() < 0.001);
@@ -457,107 +542,149 @@ mod tests {
             }
         }
     }
-    #[test]
-    fn settings_window_and_slider_hold_physical_geometry_during_live_zoom_and_reopen_at_new_scale()
-    {
-        let (mut app, _, _) = super::super::tests::harness();
+    fn settings_frame(app: &mut NotDiscordUi, events: Vec<egui::Event>) {
         let ctx = app.ctx.clone();
-        let state = AppSnapshot::welcome();
-        app.dialog = Some(Dialog::Settings);
-        let id = egui::Id::new("settings-dialog");
-        let layer = egui::LayerId::new(egui::Order::Foreground, id);
-        let frame = |app: &mut NotDiscordUi, events| {
-            let zoom = ctx.zoom_factor();
-            ctx.run(
-                egui::RawInput {
-                    screen_rect: Some(egui::Rect::from_min_size(
-                        egui::Pos2::ZERO,
-                        egui::vec2(1600., 1200.) / zoom,
-                    )),
-                    events,
-                    ..Default::default()
-                },
-                |ctx| {
-                    egui::CentralPanel::default().show(ctx, |_| {});
-                    app.draw_dialog(ctx, &state);
-                },
-            )
-        };
-        let physical = || {
-            let rect = ctx.memory(|memory| memory.area_rect(id)).unwrap();
-            let transform = ctx
-                .layer_transform_to_global(layer)
-                .unwrap_or(egui::emath::TSTransform::IDENTITY);
-            let rect = transform * rect;
-            egui::Rect::from_min_max(rect.min * ctx.zoom_factor(), rect.max * ctx.zoom_factor())
-        };
-        for _ in 0..5 {
-            frame(&mut app, vec![]);
-        }
-        let initial = physical();
-        let slider = ctx
-            .data(|data| data.get_temp::<egui::Rect>(egui::Id::new("settings-test-slider")))
-            .unwrap();
-        app.prefs.zoom = 1.5;
-        for _ in 0..5 {
-            frame(&mut app, vec![]);
-        }
-        let scaled = physical();
-        assert!(
-            (scaled.min - initial.min).length() < 2.,
-            "position changed: {initial:?} -> {scaled:?}"
-        );
-        assert!(
-            (scaled.size() - initial.size()).length() < 2.,
-            "size changed: {initial:?} -> {scaled:?}"
-        );
-        let next_slider = ctx
-            .data(|data| data.get_temp::<egui::Rect>(egui::Id::new("settings-test-slider")))
-            .unwrap();
-        assert!((next_slider.center() - slider.center()).length() < 1.);
-        // Send pointer events in transformed global coordinates, exactly as the
-        // native integration does, and verify that the fixed slider still works.
-        let local = egui::pos2(next_slider.left() + 8., next_slider.center().y);
-        let target = ctx.layer_transform_to_global(layer).unwrap() * local;
-        for pressed in [true, false] {
-            frame(
-                &mut app,
-                vec![
-                    egui::Event::PointerMoved(target),
-                    egui::Event::PointerButton {
-                        pos: target,
-                        button: egui::PointerButton::Primary,
-                        pressed,
-                        modifiers: egui::Modifiers::NONE,
-                    },
-                ],
-            );
-        }
-        assert!(
-            app.prefs.zoom < 1.5,
-            "transformed slider did not receive pointer input"
-        );
-        // Close by switching dialogs through the same cleanup branch.
-        app.dialog = None;
-        let mut open = false;
         let _ = ctx.run(
             egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(
                     egui::Pos2::ZERO,
                     egui::vec2(1600., 1200.) / ctx.zoom_factor(),
                 )),
+                events,
                 ..Default::default()
             },
-            |ctx| app.draw_appearance_settings(ctx, &state, &mut open),
+            |ctx| {
+                app.handle_interface_zoom_shortcuts(ctx);
+                app.dismiss_outside_overlays(ctx);
+                app.draw_modal_barrier(ctx);
+                app.draw_dialog(ctx, &AppSnapshot::welcome());
+            },
         );
-        assert!(ctx.layer_transform_to_global(layer).is_none());
-        app.dialog = Some(Dialog::Settings);
-        for _ in 0..5 {
-            frame(&mut app, vec![]);
+    }
+
+    fn pointer_button(pos: egui::Pos2, pressed: bool) -> egui::Event {
+        egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
         }
-        let opening = ctx
-            .data(|data| data.get_temp::<f32>(egui::Id::new("settings-opening-zoom")))
-            .unwrap();
-        assert!((opening - ctx.zoom_factor()).abs() < 0.001);
+    }
+
+    fn settings_to_global(ctx: &egui::Context) -> egui::emath::TSTransform {
+        ctx.layer_transform_to_global(settings_layer()).unwrap_or_default()
+    }
+
+    #[test]
+    fn scale_slider_keeps_pointer_geometry_until_release_in_both_layouts() {
+        for desktop in [false, true] {
+            let (mut app, _, _) = super::super::tests::harness();
+            let ctx = app.ctx.clone();
+            app.prefs.discord_layout = desktop;
+            app.settings_backup = Some(app.prefs.clone());
+            app.dialog = Some(Dialog::Settings);
+            for _ in 0..5 { settings_frame(&mut app, vec![]); }
+
+            let slider = || ctx.data(|data| data.get_temp::<egui::Rect>(egui::Id::new("settings-test-slider"))).unwrap();
+            let physical_slider = || {
+                let rect = settings_to_global(&ctx) * slider();
+                egui::Rect::from_min_max(rect.min * ctx.zoom_factor(), rect.max * ctx.zoom_factor())
+            };
+            let pending = || ctx.data(|data| data.get_temp::<i32>(display::scale_drag_id()));
+            let initial = physical_slider();
+            let start = initial.center();
+            settings_frame(&mut app, vec![egui::Event::PointerMoved(start), pointer_button(start, true)]);
+            assert!(pending().is_some());
+
+            for (target, extra) in [(initial.right_center(), 300), (initial.left_center(), -20), (initial.right_center(), 300)] {
+                settings_frame(&mut app, vec![egui::Event::PointerMoved(target)]);
+                assert_eq!(pending(), Some(extra));
+                assert_eq!(ctx.zoom_factor(), 1.);
+                assert_eq!(app.prefs.zoom, 1.);
+                assert_eq!(physical_slider(), initial);
+            }
+            settings_frame(&mut app, vec![pointer_button(initial.right_center(), false)]);
+            assert_eq!(pending(), None);
+            assert_eq!(app.prefs.zoom, 4.);
+            assert_eq!(ctx.zoom_factor(), 1.);
+            for _ in 0..3 { settings_frame(&mut app, vec![]); }
+            assert_eq!(ctx.zoom_factor(), 4.);
+            assert!((physical_slider().center() - initial.center()).length() < 2.);
+
+            // A second gesture uses the transformed settings layer at 400%.
+            let start = settings_to_global(&ctx) * slider().left_center();
+            let start = start + egui::vec2(0.5, 0.);
+            settings_frame(&mut app, vec![egui::Event::PointerMoved(start), pointer_button(start, true)]);
+            assert_eq!(pending(), Some(-20));
+            assert_eq!(ctx.zoom_factor(), 4.);
+            settings_frame(&mut app, vec![pointer_button(start, false)]);
+            assert_eq!(app.prefs.zoom, 0.8);
+        }
+    }
+
+    #[test]
+    fn scale_settings_keep_preview_save_cancel_and_reset_transactional() {
+        let (mut app, _, _commands) = super::super::tests::harness();
+        let ctx = app.ctx.clone();
+        let open = |app: &mut NotDiscordUi| {
+            app.settings_backup = Some(app.prefs.clone());
+            app.dialog = Some(Dialog::Settings);
+            for _ in 0..5 { settings_frame(app, vec![]); }
+        };
+        let footer = |app: &mut NotDiscordUi, index: usize| {
+            let buttons = ctx.data(|data| data.get_temp::<[egui::Rect; 3]>(egui::Id::new("settings-test-footer"))).unwrap();
+            let pos = settings_to_global(&ctx) * buttons[index].center();
+            for pressed in [true, false] {
+                settings_frame(app, vec![egui::Event::PointerMoved(pos), pointer_button(pos, pressed)]);
+            }
+            settings_frame(app, vec![]);
+        };
+
+        open(&mut app);
+        app.prefs.zoom = 4.;
+        for _ in 0..3 { settings_frame(&mut app, vec![]); }
+        assert_eq!(ctx.zoom_factor(), 4.);
+        footer(&mut app, 2);
+        assert!(app.dialog.is_none());
+        assert_eq!(Preferences::load(&app.data_dir).zoom, 4.);
+
+        open(&mut app);
+        footer(&mut app, 0);
+        assert_eq!(app.prefs.zoom, 1.);
+        assert_eq!(ctx.zoom_factor(), 1.);
+        assert_eq!(Preferences::load(&app.data_dir).zoom, 4.);
+        footer(&mut app, 1);
+        assert!(app.dialog.is_none());
+        assert_eq!(app.prefs.zoom, 4.);
+        assert_eq!(ctx.zoom_factor(), 4.);
+        assert!(ctx.layer_transform_to_global(settings_layer()).is_none());
+        std::fs::remove_dir_all(&app.data_dir).unwrap();
+    }
+
+    #[test]
+    fn ctrl_zero_recovers_scale_even_with_a_modal_and_persists_it() {
+        let (mut app, _, _) = super::super::tests::harness();
+        let ctx = app.ctx.clone();
+        assert!(!ctx.options(|options| options.zoom_with_keyboard));
+        app.prefs.zoom = 4.;
+        app.prefs.save(&app.data_dir).unwrap();
+        ctx.set_zoom_factor(4.);
+        app.dialog = Some(Dialog::Invite(String::new()));
+        for _ in 0..5 { settings_frame(&mut app, vec![]); }
+        assert!(app.background_blocked());
+
+        let reset = egui::Event::Key {
+            key: egui::Key::Num0,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::CTRL | egui::Modifiers::COMMAND,
+        };
+        settings_frame(&mut app, vec![reset]);
+        settings_frame(&mut app, vec![]);
+        assert_eq!(ctx.zoom_factor(), 1.);
+        assert_eq!(app.prefs.zoom, 1.);
+        assert_eq!(Preferences::load(&app.data_dir).zoom, 1.);
+        std::fs::remove_dir_all(&app.data_dir).unwrap();
     }
 }

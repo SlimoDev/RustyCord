@@ -16,6 +16,10 @@ mod markdown;
 #[path = "chat/scroll_follow.rs"]
 mod scroll_follow;
 mod row_layout;
+mod media_reading;
+#[cfg(test)]
+mod settings_tests;
+pub(super) use media_reading::MediaReading;
 pub(super) use reaction_tooltip::{clear_reaction_users, reaction_panel_open, reaction_panel_rect, reaction_users_result, read_revoked};
 
 pub(super) fn same_message_storage(previous: &AppSnapshot, next: &AppSnapshot) -> bool {
@@ -327,6 +331,9 @@ impl NotDiscordUi {
                 .map(|position| (position.anchor.clone(), position.anchor_top))).flatten()
         });
         let mut restore_offset = None;
+        let reflow = chat && !manual_history && restore_request.is_some()
+            && previous_layout.is_some_and(|old| old != layout);
+        self.media_reading.begin(reflow);
         let spacing = ui.spacing().item_spacing.y;
         let typing_height = if state.typing_text.is_empty() {
             0.
@@ -400,11 +407,8 @@ impl NotDiscordUi {
                 let continuation = chat && separator.is_none() && previous.is_some_and(|p| can_group(p, message));
                 let begin = ui.cursor().top();
                 let content_y = begin - content_top;
-                if let Some((id, top)) = &restore_request {
-                    if message.id == *id {
-                        restore_offset = Some((content_y - *top).max(0.));
-                    }
-                }
+                let restore_top = restore_request.as_ref()
+                    .filter(|(id, _)| *id == message.id).map(|(_, top)| *top);
                 let focused = message.id == self.focus_id && self.focus_until.is_some();
                 if chat && !message.id.is_empty() {
                     let tag = (!continuation && self.prefs.show_server_tags)
@@ -421,10 +425,13 @@ impl NotDiscordUi {
                         // but the same account's hovered control stays in place.
                         let row_id = ui.id().with((state.current_user.as_ref().map(|user| &user.id),
                             &message.channel_id, &message.id));
+                        self.media_reading.row(owner, row_id, content_top + viewport.min.y,
+                            first_visible.is_empty(), restore_top.is_some());
                         let row = ui.scope_builder(egui::UiBuilder::new().id(row_id), |ui| {
                             if let Some(day) = separator { self.draw_history_day(ui, day); }
                             self.draw_message(ui, message, state, continuation)
                         });
+                        self.media_reading.end_row();
                         if let Some(key) = key { measurements.measure(key, pass, row.response.rect.size()); }
                         if focused && self.focus_scroll_pending {
                             row.inner.scroll_to_me(Some(Align::Center));
@@ -442,6 +449,15 @@ impl NotDiscordUi {
                     }
                 }
                 let height = (ui.cursor().top() - begin).max(1.);
+                if let Some(top) = restore_top {
+                    // A pixel offset inside a tall row can land in another
+                    // attachment (or another message) once the layout shrinks.
+                    let offset = if reflow {
+                        self.media_reading.restored_y.map(|y| y - content_top)
+                            .unwrap_or(content_y - top.max(1. - height))
+                    } else { content_y - top };
+                    restore_offset = Some(offset.max(0.));
+                }
                 visible_rows.push((index, content_y, content_y + height));
                 if first_visible.is_empty() && content_y + height > viewport.min.y {
                     first_visible = message.id.clone();
@@ -678,7 +694,7 @@ impl NotDiscordUi {
         let discord = self.prefs.discord_layout;
         let compact_messages = self.prefs.compact_messages;
         let gutter = if compact_messages { 48. } else if discord { 46. } else { 56. };
-        let avatar_size = if discord { 32. } else { 40. };
+        let avatar_size = 40.;
         let group_space = self.prefs.message_spacing.map(|space| space.min(24) as i8)
             .unwrap_or(if compact_messages { 5 } else if !discord && self.prefs.compact { 4 } else { 12 });
         let inline_author = compact_messages && !continuation && !m.deleted && !m.edited
@@ -757,7 +773,7 @@ impl NotDiscordUi {
                                     ui.set_width((ui.available_width() - 4.).max(1.));
                                     ui.set_max_width(ui.available_width());
                                     if !continuation && !inline_author {
-                                        ui.horizontal(|ui| self.draw_message_author(ui, m, state, discord, compact_messages));
+                                        ui.horizontal(|ui| self.draw_message_author(ui, m, state, compact_messages));
                                     }
                                     if m.forwarded {
                                         ui.label(
@@ -826,7 +842,7 @@ impl NotDiscordUi {
                                                 let mut author = ui.available_rect_before_wrap();
                                                 author.max.x = author.left() + (author.width() * 0.38).min(210.);
                                                 ui.scope_builder(egui::UiBuilder::new().max_rect(author), |ui| {
-                                                    self.draw_message_author(ui, m, state, discord, true);
+                                                    self.draw_message_author(ui, m, state, true);
                                                 });
                                                 ui.vertical(|ui| self.message_text(ui, &m.content, m, state));
                                             });
@@ -1163,9 +1179,9 @@ impl NotDiscordUi {
         response
     }
     fn draw_message_author(&mut self, ui: &mut egui::Ui, message: &ChatMessage,
-        state: &AppSnapshot, discord: bool, compact_messages: bool) {
+        state: &AppSnapshot, compact_messages: bool) {
         let size = if compact_messages { self.prefs.chat_size.clamp(13., 17.) }
-            else if discord { 15. } else { 16. };
+            else { 16. };
         let author = self.identity_button(ui, message_display_name(message, state), size);
         theme::bare_text_link_feedback(ui, &author, author.rect, self.theme.ink);
         context_menu::capture(ui, &author, || context_menu::Target::Person(message.author.clone()));
@@ -1192,6 +1208,7 @@ impl NotDiscordUi {
         // the reader's scroll anchor. Use only the shared still-image cache.
         let side = ui.available_width().clamp(1., 128.);
         let (rect, response) = ui.allocate_exact_size(egui::Vec2::splat(side), egui::Sense::click());
+        self.media_reading.card(&url, rect);
         if !ui.is_rect_visible(rect) { return; }
         response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, format!("Sticker {code}")));
         if let Some(texture) = self.pictures.texture_sized(&url, 128) {
@@ -1805,6 +1822,7 @@ impl NotDiscordUi {
         let dimensions = if gif { Some(self.pictures.gif_slot_dimensions(url, dimensions)) } else { dimensions };
         let size = media_slot_size(max, dimensions);
         let (rect, slot_response) = ui.allocate_exact_size(size, egui::Sense::hover());
+        self.media_reading.card(url, rect);
         let mut painted_rect=rect;
         if ui.is_rect_visible(rect) && rect.intersect(ui.clip_rect()).is_positive() && !ui.is_sizing_pass() {
             if gif { self.pictures.remember_gif_poster(url, poster); }

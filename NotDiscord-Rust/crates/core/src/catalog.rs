@@ -113,7 +113,8 @@ pub fn ready_catalog(data: &Value) -> Value {
             json!({"id":s(&person,"id"),"type":kind,"user":person,"since":limited(&s(value,"since"),100)}),
         )
     });
-    json!({"guilds":guilds,"dms":dms,"relationships":relationships})
+    json!({"guilds":guilds,"dms":dms,"relationships":relationships,
+        "guild_sticker_catalogues":crate::stickers::ready_guild_catalogues(data)})
 }
 
 #[cfg(test)]

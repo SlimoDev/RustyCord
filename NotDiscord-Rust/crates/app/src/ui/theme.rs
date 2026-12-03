@@ -152,6 +152,24 @@ pub(super) fn apply_interactive_cursor(ctx: &egui::Context) {
     }
 }
 
+pub(super) const EXTRA_ZOOM_PERCENT: std::ops::RangeInclusive<i32> = -20..=300;
+pub(super) const NORMAL_ZOOM: f32 = 1.;
+
+pub(super) fn zoom_from_extra_percent(extra: i32) -> f32 {
+    (100 + extra.clamp(*EXTRA_ZOOM_PERCENT.start(), *EXTRA_ZOOM_PERCENT.end())) as f32 / 100.
+}
+
+pub(super) fn normalize_zoom(zoom: f32) -> f32 {
+    if zoom.is_finite() {
+        zoom.clamp(
+            zoom_from_extra_percent(*EXTRA_ZOOM_PERCENT.start()),
+            zoom_from_extra_percent(*EXTRA_ZOOM_PERCENT.end()),
+        )
+    } else {
+        NORMAL_ZOOM
+    }
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(default, rename_all = "PascalCase")]
 pub struct Preferences {
@@ -198,7 +216,7 @@ impl Default for Preferences {
             accent_color: "#5865F2".into(),
             opacity: 1.,
             blur: 0.,
-            zoom: 1.,
+            zoom: NORMAL_ZOOM,
             chat_size: 16.,
             compact: false,
             spacious: false,
@@ -286,11 +304,7 @@ impl Preferences {
         } else {
             1.
         };
-        self.zoom = if self.zoom.is_finite() {
-            self.zoom.clamp(0.8, 1.5)
-        } else {
-            1.
-        };
+        self.zoom = normalize_zoom(self.zoom);
         self.chat_size = if self.chat_size.is_finite() {
             self.chat_size.clamp(14., 22.)
         } else {
@@ -562,6 +576,10 @@ impl Theme {
         }
     }
     pub fn apply(&self, ctx: &egui::Context, p: &Preferences) {
+        self.apply_style(ctx, p);
+        ctx.set_zoom_factor(normalize_zoom(p.zoom));
+    }
+    pub(super) fn apply_style(&self, ctx: &egui::Context, p: &Preferences) {
         let mut style = (*ctx.style()).clone();
         style.visuals = if luminance(self.base) > 0.35 {
             egui::Visuals::light()
@@ -642,7 +660,6 @@ impl Theme {
             .text_styles
             .insert(egui::TextStyle::Button, egui::FontId::proportional(14.));
         ctx.set_style(style);
-        ctx.set_zoom_factor(p.zoom.clamp(0.8, 1.5));
     }
 }
 
@@ -951,7 +968,7 @@ mod tests {
         preferences.normalize();
         assert_eq!(
             (preferences.opacity, preferences.zoom, preferences.chat_size),
-            (0.2, 1.5, 14.)
+            (0.2, 4., 14.)
         );
         preferences.opacity = 0.72;
         preferences.normalize();
