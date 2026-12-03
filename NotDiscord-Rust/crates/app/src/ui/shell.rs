@@ -1612,7 +1612,7 @@ impl NotDiscordUi {
                 if self.background_blocked() || super::autoscroll::cancelling(ui.ctx()) { ui.disable(); }
                 egui::Frame::new()
                     .fill(self.theme.panel.to_opaque())
-                    .stroke(egui::Stroke::new(1., self.theme.line))
+                    .stroke(egui::Stroke::new(1_f32, self.theme.line))
                     .corner_radius(10)
                     .inner_margin(egui::Margin::same(10))
                     .show(ui, |ui| {
@@ -2673,7 +2673,7 @@ impl NotDiscordUi {
         let (content, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), CALL_STRIP_HEIGHT), egui::Sense::hover());
         let rect = content.expand2(egui::vec2(f32::from(ACCOUNT_MARGIN), 0.));
         ui.painter().rect_filled(rect, 0., self.theme.panel);
-        ui.painter().line_segment([rect.left_top(), rect.right_top()], egui::Stroke::new(1., self.theme.line));
+        ui.painter().line_segment([rect.left_top(), rect.right_top()], egui::Stroke::new(1_f32, self.theme.line));
         let mut strip = ui.new_child(egui::UiBuilder::new().id_salt("active-call-strip")
             .max_rect(content.shrink2(egui::vec2(0., 5.))).layout(Layout::top_down(Align::Min)));
         strip.set_clip_rect(ui.clip_rect().intersect(content));

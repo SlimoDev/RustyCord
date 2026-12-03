@@ -1687,7 +1687,7 @@ impl CallControl {
         let radius = rect.height() / 2.;
         ui.painter().rect_filled(rect, radius, fill);
         if enabled && response.has_focus() {
-            ui.painter().rect_stroke(rect, radius, egui::Stroke::new(2., ink), egui::StrokeKind::Inside);
+            ui.painter().rect_stroke(rect, radius, egui::Stroke::new(2_f32, ink), egui::StrokeKind::Inside);
         }
         paint_icon(ui.painter(), rect, self.icon, if enabled { ink } else { ink.lerp_to_gamma(fill, 0.45) }, slash);
         if enabled {
