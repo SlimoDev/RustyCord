@@ -858,13 +858,13 @@ impl Controller {
                 .state
                 .incoming_calls
                 .iter()
-                .any(|c| c.channel_id == n.id && c.is_active())
+                .any(|c| c.channel_id == n.id && c.is_joinable())
                 || self.voice_channel == n.id;
             n.incoming_call_ringing = self
                 .state
                 .incoming_calls
                 .iter()
-                .any(|c| c.channel_id == n.id && c.ringing);
+                .any(|c| c.channel_id == n.id && c.ringing && !c.observation_stale);
             let _ = &me;
         }
         let nav_mutes = self
@@ -1962,6 +1962,7 @@ impl Controller {
         let channel = s(value, "channel_id");
         if !self.admit_call_event(kind, value) { return false; }
         if kind == "CALL_DELETE" {
+            self.record_call_authority(&channel, true);
             self.remove_incoming_invitation(&channel);
             self.state
                 .incoming_calls
@@ -1975,35 +1976,33 @@ impl Controller {
             .find(|c| c.channel_id == channel)
             .cloned();
         let message = s(value, "message_id");
-        let new_service_instance = kind == "CALL_CREATE" && (message.is_empty()
-            || previous.as_ref().is_none_or(|call|call.message_id != message));
+        let new_service_instance = (kind == "CALL_CREATE" || !message.is_empty())
+            && previous.as_ref().is_none_or(|call| call.message_id != message || kind == "CALL_CREATE" && message.is_empty());
+        let current_previous = previous.as_ref().filter(|call| !new_service_instance && call.instance_id != 0);
+        let explicit_roster = value["voice_states"].as_array();
         let ringing = if value["ringing"].is_array() {
             items(&value["ringing"])
                 .iter()
                 .any(|v| v.as_str() == Some(&self.me()))
         } else {
-            self.incoming_service_ring(&channel).unwrap_or_else(||previous.as_ref().is_some_and(|c| c.ringing))
+            current_previous.is_some_and(|call| self.incoming_service_ring(&channel).unwrap_or(call.ringing))
         };
-        let roster_complete = value["voice_states"].as_array().map(|states|
+        let roster_complete = explicit_roster.map(|states|
             states.len() <= 25 && states.iter().all(|state|parsing::valid_id(&s(state,"user_id"))))
-            .unwrap_or_else(||previous.as_ref().filter(|_|!new_service_instance).is_some_and(|call|call.roster_complete));
+            .unwrap_or_else(||current_previous.is_some_and(|call| call.roster_complete));
         let mut call_participants = if value["voice_states"].is_array() {
             items(&value["voice_states"])
                 .iter()
                 .take(25)
                 .filter_map(|v| {
                     let id = s(v, "user_id");
-                    let old = previous
-                        .as_ref()
-                        .filter(|_|!new_service_instance)
+                    let old = current_previous
                         .and_then(|call| call.call_participants.iter().find(|p| p.user.id == id));
                     self.incoming_participant(v, old)
                 })
                 .collect::<Vec<_>>()
         } else {
-            previous
-                .as_ref()
-                .filter(|_|!new_service_instance)
+            current_previous
                 .map(|c| {
                     if c.call_participants.is_empty() {
                         c.participants
@@ -2020,7 +2019,7 @@ impl Controller {
                 .unwrap_or_default()
         };
         if !roster_complete && !new_service_instance {
-            if let Some(previous) = &previous {
+            if let Some(previous) = current_previous {
                 let updates = call_participants;
                 call_participants = previous.call_participants.clone();
                 call_participants.truncate(25);
@@ -2038,7 +2037,10 @@ impl Controller {
             .iter()
             .map(|p| p.user.clone())
             .collect::<Vec<_>>();
-        let fresh_instance = previous.is_none()
+        let current_identity = !message.is_empty() || current_previous.is_some_and(|call| !call.message_id.is_empty());
+        let confirmed = ringing || roster_complete && (participants.is_empty() || current_identity);
+        self.record_call_authority(&channel, confirmed);
+        let fresh_instance = previous.as_ref().is_none_or(|call| call.instance_id == 0)
             || new_service_instance
             || ringing && !self.incoming_service_ring(&channel).unwrap_or_else(||previous.as_ref().is_some_and(|call|call.ringing));
         if fresh_instance {
@@ -2070,9 +2072,9 @@ impl Controller {
             participants,
             call_participants,
             instance_id,
-            message_id: if message.is_empty() {previous.as_ref().map(|call|call.message_id.clone()).unwrap_or_default()} else {message},
+            message_id: if message.is_empty() {current_previous.map(|call| call.message_id.clone()).unwrap_or_default()} else {message},
             roster_complete,
-            observation_stale: false,
+            observation_stale: !confirmed,
             muted: self
                 .muted
                 .get(&channel)

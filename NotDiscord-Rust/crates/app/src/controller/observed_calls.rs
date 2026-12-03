@@ -25,17 +25,17 @@ mod tests {
         let (mut c,_,mut replies) = Controller::test_fixture_with_replies();visible_group(&mut c);
         let (gateway,mut wire,task) = GatewayHandle::offline_recorder(SafetyGate::default());
         c.gateway = Some(gateway.clone());c.state.connection_phase = ConnectionPhase::Connecting;
-        c.demand_private_call("20",false).unwrap();c.poll_call_discovery();
+        c.advance_call_discovery();
         assert!(c.observed_calls.flight.is_none() && wire.try_recv().is_err());
         c.state.connection_phase = ConnectionPhase::Synchronized;
-        for _ in 0..20 {c.poll_call_discovery();c.demand_private_call("20",false).unwrap();}
+        for _ in 0..20 {c.advance_call_discovery();}
         assert_eq!(wire.recv().await.unwrap(),json!({"op":13,"d":{"channel_id":"20"}}));
         let done = replies.recv().await.unwrap();c.complete(done.action,done.result.unwrap()).await.unwrap();
         c.dispatch("CALL_CREATE",json!({"channel_id":"20","message_id":"100","ringing":[],
             "voice_states":[{"user_id":"2","channel_id":"20"},{"user_id":"3","channel_id":"20"}]})).await.unwrap();
         assert_eq!(c.state.incoming_calls[0].participants.len(),2);
         assert!(c.state.incoming_calls[0].is_active() && c.state.direct_messages[0].has_active_call);
-        for _ in 0..20 {c.demand_private_call("20",false).unwrap();c.poll_call_discovery();}
+        for _ in 0..20 {c.advance_call_discovery();}
         assert!(wire.try_recv().is_err() && c.media.is_none() && c.voice_channel.is_empty());
         assert!(!c.state.voice_connected && !c.state.voice_connecting && !c.state.incoming_calls[0].ringing);
         gateway.stop();task.await.unwrap();
@@ -60,10 +60,11 @@ mod tests {
             let (mut c,_,mut replies)=Controller::test_fixture_with_replies();visible_group(&mut c);
             c.state.connection_phase=ConnectionPhase::Synchronized;
             let old=json!({"channel_id":"20","message_id":"100","ringing":[],"voice_states":[{"user_id":"2","channel_id":"20"}]});
-            c.dispatch("CALL_CREATE",old.clone()).await.unwrap();
+
             let (gateway,mut wire,task)=GatewayHandle::offline_recorder(SafetyGate::default());c.gateway=Some(gateway.clone());
-            c.demand_private_call("20",false).unwrap();assert_eq!(wire.recv().await.unwrap()["op"],13);
+            c.advance_call_discovery();assert_eq!(wire.recv().await.unwrap()["op"],13);
             let done=replies.recv().await.unwrap();c.complete(done.action,done.result.unwrap()).await.unwrap();
+            c.dispatch("CALL_UPDATE",json!({"channel_id":"20","message_id":"100","ringing":[],"voice_states":[{"user_id":"2","channel_id":"20"}]})).await.unwrap();
             let value=if delta=="CALL_UPDATE" {json!({"channel_id":"20","message_id":"100","ringing":[],"voice_states":[]})}
                 else {json!({"user_id":"2","channel_id":null})};
             c.dispatch(delta,value).await.unwrap();
@@ -86,128 +87,183 @@ mod tests {
         c.dispatch("CALL_UPDATE",json!({"channel_id":"20","ringing":[],"voice_states":[]})).await.unwrap();
         assert!(!c.state.incoming_calls[0].is_active() && !c.state.direct_messages[0].has_active_call);
     }
-    async fn emitted_query(c:&mut Controller, replies:&mut mpsc::UnboundedReceiver<Completed>, wire:&mut mpsc::Receiver<Value>, explicit:bool) {
-        let channel=c.state.selected_channel_id.clone();c.demand_private_call(&channel,explicit).unwrap();
-        assert_eq!(wire.recv().await.unwrap(),json!({"op":13,"d":{"channel_id":channel}}));
-        let done=replies.recv().await.unwrap();c.complete(done.action,done.result.unwrap()).await.unwrap();
+    async fn emitted_query(c: &mut Controller, replies: &mut mpsc::UnboundedReceiver<Completed>, wire: &mut mpsc::Receiver<Value>) -> UiAction {
+        let channel = c.state.selected_channel_id.clone();
+        c.advance_call_discovery();
+        assert_eq!(wire.recv().await.unwrap(), json!({"op":13,"d":{"channel_id":channel}}));
+        let done = replies.recv().await.unwrap();
+        c.complete(done.action.clone(), done.result.unwrap()).await.unwrap();
+        done.action
     }
-    fn expire_query(c:&mut Controller) {
-        c.observed_calls.flight.as_mut().unwrap().deadline=Instant::now()-Duration::from_millis(1);
-        c.poll_call_discovery();assert!(c.observed_calls.flight.is_none());
-    }
-    #[tokio::test]
-    async fn timed_out_requery_keeps_older_authority_in_both_snapshot_orders_and_after_extra_creates() {
-        for newer_first in [false,true] {
-            let (mut c,_,mut replies)=Controller::test_fixture_with_replies();visible_group(&mut c);
-            c.state.connection_phase=ConnectionPhase::Synchronized;
-            let old=json!({"channel_id":"20","message_id":"100","ringing":[],"voice_states":[{"user_id":"2","channel_id":"20"}]});
-            c.dispatch("CALL_CREATE",old.clone()).await.unwrap();
-            let (gateway,mut wire,task)=GatewayHandle::offline_recorder(SafetyGate::default());c.gateway=Some(gateway.clone());
-            emitted_query(&mut c,&mut replies,&mut wire,false).await;
-            c.dispatch("CALL_UPDATE",json!({"channel_id":"20","message_id":"100","ringing":[],"voice_states":[]})).await.unwrap();
-            expire_query(&mut c);
-            emitted_query(&mut c,&mut replies,&mut wire,true).await;
-            let empty=json!({"channel_id":"20","message_id":"100","ringing":[],"voice_states":[]});
-            for snapshot in if newer_first {[empty,old.clone()]}else{[old.clone(),empty]} {
-                c.dispatch("CALL_CREATE",snapshot).await.unwrap();
-                assert!(c.state.incoming_calls[0].participants.is_empty());
-            }
-            assert!(c.observed_calls.flight.is_none()&&c.observed_calls.records["20"].queries.is_empty());
-            // No nonce proves that every CREATE belonged to a query. Keep the
-            // instance's ambiguity guard after the coarse response count ends.
-            c.dispatch("CALL_CREATE",old).await.unwrap();
-            assert!(c.state.incoming_calls[0].participants.is_empty()&&!c.state.direct_messages[0].has_active_call);
-            assert!(c.demand_private_call("20",true).unwrap_err().contains("no identifican"));
-            assert!(wire.try_recv().is_err(),"a spent ambiguous cohort cannot be rearmed by another click");
-            c.dispatch("CALL_UPDATE",json!({"channel_id":"20","message_id":"100","ringing":[],"voice_states":[{"user_id":"3"}]})).await.unwrap();
-            assert_eq!(c.state.incoming_calls[0].participants[0].id,"3");
-            c.fresh_call_discovery_transport();
-            c.demand_private_call("20",false).unwrap();assert!(wire.try_recv().is_err());
-            emitted_query(&mut c,&mut replies,&mut wire,true).await;
-            c.dispatch("CALL_CREATE",json!({"channel_id":"20","message_id":"100","ringing":[],"voice_states":[{"user_id":"3"}]})).await.unwrap();
-            assert_eq!(c.state.incoming_calls[0].participants[0].id,"3");
-            assert!(!c.state.incoming_calls[0].observation_stale);
-            gateway.stop();task.await.unwrap();
-        }
-    }
-    #[tokio::test]
-    async fn unknown_flush_retains_old_snapshot_guard_but_a_definite_unemitted_failure_releases_it() {
-        let (mut c,_,mut replies)=Controller::test_fixture_with_replies();visible_group(&mut c);
-        c.state.connection_phase=ConnectionPhase::Synchronized;
-        let (gateway,mut wire,task)=GatewayHandle::offline_recorder(SafetyGate::default());c.gateway=Some(gateway.clone());
-        c.demand_private_call("20",false).unwrap();wire.recv().await.unwrap();
-        let done=replies.recv().await.unwrap();c.complete(done.action,json!({"error":"Synthetic unknown flush","notSent":false})).await.unwrap();
-        assert_eq!(c.observed_calls.records["20"].queries.len(),1);
-        c.demand_private_call("20",true).unwrap();wire.recv().await.unwrap();
-        let done=replies.recv().await.unwrap();c.complete(done.action,json!({"error":"Synthetic known admission rejection","notSent":true})).await.unwrap();
-        assert_eq!(c.observed_calls.records["20"].queries.len(),1);
-        assert!(c.observed_calls.records["20"].ambiguous_floor.is_some());
-        gateway.stop();task.await.unwrap();
-    }
-    #[tokio::test]
-    async fn unanswered_limit_is_per_channel_and_silent_no_call_does_not_block_another_group() {
-        let (mut c,_,mut replies)=Controller::test_fixture_with_replies();visible_group(&mut c);
-        c.state.connection_phase=ConnectionPhase::Synchronized;
-        let (gateway,mut wire,task)=GatewayHandle::offline_recorder(SafetyGate::default());c.gateway=Some(gateway.clone());
-        for index in 0..UNANSWERED_LIMIT {emitted_query(&mut c,&mut replies,&mut wire,index>0).await;expire_query(&mut c);}
-        assert!(c.demand_private_call("20",true).unwrap_err().contains("sin respuesta"));
-        assert!(wire.try_recv().is_err());
-        c.state.direct_messages.push(NavItem{id:"21".into(),kind:"group".into(),..Default::default()});c.state.selected_channel_id="21".into();
-        emitted_query(&mut c,&mut replies,&mut wire,false).await;
-        c.dispatch("CALL_DELETE",json!({"channel_id":"21"})).await.unwrap();
+    fn expire_query(c: &mut Controller) {
+        c.observed_calls.flight.as_mut().unwrap().deadline = Some(Instant::now() - Duration::from_millis(1));
+        c.advance_call_discovery();
         assert!(c.observed_calls.flight.is_none());
-        gateway.stop();task.await.unwrap();
     }
     #[tokio::test]
-    async fn quiescent_no_call_slots_recycle_without_rearming_automatic_reads() {
-        let (mut c,_,mut replies)=Controller::test_fixture_with_replies();visible_group(&mut c);
-        c.state.connection_phase=ConnectionPhase::Synchronized;
-        let (gateway,mut wire,task)=GatewayHandle::offline_recorder(SafetyGate::default());c.gateway=Some(gateway.clone());
+    async fn resume_preserves_the_budget_but_fresh_ready_rechecks_the_visible_channel() {
+        use notdiscord_core::gateway::ConnectionChange;
+        let (mut c, _, mut replies) = Controller::test_fixture_with_replies();
+        visible_group(&mut c);
+        let (gateway, mut wire, task) = GatewayHandle::offline_recorder(SafetyGate::default());
+        c.gateway = Some(gateway.clone());
+        c.state.connection_phase = ConnectionPhase::Synchronized;
+        let old = emitted_query(&mut c, &mut replies, &mut wire).await;
+        expire_query(&mut c);
+        assert!(c.visible_call_discovery_uncertain());
+
+        c.connection_changed(ConnectionChange::new(ConnectionPhase::Recovering, Duration::ZERO, false));
+        c.connection_changed(ConnectionChange::new(ConnectionPhase::Synchronized, Duration::ZERO, true));
+        c.advance_call_discovery();
+        assert!(c.visible_call_discovery_uncertain() && wire.try_recv().is_err());
+
+        c.connection_changed(ConnectionChange::new(ConnectionPhase::Recovering, Duration::ZERO, false));
+        c.dispatch("READY_CATALOG", json!({})).await.unwrap();
+        c.advance_call_discovery();
+        assert!(wire.try_recv().is_err());
+        c.connection_changed(ConnectionChange::new(ConnectionPhase::Synchronized, Duration::ZERO, false));
+        let current = emitted_query(&mut c, &mut replies, &mut wire).await;
+        c.complete(old, json!({"notSent":true})).await.unwrap();
+        assert_eq!(c.observed_calls.flight.as_ref().unwrap().token.to_string(), current.extra);
+        c.dispatch("CALL_CREATE", json!({"channel_id":"20","message_id":"100","voice_states":[{"user_id":"2"}],"ringing":[]})).await.unwrap();
+        assert!(c.state.incoming_calls[0].is_joinable() && !c.visible_call_discovery_uncertain());
+        assert!(c.observed_calls.flight.is_none() && c.media.is_none());
+        gateway.stop(); task.await.unwrap();
+    }
+    #[tokio::test]
+    async fn existing_fresh_event_satisfies_visible_demand_and_resumed_preserves_its_authority() {
+        use notdiscord_core::gateway::ConnectionChange;
+        let (mut c, _, replies) = Controller::test_fixture_with_replies();
+        visible_group(&mut c);
+        let (gateway, mut wire, task) = GatewayHandle::offline_recorder(SafetyGate::default());
+        c.gateway = Some(gateway.clone());
+        c.state.connection_phase = ConnectionPhase::Synchronized;
+        c.dispatch("CALL_CREATE", json!({"channel_id":"20","message_id":"100","voice_states":[{"user_id":"2"}],"ringing":[]})).await.unwrap();
+        let instance = c.state.incoming_calls[0].instance_id;
+        c.connection_changed(ConnectionChange::new(ConnectionPhase::Recovering, Duration::ZERO, false));
+        c.connection_changed(ConnectionChange::new(ConnectionPhase::Synchronized, Duration::ZERO, true));
+        c.advance_call_discovery();
+        assert!(c.state.incoming_calls[0].is_joinable() && replies.is_empty() && wire.try_recv().is_err());
+        assert_eq!(c.state.incoming_calls[0].instance_id, instance);
+
+        c.fresh_call_discovery_transport();
+        assert!(!c.state.incoming_calls[0].is_joinable() && c.visible_call_discovery_uncertain());
+        c.dispatch("CALL_CREATE", json!({"channel_id":"20","message_id":"100","voice_states":[{"user_id":"2"}],"ringing":[]})).await.unwrap();
+        c.advance_call_discovery();
+        assert!(c.state.incoming_calls[0].is_joinable() && replies.is_empty() && wire.try_recv().is_err());
+        assert_ne!(c.state.incoming_calls[0].instance_id, instance);
+        gateway.stop(); task.await.unwrap();
+    }
+    #[tokio::test]
+    async fn unknown_write_retains_newer_event_guard_and_definite_failure_spends_its_admission() {
+        for not_sent in [false, true] {
+            let (mut c, _, mut replies) = Controller::test_fixture_with_replies();
+            visible_group(&mut c);
+            c.state.connection_phase = ConnectionPhase::Synchronized;
+            let (gateway, mut wire, task) = GatewayHandle::offline_recorder(SafetyGate::default());
+            c.gateway = Some(gateway.clone());
+            c.advance_call_discovery();
+            wire.recv().await.unwrap();
+            let done = replies.recv().await.unwrap();
+            c.complete(done.action, json!({"notSent":not_sent})).await.unwrap();
+            assert_eq!(c.observed_calls.records["20"].queries.len(), usize::from(!not_sent));
+            assert!(c.visible_call_discovery_uncertain());
+            if !not_sent { expire_query(&mut c); }
+            for _ in 0..20 { c.advance_call_discovery(); }
+            assert!(wire.try_recv().is_err());
+            gateway.stop(); task.await.unwrap();
+        }
+    }
+    #[tokio::test]
+    async fn latest_visible_chat_wins_while_a_silent_query_is_in_flight() {
+        let (mut c, _, mut replies) = Controller::test_fixture_with_replies();
+        visible_group(&mut c);
+        c.state.connection_phase = ConnectionPhase::Synchronized;
+        let (gateway, mut wire, task) = GatewayHandle::offline_recorder(SafetyGate::default());
+        c.gateway = Some(gateway.clone());
+        emitted_query(&mut c, &mut replies, &mut wire).await;
+        for channel in ["21", "22", "20", "22"] {
+            c.state.direct_messages.push(NavItem { id: channel.into(), kind:"group".into(), ..Default::default() });
+            c.state.selected_channel_id = channel.into();
+            c.advance_call_discovery();
+        }
+        assert!(wire.try_recv().is_err());
+        c.state.selected_channel_id = "20".into();
+        expire_query(&mut c);
+        c.state.selected_channel_id = "22".into();
+        emitted_query(&mut c, &mut replies, &mut wire).await;
+        assert!(!c.observed_calls.history.contains_key("21"));
+        c.dispatch("CALL_CREATE", json!({"channel_id":"22","message_id":"110","ringing":[]})).await.unwrap();
+        assert!(c.visible_call_discovery_uncertain() && !c.state.incoming_calls[0].is_joinable());
+        c.advance_call_discovery();
+        assert!(wire.try_recv().is_err());
+        c.dispatch("CALL_DELETE", json!({"channel_id":"22"})).await.unwrap();
+        assert!(c.observed_calls.flight.is_none() && !c.visible_call_discovery_uncertain());
+        gateway.stop(); task.await.unwrap();
+    }
+    #[tokio::test]
+    async fn no_call_records_recycle_without_rearming_admissions() {
+        let (mut c, _, mut replies) = Controller::test_fixture_with_replies();
+        visible_group(&mut c);
+        c.state.connection_phase = ConnectionPhase::Synchronized;
+        let (gateway, mut wire, task) = GatewayHandle::offline_recorder(SafetyGate::default());
+        c.gateway = Some(gateway.clone());
         for number in 20..90 {
-            let channel=number.to_string();
-            if !c.state.direct_messages.iter().any(|item|item.id==channel) {c.state.direct_messages.push(NavItem{id:channel.clone(),kind:"group".into(),..Default::default()});}
-            c.state.selected_channel_id=channel.clone();emitted_query(&mut c,&mut replies,&mut wire,true).await;
-            c.dispatch("CALL_DELETE",json!({"channel_id":channel})).await.unwrap();
+            let channel = number.to_string();
+            c.state.direct_messages.push(NavItem { id: channel.clone(), kind:"group".into(), ..Default::default() });
+            c.state.selected_channel_id = channel.clone();
+            emitted_query(&mut c, &mut replies, &mut wire).await;
+            c.dispatch("CALL_DELETE", json!({"channel_id":channel})).await.unwrap();
         }
-        assert_eq!(c.observed_calls.records.len(),RECORD_LIMIT);
-        let evicted=(20..90).map(|number|number.to_string()).find(|channel|!c.observed_calls.records.contains_key(channel)).unwrap();
-        c.state.selected_channel_id=evicted.clone();c.demand_private_call(&evicted,false).unwrap();
-        assert!(wire.try_recv().is_err()&&c.observed_calls.flight.is_none());
-        emitted_query(&mut c,&mut replies,&mut wire,true).await;
-        c.dispatch("CALL_DELETE",json!({"channel_id":evicted})).await.unwrap();
-        c.dispatch("CALL_CREATE",json!({"channel_id":"999","message_id":"1000","voice_states":[{"user_id":"2"}],"ringing":[]})).await.unwrap();
-        assert!(c.state.incoming_calls.iter().any(|call|call.channel_id=="999"));
-        assert_eq!(c.observed_calls.records.len(),RECORD_LIMIT);
-        gateway.stop();task.await.unwrap();
+        assert_eq!(c.observed_calls.records.len(), RECORD_LIMIT);
+        let evicted = (20..90).map(|number| number.to_string()).find(|channel| !c.observed_calls.records.contains_key(channel)).unwrap();
+        c.state.selected_channel_id = evicted;
+        c.advance_call_discovery();
+        assert!(wire.try_recv().is_err() && !c.visible_call_discovery_uncertain());
+        c.dispatch("CALL_CREATE", json!({"channel_id":"999","message_id":"1000","voice_states":[{"user_id":"2"}],"ringing":[]})).await.unwrap();
+        assert!(c.state.incoming_calls.iter().any(|call| call.channel_id == "999"));
+        assert_eq!(c.observed_calls.records.len(), RECORD_LIMIT);
+        gateway.stop(); task.await.unwrap();
     }
     #[tokio::test]
-    async fn bounded_authority_slots_never_evict_call_tombstones_to_admit_more_traffic() {
-        let (mut c,_)=Controller::test_fixture();visible_group(&mut c);
-        for number in 100..100+RECORD_LIMIT {
-            let channel=number.to_string();let message=(number+1000).to_string();
-            c.dispatch("CALL_CREATE",json!({"channel_id":channel,"message_id":message,"voice_states":[],"ringing":[]})).await.unwrap();
-            c.dispatch("CALL_DELETE",json!({"channel_id":channel})).await.unwrap();
+    async fn bounded_authority_never_evicts_call_tombstones_in_the_same_session() {
+        let (mut c, _) = Controller::test_fixture();
+        visible_group(&mut c);
+        for number in 100..100 + RECORD_LIMIT {
+            let channel = number.to_string();
+            let message = (number + 1000).to_string();
+            c.dispatch("CALL_CREATE", json!({"channel_id":channel,"message_id":message,"voice_states":[],"ringing":[]})).await.unwrap();
+            c.dispatch("CALL_DELETE", json!({"channel_id":channel})).await.unwrap();
         }
-        c.state.direct_messages.push(NavItem{id:"999".into(),kind:"group".into(),..Default::default()});c.state.selected_channel_id="999".into();
-        assert!(c.demand_private_call("999",true).is_err());
-        assert_eq!(c.observed_calls.records.len(),RECORD_LIMIT);assert!(c.observed_calls.flight.is_none());
-        c.dispatch("CALL_CREATE",json!({"channel_id":"100","message_id":"1100","voice_states":[{"user_id":"2"}]})).await.unwrap();
+        c.state.direct_messages.push(NavItem { id:"999".into(), kind:"group".into(), ..Default::default() });
+        c.state.selected_channel_id = "999".into();
+        assert!(c.visible_call_discovery_uncertain());
+        assert_eq!(c.observed_calls.records.len(), RECORD_LIMIT);
+        c.dispatch("CALL_CREATE", json!({"channel_id":"100","message_id":"1100","voice_states":[{"user_id":"2"}]})).await.unwrap();
         assert!(c.state.incoming_calls.is_empty());
+        c.fresh_call_discovery_transport();
+        assert!(c.observed_calls.records.is_empty() && !c.visible_call_discovery_uncertain());
     }
     #[tokio::test]
-    async fn exact_admission_history_has_no_silent_first_read_suppression_and_manual_refresh_survives_capacity() {
-        let (mut c,_,mut replies)=Controller::test_fixture_with_replies();visible_group(&mut c);
-        c.state.connection_phase=ConnectionPhase::Synchronized;
-        for number in 1000..1000+REQUEST_HISTORY_LIMIT {c.observed_calls.requested.insert(number.to_string());}
-        assert!(!c.observed_calls.requested.contains("20"));
-        assert!(c.demand_private_call("20",false).unwrap_err().contains("Actualizar llamada"));
-        let (gateway,mut wire,task)=GatewayHandle::offline_recorder(SafetyGate::default());c.gateway=Some(gateway.clone());
-        emitted_query(&mut c,&mut replies,&mut wire,true).await;
-        assert_eq!(c.observed_calls.requested.len(),REQUEST_HISTORY_LIMIT);
-        c.dispatch("CALL_DELETE",json!({"channel_id":"20"})).await.unwrap();
-        c.observed_calls.records.remove("20");
-        assert!(c.demand_private_call("20",false).is_err());assert!(wire.try_recv().is_err());
-        gateway.stop();task.await.unwrap();
+    async fn request_history_and_unanswered_limits_stop_new_work_until_a_fresh_session() {
+        let (mut c, _, mut replies) = Controller::test_fixture_with_replies();
+        visible_group(&mut c);
+        c.state.connection_phase = ConnectionPhase::Synchronized;
+        let (gateway, mut wire, task) = GatewayHandle::offline_recorder(SafetyGate::default());
+        c.gateway = Some(gateway.clone());
+        for number in 1000..1000 + REQUEST_HISTORY_LIMIT {
+            c.observed_calls.history.insert(number.to_string(), Discovery::Uncertain);
+        }
+        c.advance_call_discovery();
+        assert!(c.visible_call_discovery_uncertain() && wire.try_recv().is_err());
+        c.fresh_call_discovery_transport();
+        c.observed_calls.records.entry("20".into()).or_default().queries.extend(0..UNANSWERED_LIMIT as u64);
+        c.advance_call_discovery();
+        assert!(c.visible_call_discovery_uncertain() && wire.try_recv().is_err());
+        c.fresh_call_discovery_transport();
+        emitted_query(&mut c, &mut replies, &mut wire).await;
+        assert_eq!(c.observed_calls.history.len(), 1);
+        gateway.stop(); task.await.unwrap();
     }
     #[tokio::test]
     async fn discovery_capacity_never_aborts_normal_offline_chat_navigation_or_hides_cached_messages() {
@@ -220,16 +276,39 @@ mod tests {
                     c.dispatch("CALL_DELETE",json!({"channel_id":channel})).await.unwrap();
                 }
             } else {
-                for number in 1000..1000+REQUEST_HISTORY_LIMIT {c.observed_calls.requested.insert(number.to_string());}
+                for number in 1000..1000+REQUEST_HISTORY_LIMIT {c.observed_calls.history.insert(number.to_string(), Discovery::Uncertain);}
             }
             c.cache.replace("20",vec![ChatMessage{id:"100".into(),channel_id:"20".into(),content:"Synthetic cached conversation".into(),..Default::default()}]);
             c.state.connection_phase=ConnectionPhase::Cooldown;
             c.select_channel("20").unwrap();
             assert_eq!(c.state.selected_channel_id,"20");assert_eq!(c.state.view,"chat");
             assert_eq!(c.state.messages[0].content,"Synthetic cached conversation");
-            assert!(c.state.status.contains("límite"));
+            assert!(c.visible_call_discovery_uncertain());
             assert!(c.api.is_none()&&c.media.is_none()&&c.observed_calls.flight.is_none()&&replies.is_empty());
         }
+    }
+    #[tokio::test]
+    async fn returning_to_the_active_call_navigates_without_starting_a_connection() {
+        let (mut c, _, replies) = Controller::test_fixture_with_replies();
+        visible_group(&mut c);
+        c.state.connection_phase = ConnectionPhase::Cooldown;
+        c.state.voice_connected = true;
+        c.voice_channel = "20".into();
+        c.voice_attempt = 7;
+        c.state.selected_guild_id = "50".into();
+        c.state.selected_channel_id = "51".into();
+        let mut action = UiAction::id("return-active-call", "20");
+        action.channel_id = c.generation.to_string();
+        action.extra = "6".into();
+        c.act(action.clone()).await.unwrap();
+        assert_eq!(c.state.selected_channel_id, "51");
+        action.extra = "7".into();
+        c.act(action).await.unwrap();
+        assert_eq!(c.state.selected_channel_id, "20");
+        assert!(c.state.selected_guild_id.is_empty() && c.state.voice_connected);
+        assert_eq!(c.voice_channel, "20");
+        assert_eq!(c.voice_attempt, 7);
+        assert!(c.media.is_none() && c.gateway.is_none() && replies.is_empty());
     }
     #[tokio::test]
     async fn remote_departure_publishes_without_local_voice_and_local_departure_cannot_be_resurrected() {
@@ -291,18 +370,12 @@ mod tests {
 }
 #[derive(Default)]
 struct Record {
-    requested: bool,
     message: String,
     deleted: bool,
+    confirmed: bool,
     revision: u64,
     departed_locally: bool,
-    // A later explicit read must not forget an earlier unanswered snapshot.
-    // The floor is retained until the entire overlapping cohort has replied.
     query_floor: Option<u64>,
-    // No nonce identifies replies of overlapping reads. Never promote that
-    // ambiguity into freshness for the same instance after a newer delta.
-    ambiguous_floor: Option<u64>,
-    live_revision: u64,
     queries: VecDeque<u64>,
     touched: u64,
 }
@@ -310,163 +383,172 @@ struct Flight {
     channel: String,
     token: u64,
     event_seen: bool,
-    written: bool,
-    deadline: Instant,
+    deadline: Option<Instant>,
+}
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Discovery {
+    Confirmed,
+    Pending,
+    Uncertain,
 }
 #[derive(Default)]
 pub(super) struct Observations {
     records: HashMap<String, Record>,
-    demand: Option<(String,bool)>,
     flight: Option<Flight>,
     sequence: u64,
     book_clock: u64,
-    // Exact session-only identities, bounded independently of the authority
-    // book. At capacity, new channels require a visible explicit refresh.
-    requested: HashSet<String>,
+    // Keep exact session-local admission history even when a record is evicted.
+    history: HashMap<String, Discovery>,
     cancel: tokio_util::sync::CancellationToken,
 }
 impl Controller {
-    fn ensure_call_record(&mut self,channel:&str)->bool {
-        if !self.observed_calls.records.contains_key(channel) && self.observed_calls.records.len()>=RECORD_LIMIT {
-            // Only admission-only/no-call entries are dispensable. Real call
-            // identities, departures and unanswered reads retain their guard.
-            let disposable=self.observed_calls.records.iter().filter(|(known,record)|
-                record.message.is_empty()&&!record.departed_locally&&record.queries.is_empty()
-                    && !self.state.incoming_calls.iter().any(|call|call.channel_id==known.as_str())
-                    && self.observed_calls.flight.as_ref().is_none_or(|flight|flight.channel.as_str()!=known.as_str())
-                    && self.observed_calls.demand.as_ref().map(|(channel,_)|channel.as_str())!=Some(known.as_str()))
-                .min_by_key(|(_,record)|record.touched).map(|(known,_)|known.clone());
-            let Some(disposable)=disposable else {return false;};
+    fn recyclable_call_record(&self) -> Option<String> {
+        self.observed_calls.records.iter().filter(|(channel, record)| {
+            record.message.is_empty() && !record.departed_locally && record.queries.is_empty()
+                && !self.state.incoming_calls.iter().any(|call| call.channel_id == channel.as_str())
+                && self.observed_calls.flight.as_ref().is_none_or(|flight| flight.channel != channel.as_str())
+        }).min_by_key(|(_, record)| record.touched).map(|(channel, _)| channel.clone())
+    }
+    fn ensure_call_record(&mut self, channel: &str) -> bool {
+        if !self.observed_calls.records.contains_key(channel) && self.observed_calls.records.len() >= RECORD_LIMIT {
+            // Real call identities, departures and unanswered reads retain their guard.
+            let Some(disposable) = self.recyclable_call_record() else { return false; };
             self.observed_calls.records.remove(&disposable);
         }
-        self.observed_calls.book_clock=self.observed_calls.book_clock.wrapping_add(1);
-        self.observed_calls.records.entry(channel.into()).or_default().touched=self.observed_calls.book_clock;
+        self.observed_calls.book_clock = self.observed_calls.book_clock.wrapping_add(1);
+        self.observed_calls.records.entry(channel.into()).or_default().touched = self.observed_calls.book_clock;
         true
     }
-    fn call_discovery_status(&self, channel: &str, pending: bool, uncertain: bool, error: &str) {
-        self.data("call-discovery", json!({"account":self.me(),"generation":self.generation,
-            "channelId":channel,"pending":pending,"uncertain":uncertain,"error":error}));
+    fn visible_private_call_channel(&self) -> Option<&str> {
+        let channel = self.state.selected_channel_id.as_str();
+        (self.state.signed_in && self.state.view == "chat" && self.state.selected_guild_id.is_empty()
+            && matches!(self.state.selected_channel_kind.as_str(), "dm" | "group")
+            && self.state.channel_access.can_view && parsing::valid_id(channel)).then_some(channel)
     }
-    pub(super) fn demand_private_call(&mut self, channel: &str, explicit: bool) -> Result<(), String> {
-        if !self.state.signed_in || !self.state.direct_messages.iter().any(|item|
-            item.id == channel && matches!(item.kind.as_str(), "dm" | "group")) { return Ok(()); }
-        Self::valid(channel)?;
-        if self.observed_calls.flight.as_ref().is_some_and(|flight| flight.channel == channel) {
-            return Ok(());
+    pub(super) fn visible_call_discovery_uncertain(&self) -> bool {
+        let Some(channel) = self.visible_private_call_channel() else { return false; };
+        if self.voice_channel == channel { return false; }
+        if self.state.incoming_calls.iter().any(|call| call.channel_id == channel && call.observation_stale) {
+            return true;
         }
-        if !explicit && self.observed_calls.requested.contains(channel) {return Ok(());}
-        if !explicit && self.observed_calls.requested.len()>=REQUEST_HISTORY_LIMIT {
-            return Err("Se alcanzó el límite de consultas automáticas de esta sesión. Usa Actualizar llamada para una consulta explícita.".into());
+        match self.observed_calls.history.get(channel) {
+            Some(discovery) => *discovery == Discovery::Uncertain,
+            None => {
+                let record = self.observed_calls.records.get(channel);
+                !record.is_some_and(|record| record.confirmed)
+                    && (self.observed_calls.history.len() >= REQUEST_HISTORY_LIMIT
+                        || record.is_some_and(|record| record.queries.len() >= UNANSWERED_LIMIT)
+                        || record.is_none() && self.observed_calls.records.len() >= RECORD_LIMIT
+                            && self.recyclable_call_record().is_none())
+            }
         }
-        if !self.ensure_call_record(channel) {
-            return Err("Se alcanzó el límite de llamadas o consultas aún sin confirmar de esta sesión.".into());
-        }
-        let record = self.observed_calls.records.entry(channel.into()).or_default();
-        if record.requested && !explicit { return Ok(()); }
-        if explicit && record.queries.is_empty() && record.ambiguous_floor.is_some_and(|floor|floor<record.revision) {
-            return Err("Las respuestas de esta instancia no identifican su consulta. Se conservan los eventos más recientes; espera nuevos eventos de llamada o una sesión Gateway nueva, sin repetir la consulta.".into());
-        }
-        if record.queries.len()>=UNANSWERED_LIMIT {
-            return Err("Las consultas anteriores de esta llamada siguen sin respuesta. No se enviarán más hasta recibir sus eventos o abrir una sesión nueva.".into());
-        }
-        if explicit { record.requested = false; }
-        // Retain visible demand before cloning any connection/admitting work.
-        self.observed_calls.demand = Some((channel.into(),explicit));
-        self.poll_call_discovery();
-        Ok(())
+    }
+    pub(super) fn visible_call_discovery_confirmed(&self) -> bool {
+        let Some(channel) = self.visible_private_call_channel() else { return false; };
+        self.state.connection_phase == ConnectionPhase::Synchronized && !self.transport_suspended()
+            && !self.state.incoming_calls.iter().any(|call| call.channel_id == channel && call.observation_stale)
+            && (self.observed_calls.history.get(channel) == Some(&Discovery::Confirmed)
+                || self.observed_calls.records.get(channel).is_some_and(|record| record.confirmed))
     }
     pub(super) fn suspend_call_discovery(&mut self) {
         self.observed_calls.cancel.cancel();
         self.observed_calls.cancel = tokio_util::sync::CancellationToken::new();
-        for call in &mut self.state.incoming_calls { call.observation_stale = true; }
-        // Initial visible demand survives Connecting. An admitted operation is
-        // never rearmed by recovery; its record remains requested.
+        // RESUMED replays the same session. Its authoritative observations and
+        // request budget survive the interruption.
     }
     pub(super) fn fresh_call_discovery_transport(&mut self) {
-        // READY_CATALOG is emitted only for a fresh READY, never RESUMED.
-        // Old socket responses cannot belong to this new Gateway session.
-        self.observed_calls.cancel.cancel();
-        self.observed_calls.cancel=tokio_util::sync::CancellationToken::new();
-        self.observed_calls.flight=None;
+        // READY_CATALOG belongs only to READY. Old replies and admission
+        // history cannot carry over to the new Gateway session.
+        self.suspend_call_discovery();
+        self.observed_calls.flight = None;
+        self.observed_calls.history.clear();
+        self.observed_calls.records.retain(|channel, record| {
+            record.departed_locally && self.state.incoming_calls.iter().any(|call| call.channel_id == *channel)
+        });
         for record in self.observed_calls.records.values_mut() {
-            record.queries.clear();record.query_floor=None;record.ambiguous_floor=None;
+            record.confirmed = false;
+            record.queries.clear();
+            record.query_floor = None;
+            record.revision = 0;
         }
-        for call in &mut self.state.incoming_calls {call.observation_stale=true;}
-        // Keep seen/requested admission history and legitimate visible demand;
-        // a fresh transport does not drain or replay the old query backlog.
+        let channels = self.state.incoming_calls.iter().map(|call| call.channel_id.clone()).collect::<Vec<_>>();
+        for channel in channels { self.remove_incoming_invitation(&channel); }
+        for call in &mut self.state.incoming_calls {
+            call.observation_stale = true;
+            call.instance_id = 0;
+        }
+        self.decorate_dms();
+        self.publish();
     }
-    pub(super) fn poll_call_discovery(&mut self) {
-        if self.observed_calls.flight.as_ref().is_some_and(|flight| flight.written && Instant::now() >= flight.deadline) {
+    pub(super) fn advance_call_discovery(&mut self) {
+        if self.observed_calls.flight.as_ref().is_some_and(|flight|
+            flight.deadline.is_some_and(|deadline| Instant::now() >= deadline))
+        {
             let flight = self.observed_calls.flight.take().unwrap();
-            self.call_discovery_status(&flight.channel, false, true,
-                "Discord no confirmó la llamada. Puedes actualizarla explícitamente.");
+            self.finish_unconfirmed_call_read(&flight.channel);
         }
         if self.observed_calls.flight.is_some() || self.state.connection_phase != ConnectionPhase::Synchronized
-            || self.transport_suspended() {
+            || self.transport_suspended()
+        {
             return;
         }
-        let Some((channel,explicit)) = self.observed_calls.demand.clone() else { return; };
-        if channel != self.state.selected_channel_id || !self.state.selected_guild_id.is_empty() {
-            self.observed_calls.demand = None;
+        let Some(channel) = self.visible_private_call_channel() else { return; };
+        if self.voice_channel == channel || self.observed_calls.history.contains_key(channel)
+            || self.observed_calls.history.len() >= REQUEST_HISTORY_LIMIT
+            || self.observed_calls.records.get(channel).is_some_and(|record|
+                record.confirmed || record.queries.len() >= UNANSWERED_LIMIT)
+        {
             return;
         }
         let Some(gateway) = self.gateway.clone().filter(|gateway| gateway.is_ready()) else { return; };
-        if self.observed_calls.records.get(&channel).is_some_and(|record| record.requested) {
-            self.observed_calls.demand = None;
-            return;
-        }
-        self.observed_calls.demand = None;
-        if !explicit && self.observed_calls.requested.len()>=REQUEST_HISTORY_LIMIT {
-            self.call_discovery_status(&channel,false,true,"Se alcanzó el límite de consultas automáticas. Usa Actualizar llamada para una consulta explícita.");
-            return;
-        }
+        let channel = channel.to_owned();
+        if !self.ensure_call_record(&channel) { return; }
         self.observed_calls.sequence = self.observed_calls.sequence.wrapping_add(1).max(1);
         let token = self.observed_calls.sequence;
-        let record=self.observed_calls.records.entry(channel.clone()).or_default();
-        if record.queries.len()>=UNANSWERED_LIMIT {
-            self.call_discovery_status(&channel,false,true,"Las consultas anteriores siguen sin respuesta; no se repetirá la consulta.");
-            return;
-        }
-        record.requested = true;
-        if record.queries.is_empty() {record.query_floor=Some(record.revision);}
-        else {
-            let floor=record.query_floor.unwrap_or(record.revision);
-            record.ambiguous_floor=Some(record.ambiguous_floor.map_or(floor,|old|old.min(floor)));
-        }
+        let record = self.observed_calls.records.get_mut(&channel).unwrap();
+        record.query_floor.get_or_insert(record.revision);
         record.queries.push_back(token);
-        if self.observed_calls.requested.len()<REQUEST_HISTORY_LIMIT {self.observed_calls.requested.insert(channel.clone());}
-        self.observed_calls.flight = Some(Flight { channel: channel.clone(), token, event_seen: false,
-            written: false, deadline: Instant::now() + RESPONSE_WINDOW });
+        self.observed_calls.history.insert(channel.clone(), Discovery::Pending);
+        self.observed_calls.flight = Some(Flight { channel: channel.clone(), token, event_seen: false, deadline: None });
         let cancel = self.observed_calls.cancel.child_token();
         let mut done = UiAction::id("__call-discovered", &channel);
         done.extra = token.to_string();
-        self.call_discovery_status(&channel, true, false, "");
         self.launch(done, None, async move {
-            if cancel.is_cancelled() {return Ok(json!({"notSent":true,"error":"La sesión cambió antes de admitir la consulta."}));}
+            if cancel.is_cancelled() { return Ok(json!({"notSent":true})); }
             let result = tokio::select! { biased;
-                _=cancel.cancelled()=>Err((false,"La sesión cambió; actualiza la llamada cuando se sincronice.".to_owned())),
-                result=gateway.send(GatewayCommand::CallConnect { channel_id: channel })=>result.map_err(|error|
-                    (matches!(error.kind,notdiscord_core::api::ErrorKind::QueueFull),error.to_string())),
+                _ = cancel.cancelled() => return Ok(json!({})),
+                result = gateway.send(GatewayCommand::CallConnect { channel_id: channel }) => result,
             };
-            Ok(match result { Ok(())=>json!({"written":true}), Err((not_sent,error))=>json!({"notSent":not_sent,"error":error}) })
+            Ok(match result {
+                Ok(()) => json!({"written":true}),
+                Err(error) => json!({"notSent": matches!(error.kind, notdiscord_core::api::ErrorKind::QueueFull)}),
+            })
         });
     }
+    fn finish_unconfirmed_call_read(&mut self, channel: &str) {
+        if self.observed_calls.history.get(channel) == Some(&Discovery::Pending) {
+            self.observed_calls.history.insert(channel.into(), Discovery::Uncertain);
+            self.publish();
+        }
+    }
     pub(super) fn complete_call_discovery(&mut self, action: &UiAction, value: &Value) {
+        let token = action.extra.parse().ok();
         let Some(flight) = self.observed_calls.flight.as_mut().filter(|flight|
-            flight.channel == action.id && Some(flight.token) == action.extra.parse().ok()) else { return; };
-        let seen = flight.event_seen;
-        if seen || value["written"] != true {
-            if !seen && value["notSent"]==true {
-                if let Some(record)=self.observed_calls.records.get_mut(&action.id) {
-                    record.queries.retain(|token|Some(*token)!=action.extra.parse().ok());
-                    if record.queries.is_empty() {record.query_floor=None;}
-                }
+            flight.channel == action.id && Some(flight.token) == token) else { return; };
+        if flight.event_seen {
+            self.observed_calls.flight = None;
+        } else if value["notSent"] == true {
+            if let Some(record) = self.observed_calls.records.get_mut(&action.id) {
+                record.queries.retain(|query| Some(*query) != token);
+                if record.queries.is_empty() { record.query_floor = None; }
             }
             self.observed_calls.flight = None;
-            self.call_discovery_status(&action.id, false, !seen, if seen { "" } else { value["error"].as_str().unwrap_or("Consulta sin confirmar.") });
+            self.finish_unconfirmed_call_read(&action.id);
         } else {
-            flight.written = true;
-            flight.deadline = Instant::now() + RESPONSE_WINDOW;
+            // A transport error can leave a write with an unknown result. Keep
+            // its authority guard and wait the same window for a response.
+            flight.deadline = Some(Instant::now() + RESPONSE_WINDOW);
+            if value["written"] != true { self.finish_unconfirmed_call_read(&action.id); }
         }
     }
     /// Gateway events carry no query nonce. Retain service message identity so
@@ -474,69 +556,78 @@ impl Controller {
     pub(super) fn admit_call_event(&mut self, kind: &str, value: &Value) -> bool {
         let channel = s(value, "channel_id");
         if !parsing::valid_id(&channel) { return false; }
-        if !self.ensure_call_record(&channel) {return false;}
-        let record = self.observed_calls.records.entry(channel.clone()).or_default();
-        let message = s(value, "message_id");
-        if kind=="CALL_CREATE"&&!message.is_empty()&&!record.message.is_empty()&&newer_id(&message,&record.message)&&record.queries.is_empty() {
-            record.ambiguous_floor=None;
+        if !self.ensure_call_record(&channel) {
+            self.record_call_authority(&channel, false);
+            self.publish();
+            return false;
         }
-        // CALL_CONNECT has no nonce. A CREATE answering the query cannot
-        // overwrite later deltas of that same service call. A genuinely new
-        // message identity still starts a new instance.
-        let floor=record.query_floor.into_iter().chain(record.ambiguous_floor).min();
-        let superseded = kind == "CALL_CREATE" && floor.is_some_and(|revision|revision < record.revision)
-            && (message.is_empty() || message == record.message || !record.message.is_empty() && !newer_id(&message,&record.message));
-        if superseded {
-            let uncertain=record.ambiguous_floor.is_some()&&floor.is_some_and(|floor|record.live_revision<=floor);
-            let ambiguous=record.ambiguous_floor.is_some();
-            let mut stale_changed=false;
-            if uncertain {for call in self.state.incoming_calls.iter_mut().filter(|call|call.channel_id==channel&&!call.observation_stale) {
-                call.observation_stale=true;stale_changed=true;
-            }}
-            self.finish_call_query_event(&channel,false);
-            if stale_changed {self.publish();self.flush_snapshot(true);}
-            if ambiguous {
-                let pending=self.observed_calls.flight.as_ref().is_some_and(|flight|flight.channel==channel);
-                self.call_discovery_status(&channel,pending,true,"La respuesta no identifica su consulta. Se conservan los eventos más recientes hasta otra instancia o una sesión Gateway nueva.");
-            } else if self.state.incoming_calls.iter().any(|call|call.channel_id==channel&&(!call.roster_complete||call.observation_stale)) {
-                self.call_discovery_status(&channel,false,true,"Llegó información más reciente. Actualiza la llamada para completar sus participantes.");
+        let record = self.observed_calls.records.get_mut(&channel).unwrap();
+        let message = s(value, "message_id");
+        if !message.is_empty() && !parsing::valid_id(&message) {
+            if kind == "CALL_CREATE" {
+                self.finish_call_query_event(&channel, false);
+                self.finish_unconfirmed_call_read(&channel);
             }
             return false;
         }
+        let superseded = kind == "CALL_CREATE" && record.query_floor.is_some_and(|floor| floor < record.revision)
+            && (message.is_empty() || message == record.message || !record.message.is_empty() && !newer_id(&message, &record.message));
+        if superseded {
+            self.finish_call_query_event(&channel, false);
+            self.finish_unconfirmed_call_read(&channel);
+            return false;
+        }
         if kind != "CALL_DELETE" && record.deleted {
-            if kind != "CALL_CREATE" || !parsing::valid_id(&message)
-                || !record.message.is_empty() && !newer_id(&message, &record.message) { return false; }
+            if kind != "CALL_CREATE" || (!record.message.is_empty() && !newer_id(&message, &record.message))
+                || message.is_empty()
+            {
+                return false;
+            }
             record.deleted = false;
             record.departed_locally = false;
         }
         if !message.is_empty() && !record.message.is_empty() && message != record.message
-            && !newer_id(&message, &record.message) { return false; }
+            && !newer_id(&message, &record.message)
+        {
+            return false;
+        }
         if !message.is_empty() {
             if message != record.message { record.departed_locally = false; }
             record.message = message;
         }
         record.revision = record.revision.wrapping_add(1);
-        if kind!="CALL_CREATE" {record.live_revision=record.revision;}
         if kind == "CALL_DELETE" { record.deleted = true; }
-        if matches!(kind,"CALL_CREATE"|"CALL_DELETE") {self.finish_call_query_event(&channel,kind=="CALL_DELETE");}
+        if matches!(kind, "CALL_CREATE" | "CALL_DELETE") { self.finish_call_query_event(&channel, kind == "CALL_DELETE"); }
         true
     }
-    fn finish_call_query_event(&mut self, channel:&str, ended:bool) {
-        let token=self.observed_calls.records.get_mut(channel).and_then(|record| {
-            let token=record.queries.pop_front();
-            if ended {record.queries.clear();}
-            if record.queries.is_empty() {record.query_floor=None;}
-            token
-        });
-        if let Some(flight) = self.observed_calls.flight.as_mut().filter(|flight|flight.channel == channel&&(ended||Some(flight.token)==token)) {
-            flight.event_seen = true;
-            if flight.written { self.observed_calls.flight = None; }
-            self.call_discovery_status(channel, false, false, "");
+    pub(super) fn record_call_authority(&mut self, channel: &str, confirmed: bool) {
+        if let Some(record) = self.observed_calls.records.get_mut(channel) {
+            record.confirmed = confirmed;
+        }
+        let history = &mut self.observed_calls.history;
+        if confirmed && (history.contains_key(channel) || history.len() < REQUEST_HISTORY_LIMIT) {
+            history.insert(channel.into(), Discovery::Confirmed);
+        } else if !confirmed && history.contains_key(channel) {
+            history.insert(channel.into(), Discovery::Uncertain);
         }
     }
-    pub(super) fn observed_call_roster_delta(&mut self, channel:&str) {
-        if let Some(record)=self.observed_calls.records.get_mut(channel) {
-            record.revision=record.revision.wrapping_add(1);record.live_revision=record.revision;
+    fn finish_call_query_event(&mut self, channel: &str, ended: bool) {
+        let token = self.observed_calls.records.get_mut(channel).and_then(|record| {
+            let token = record.queries.pop_front();
+            if ended { record.queries.clear(); }
+            if record.queries.is_empty() { record.query_floor = None; }
+            token
+        });
+        if let Some(flight) = self.observed_calls.flight.as_mut().filter(|flight|
+            flight.channel == channel && (ended || Some(flight.token) == token))
+        {
+            flight.event_seen = true;
+            if flight.deadline.is_some() { self.observed_calls.flight = None; }
+        }
+    }
+    pub(super) fn observed_call_roster_delta(&mut self, channel: &str) {
+        if let Some(record) = self.observed_calls.records.get_mut(channel) {
+            record.revision = record.revision.wrapping_add(1);
         }
     }
     pub(super) fn local_call_departure(&mut self, channel: &str) {

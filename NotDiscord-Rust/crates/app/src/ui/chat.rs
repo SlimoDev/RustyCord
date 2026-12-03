@@ -1155,6 +1155,7 @@ impl NotDiscordUi {
             .map(|p| p.id.as_str())
             .unwrap_or("");
         let pinned = m.message_type == 6;
+        let live = history_live_call(m, state);
         let (description, detail, negative) = if pinned {
             (
                 "fijó un mensaje en este canal.".into(),
@@ -1162,7 +1163,19 @@ impl NotDiscordUi {
                 false,
             )
         } else if m.message_type == 3 {
-            call_record_description(m, me)
+            let active = if live.is_some() {
+                Some(true)
+            } else if m.call_ended_at.is_none() && state.call_discovery_confirmed
+                && m.channel_id == state.selected_channel_id
+                && !state.incoming_calls.iter().any(|call| {
+                    call.channel_id == m.channel_id && call.message_id.is_empty() && call.is_active()
+                })
+            {
+                Some(false)
+            } else {
+                None
+            };
+            call_record_description(m, me, active)
         } else {
             (
                 system_record_description(m),
@@ -1292,6 +1305,21 @@ impl NotDiscordUi {
                                                         self.theme.muted
                                                     }),
                                             );
+                                            if let Some(call) = live.filter(|call| {
+                                                call.instance_id != 0
+                                                    && state.signed_in
+                                                    && state.selected_channel_id == call.channel_id
+                                                    && !(state.call_channel_id == call.channel_id
+                                                        && (state.voice_connected || state.voice_connecting))
+                                            }) {
+                                                let enabled = !voice::incoming_action_pending(ui.ctx(), &call.channel_id);
+                                                if ui.add_enabled(enabled, egui::Link::new("Unirse"))
+                                                    .on_hover_text("Unirse a esta llamada")
+                                                    .clicked()
+                                                {
+                                                    self.dispatch_incoming_action(call, "join-call");
+                                                }
+                                            }
                                         }
                                         ui.label(
                                             RichText::new(local_time(&m.timestamp))
@@ -3500,38 +3528,40 @@ fn pin_action_button(
     }
     response
 }
-fn call_record_description(message: &ChatMessage, me: &str) -> (String, String, bool) {
+// A conversation can contain many calls. Never offer to join the current one
+// from an older record, a forwarded copy or a stale transport observation.
+fn history_live_call<'a>(message: &ChatMessage, state: &'a AppSnapshot) -> Option<&'a IncomingCall> {
+    if message.message_type != 3 || message.deleted || message.forwarded
+        || message.call_ended_at.is_some() || message.id.is_empty() || message.channel_id.is_empty()
+        || state.connection_phase.suspended()
+    {
+        return None;
+    }
+    state.incoming_calls.iter().find(|call| {
+        call.channel_id == message.channel_id && call.message_id == message.id && call.is_joinable()
+    })
+}
+
+fn call_record_description(message: &ChatMessage, me: &str, active: Option<bool>) -> (String, String, bool) {
     let outgoing = !me.is_empty() && message.author.id == me;
     let direction = if outgoing {
         "Llamada saliente"
     } else {
         "Llamada entrante"
     };
-    let rejected = matches!(message.call_outcome.as_str(), "declined" | "rejected");
-    let missed = message.call_outcome == "missed"
-        || (!outgoing
-            && !me.is_empty()
-            && message.call_ended_at.is_some()
-            && (message.call_participants_known || !message.call_participant_ids.is_empty())
-            && !message.call_participant_ids.iter().any(|id| id == me));
-    if rejected {
-        return (
-            "· Llamada rechazada".into(),
-            format!("{direction} · Rechazada"),
-            true,
-        );
-    }
-    if missed {
-        return (
-            "· Llamada perdida".into(),
-            format!("{direction} · Sin respuesta"),
-            true,
-        );
-    }
+    // As in Discord's system message, participation determines the icon.
+    // Require evidence of completion before inferring a missed call offline.
+    let inactive = message.call_ended_at.is_some() || active == Some(false);
+    let missed = inactive && !me.is_empty()
+        && message.call_participants_known
+        && !message.call_participant_ids.iter().any(|id| id == me);
     let Some(end) = message.call_ended_at else {
+        if missed {
+            return ("· Llamada perdida".into(), format!("{direction} · Sin respuesta"), true);
+        }
         return (
             "inició una llamada.".into(),
-            format!("{direction} · En curso"),
+            if active == Some(true) { format!("{direction} · En curso") } else { direction.into() },
             false,
         );
     };
@@ -3540,9 +3570,9 @@ fn call_record_description(message: &ChatMessage, me: &str) -> (String, String, 
         .num_seconds();
     if seconds < 0 {
         return (
-            "· Llamada finalizada".into(),
+            if missed { "· Llamada perdida" } else { "· Llamada finalizada" }.into(),
             format!("{direction} · Duración no disponible"),
-            false,
+            missed,
         );
     }
     let duration = if seconds < 60 {
@@ -3556,15 +3586,20 @@ fn call_record_description(message: &ChatMessage, me: &str) -> (String, String, 
     } else {
         format!("{} h {} min", seconds / 3600, seconds / 60 % 60)
     };
+    let outcome = if missed { "Perdida" } else { "Finalizada" };
     (
-        format!("inició una llamada que duró {duration}."),
+        if missed {
+            format!("· Llamada perdida que duró {duration}.")
+        } else {
+            format!("inició una llamada que duró {duration}.")
+        },
         format!(
-            "{direction} · Finalizada · {}:{:02}:{:02}",
+            "{direction} · {outcome} · {}:{:02}:{:02}",
             seconds / 3600,
             seconds / 60 % 60,
             seconds % 60
         ),
-        false,
+        missed,
     )
 }
 fn reply_preview(
@@ -5778,39 +5813,81 @@ mod tests {
         message.message_type = 3;
         message.call_started_at = Some(message.timestamp);
         message.call_ended_at = Some(message.timestamp + chrono::Duration::seconds(17));
-        let (text, detail, negative) = call_record_description(&message, "100");
+        let (text, detail, negative) = call_record_description(&message, "100", None);
         assert!(text.contains("unos segundos"));
         assert!(detail.contains("saliente"));
         assert!(!negative);
         assert!(!text.contains("minuto"));
         // No participant data cannot prove a missed or rejected call.
-        assert!(!call_record_description(&message, "other").2);
+        assert!(!call_record_description(&message, "200", None).2);
         message.call_participants_known = true;
-        assert!(
-            call_record_description(&message, "other")
-                .0
-                .contains("perdida")
-        );
-        message.call_outcome = "rejected".into();
-        assert!(
-            call_record_description(&message, "other")
-                .0
-                .contains("rechazada")
-        );
-        message.call_outcome.clear();
+        message.call_participant_ids = vec!["100".into()];
+        let (text, detail, missed) = call_record_description(&message, "200", None);
+        assert!(missed && text.contains("perdida") && text.contains("unos segundos"));
+        assert!(detail.contains("0:00:17"));
+        assert!(!call_record_description(&message, "", None).2);
+        message.call_ended_at = None;
+        assert!(call_record_description(&message, "200", Some(false)).2);
+        assert!(!call_record_description(&message, "200", Some(true)).2);
+        assert!(!call_record_description(&message, "200", None).2);
         message.call_ended_at = Some(message.timestamp + chrono::Duration::seconds(60));
         assert!(
-            call_record_description(&message, "100")
+            call_record_description(&message, "100", None)
                 .0
                 .contains("1 minuto.")
         );
         message.call_ended_at = Some(message.timestamp - chrono::Duration::seconds(1));
         assert!(
-            call_record_description(&message, "100")
+            call_record_description(&message, "100", None)
                 .1
                 .contains("no disponible")
         );
     }
+    #[test]
+    fn history_join_belongs_to_the_live_message_and_never_starts_another_call() {
+        let (mut app, ctx, mut commands) = ui_harness();
+        let (mut message, mut state) = message_fixture();
+        message.message_type = 3;
+        state.connection_phase = ConnectionPhase::Synchronized;
+        state.incoming_calls.push(IncomingCall {
+            channel_id: message.channel_id.clone(),
+            message_id: "301".into(),
+            instance_id: 17,
+            participants: vec![message.author.clone()],
+            ..Default::default()
+        });
+        let frame = message_frame(&mut app, &ctx, &message, &state, vec![]);
+        assert!(maybe_painted_text(&frame, "Unirse").is_none());
+        state.incoming_calls[0].message_id = message.id.clone();
+        state.incoming_calls[0].observation_stale = true;
+        assert!(history_live_call(&message, &state).is_none());
+        state.incoming_calls[0].observation_stale = false;
+        state.call_channel_id = message.channel_id.clone();
+        state.voice_connected = true;
+        let frame = message_frame(&mut app, &ctx, &message, &state, vec![]);
+        assert!(maybe_painted_text(&frame, "Unirse").is_none());
+        state.voice_connected = false;
+        message_frame(&mut app, &ctx, &message, &state, vec![]);
+        let frame = message_frame(&mut app, &ctx, &message, &state, vec![]);
+        // Wrapped inline text includes empty space before the first glyph.
+        let at = frame.shapes.iter().find_map(|shape| match &shape.shape {
+            egui::Shape::Text(text) if text.galley.job.text == "Unirse" => {
+                Some(text.galley.mesh_bounds.translate(text.pos.to_vec2()).center())
+            }
+            _ => None,
+        }).expect("join link in current call record");
+        for down in [true, false, true, false] {
+            message_frame(&mut app, &ctx, &message, &state, pointer(at, down, egui::PointerButton::Primary));
+        }
+        let action = commands.try_recv().unwrap();
+        assert_eq!(action.kind, "join-call");
+        assert_eq!(action.id, message.channel_id);
+        assert_eq!(serde_json::from_str::<Value>(&action.extra).unwrap()["instanceId"], 17);
+        assert!(commands.try_recv().is_err());
+        message.call_ended_at = Some(message.timestamp);
+        assert!(history_live_call(&message, &state).is_none());
+    }
+
     #[test]
     fn real_mentions_are_blue_and_clickable_but_plain_at_text_is_not() {
         let (mut app, ctx, mut commands) = ui_harness();

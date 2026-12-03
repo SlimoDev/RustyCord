@@ -879,37 +879,27 @@ pub fn reactions(value: &Value) -> Vec<MessageReaction> {
         .collect()
 }
 fn call_metadata(mut m: ChatMessage, call: &Value) -> ChatMessage {
-    // Only explicit remote outcomes can distinguish a rejected call from one
-    // the recipient simply did not answer. Participants alone cannot do that.
-    if let Some(outcome) = call.get("status").and_then(Value::as_str).filter(|value| {
-        matches!(
-            *value,
-            "declined" | "rejected" | "missed" | "answered" | "ended"
-        )
-    }) {
-        m.call_outcome = outcome.into();
+    // Discord's chat record carries participation and duration. Media state
+    // and ringing belong to the live call, never to a historical message.
+    // A delayed partial update must not reopen an already finished record.
+    if let Some(end) = call["ended_timestamp"].as_str().and_then(timestamp) {
+        m.call_ended_at = Some(end);
     }
-    if call.get("ended_timestamp").is_some() {
-        m.call_ended_at = timestamp(&s(call, "ended_timestamp"))
-    }
-    if call.get("participants").is_some() {
-        m.call_participants_known = true;
-        m.call_participant_ids = items(&call["participants"])
-            .iter()
+    if let Some(participants) = call["participants"].as_array() {
+        const LIMIT: usize = 100;
+        let ids: Vec<_> = participants.iter().take(LIMIT)
             .filter_map(Value::as_str)
-            .take(100)
+            .filter(|id| valid_id(id))
             .map(String::from)
-            .collect()
+            .collect();
+        m.call_participants_known = ids.len() == participants.len();
+        m.call_participant_ids = ids;
     }
     let started = m.call_started_at.unwrap_or(m.timestamp);
     m.call_started_at = Some(started);
     m.message_type = 3;
     m.content = if m.call_ended_at.is_some() {
-        if m.call_participant_ids.is_empty() {
-            "Llamada finalizada sin participantes"
-        } else {
-            "Llamada finalizada"
-        }
+        "Llamada finalizada"
     } else {
         "Llamada iniciada"
     }
@@ -1104,7 +1094,7 @@ pub fn update_message(previous: &ChatMessage, value: &Value) -> ChatMessage {
             }
         }
     }
-    if value.get("call").is_some() {
+    if m.message_type == 3 && (value.get("call").is_some() || value.get("content").is_some()) {
         m = call_metadata(m, &value["call"])
     }
     m
@@ -1438,6 +1428,33 @@ mod tests {
         );
         assert!(m.content.ends_with("1:02:03"))
     }
+    #[test]
+    fn history_keeps_participation_and_duration_independent_of_live_media() {
+        let started = message(&json!({"type":3,"timestamp":"2026-10-20T10:00:00Z",
+            "call":{"participants":["1","2"]}}));
+        let ended = update_message(&started, &json!({"call":{"ended_timestamp":"2026-10-20T10:01:00Z"}}));
+        let late = update_message(&ended, &json!({"content":"","call":{"ended_timestamp":null,
+            "self_video":true,"self_stream":true,"status":"rejected","participants":null}}));
+        assert_eq!(late.content, "Llamada finalizada · 1:00");
+        assert!(late.call_participants_known);
+        assert_eq!(late.call_participant_ids, ["1", "2"]);
+        assert_eq!(late.call_ended_at, ended.call_ended_at);
+        let ordinary = message(&json!({"type":0,"content":"hola"}));
+        assert_eq!(update_message(&ordinary, &json!({"call":null})).content, "hola");
+    }
+
+    #[test]
+    fn partial_or_malformed_call_rosters_do_not_prove_absence() {
+        let big: Vec<_> = (1..=101).map(|id| id.to_string()).collect();
+        for roster in [json!(null), json!("invalid"), json!(["1",null]), json!(["1","bad"]), json!(big)] {
+            let parsed = message(&json!({"type":3, "call":{"participants":roster}}));
+            assert!(!parsed.call_participants_known);
+            assert!(parsed.call_participant_ids.len() <= 100);
+        }
+        let empty = message(&json!({"type":3,"call":{"participants":[]}}));
+        assert!(empty.call_participants_known);
+    }
+
     #[test]
     fn own_burst_flags_preserved() {
         let r = reactions(&json!([{"emoji":{"name":"😀"},"count":2,"me":false,"me_burst":true}]));

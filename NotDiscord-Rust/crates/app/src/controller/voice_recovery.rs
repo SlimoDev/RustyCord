@@ -353,11 +353,11 @@ mod tests {
     }
     #[tokio::test(start_paused = true)]
     async fn plan_dic02_long_running_control_and_heartbeat_timeout_keep_one_attempt() {
-        for elapsed in [14 * 60 + 50, 16 * 60] {
-            for source in ["none", "camera", "screen"] {
+        for elapsed in [14 * 60 + 50, 15 * 60, 16 * 60, 45 * 60, 60 * 60] {
+            for (camera, screen) in [(false, false), (true, false), (false, true), (true, true)] {
                 let (mut c, calls, mut wire, owner) = fixture();
-                c.state.camera_enabled = source == "camera";
-                c.state.screen_sharing = source == "screen";
+                c.state.camera_enabled = camera;
+                c.state.screen_sharing = screen;
                 if c.state.camera_enabled { c.voice_lifecycle.selected_camera = "synthetic-camera".into(); }
                 if c.state.screen_sharing { c.voice_lifecycle.selected_share = Some(UiAction::id("start-share", "synthetic-screen")); }
                 let started = c.state.call_started_at;
@@ -365,8 +365,8 @@ mod tests {
                 pump(&mut c).await;
                 assert!(c.state.voice_connected && c.state.voice_encryption_ready);
                 assert_eq!(c.state.call_started_at, started);
-                assert_eq!(c.state.camera_enabled, source == "camera");
-                assert_eq!(c.state.screen_sharing, source == "screen");
+                assert_eq!(c.state.camera_enabled, camera);
+                assert_eq!(c.state.screen_sharing, screen);
                 assert!(calls.lock().unwrap().is_empty() && wire.try_recv().is_err());
 
                 let mut lost = interrupted();

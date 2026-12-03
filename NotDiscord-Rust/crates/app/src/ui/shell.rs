@@ -1440,11 +1440,17 @@ impl NotDiscordUi {
                         else if call_busy { "Detén la prueba del micrófono para conectar" }
                         else if state.voice_connected || state.voice_connecting { "Cambiar a este canal de voz" } else { "Conectar a voz" };
                     let call_allowed = active && state.voice_available && !mic_test_blocks_calls(ui.ctx()) && (!guild_voice || !in_selected_call);
+                    let uncertain = !guild_voice && state.call_discovery_uncertain;
+                    let label = if guild_voice { label } else if uncertain {
+                        "Iniciar llamada de voz. Estado de llamada sin confirmar"
+                    } else { "Iniciar llamada de voz" };
                     let call = ui.add_enabled_ui(call_allowed, |ui| {
                         icon_button(ui, Icon::Phone, size, false, false)
-                    }).inner.on_hover_text(if guild_voice { label } else { "Iniciar llamada de voz" });
-                    call.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true,
-                        if guild_voice { label } else { "Iniciar llamada de voz" }));
+                    }).inner.on_hover_text(label).on_disabled_hover_text(label);
+                    if uncertain {
+                        ui.painter().circle_filled(call.rect.right_top() + egui::vec2(-4., 4.), 2.5, self.theme.muted);
+                    }
+                    call.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, call_allowed, label));
                     if call.clicked() && call_allowed {
                         self.send("voice", "", "", "", &state.selected_channel_id);
                     }
@@ -2050,7 +2056,7 @@ impl NotDiscordUi {
                             if leave.clicked() { self.simple("disconnect-voice"); }
                             ui.advance_cursor_after_rect(rect.union(button));
                             let enabled = state.voice_rejoin == VoiceRejoinState::Ready;
-                            let retry = ui.add_enabled(enabled, egui::Button::new("Volver a la llamada"));
+                            let retry = ui.add_enabled(enabled, egui::Button::new("Reconectar voz"));
                             let detail = if state.voice_error.is_empty() { status } else { state.voice_error.as_str() };
                             let retry = if enabled { retry.on_hover_text(detail) } else { retry.on_disabled_hover_text(detail) };
                             if retry.clicked() {
@@ -2062,9 +2068,26 @@ impl NotDiscordUi {
                             let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(),44.), egui::Sense::hover());
                             let text = egui::Rect::from_min_max(rect.min, rect.max - egui::vec2(32., 0.));
                             let status = if !state.call_status_label.is_empty(){state.call_status_label.as_str()} else if state.voice_connected { "Voz conectada" } else { "Conectando a voz…" };
-                            fitted_text(ui, egui::Rect::from_min_size(text.min, egui::vec2(text.width(), 20.)), status, 12., if state.voice_connected {Color32::from_rgb(35,165,90)} else {self.theme.accent});
+                            // Keep the existing footer height: a third row would clip
+                            // the microphone/settings controls on short windows.
+                            let mut line = egui::Rect::from_min_size(text.min, egui::vec2(text.width(), 20.));
+                            if !state.call_channel_id.is_empty()
+                                && (state.view != "chat" || !super::voice::call_panel_visible(state))
+                            {
+                                let mut link = line;
+                                link.min.x = link.max.x - 124.;
+                                line.max.x = link.min.x - 8.;
+                                if ui.put(link, egui::Link::new(egui::RichText::new("Volver a la llamada").size(12.)))
+                                    .on_hover_text("Mostrar la llamada actual").clicked()
+                                {
+                                    self.send("return-active-call", &state.call_channel_id, "",
+                                        state.call_instance_id.to_string(), &state.notification_generation.to_string());
+                                }
+                            }
+                            fitted_text(ui, line, status, 12., if state.voice_connected {Color32::from_rgb(35,165,90)} else {self.theme.accent});
                             let destination=state.guilds.iter().find(|guild|guild.id==state.call_guild_id).map(|guild|format!("{} / {}",guild.name,state.call_channel_name)).unwrap_or_else(||state.call_channel_name.clone());
-                            let detail = format!("{} · {} participante(s)",destination,state.call_participants.len());
+                            let count = state.call_participants.len();
+                            let detail = format!("{destination} · {count} {}", if count == 1 { "participante" } else { "participantes" });
                             fitted_text(ui, egui::Rect::from_min_max(text.min + egui::vec2(0., 22.), text.max), &detail, 12., self.theme.muted);
                             let button = egui::Rect::from_center_size(egui::pos2(rect.right() - 13., rect.top() + 13.), egui::vec2(26., 26.));
                             let leave = ui.scope_builder(egui::UiBuilder::new().max_rect(button), |ui| icon_button(ui, Icon::Phone, 26., false, true)).inner.on_hover_text("Salir de la llamada");
@@ -3284,7 +3307,7 @@ mod shell_tests {
                     egui::Shape::LineSegment{points,..}if (points[0].y-points[1].y).abs()<0.1
                         && (points[1].x-points[0].x).abs()>80. && footer.contains(points[0]) && footer.contains(points[1])=>lines.push(points[0].y),
                     egui::Shape::Vec(shapes)=>for shape in shapes{horizontal_lines(shape,footer,lines)},_=>{}}}
-                let detail=output.shapes.iter().find_map(|shape|painted_text(&shape.shape,"Fixture voice · 0 participante(s)")).unwrap();
+                let detail=output.shapes.iter().find_map(|shape|painted_text(&shape.shape,"Fixture voice · 0 participantes")).unwrap();
                 let name=output.shapes.iter().find_map(|shape|painted_text(&shape.shape,"Yo")).unwrap();
                 let mut separators=Vec::new();for shape in &output.shapes{horizontal_lines(&shape.shape,footer,&mut separators);}
                 assert!(name.top()>=detail.bottom()+2.,"Account name must remain below the voice detail: {name:?} vs {detail:?}");
@@ -4103,13 +4126,13 @@ mod shell_tests {
         let output=draw(&mut app,&state,700.);assert!(text(&output,"Jugando a Fixture game").is_none());
         assert!(app.nav_heights["20"].1+10.<expanded);assert!(text(&output,"Below voice").unwrap().y+10.<below);
         for _ in 0..3{draw(&mut app,&state,350.);}
-        let compact=draw(&mut app,&state,350.);assert!(text(&compact,"Fixture guild / Voice · 1 participante(s)").is_some());
+        let compact=draw(&mut app,&state,350.);assert!(text(&compact,"Fixture guild / Voice · 1 participante").is_some());
         let footer=ctx.data(|data|data.get_temp::<egui::Rect>(egui::Id::new("left-footer-rect"))).unwrap();
         for key in ["rail-reserved-rect","navigation-reserved-rect"]{let reserved=ctx.data(|data|data.get_temp::<egui::Rect>(egui::Id::new(key))).unwrap();assert!(reserved.bottom()<=footer.top()+1.);}
         assert!(footer.top()>=0.&&footer.bottom()<=351.);
         state.voice_connected=false;state.call_participants.clear();state.guild_voice_members.clear();
         for _ in 0..3{draw(&mut app,&state,700.);}
-        let closed=draw(&mut app,&state,700.);assert!(text(&closed,"Fixture guild / Voice · 0 participante(s)").is_none());
+        let closed=draw(&mut app,&state,700.);assert!(text(&closed,"Fixture guild / Voice · 0 participantes").is_none());
         assert!(commands.try_recv().is_err(),"Rendering live voice/activity updates must not emit call or sound actions");
     }
 }

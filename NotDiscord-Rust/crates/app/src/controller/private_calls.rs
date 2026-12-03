@@ -391,6 +391,10 @@ impl Controller {
     pub(in crate::controller) fn incoming_service_ring(&self,channel:&str)->Option<bool> {
         self.voice_lifecycle.private_calls.incoming.get(channel).map(|incoming|incoming.service_ringing)
     }
+    pub(super) fn accepted_live_invitation(&self, channel: &str, instance: u64) -> bool {
+        self.voice_lifecycle.private_calls.incoming.get(channel).is_some_and(|incoming|
+            incoming.instance == instance && incoming.service_ringing && incoming.ended == Some(EndReason::Accepted))
+    }
     pub(in crate::controller) fn track_incoming_invitation(&mut self,channel:&str,instance:u64,service_ringing:bool,fresh:bool)->bool {
         let calls=&mut self.voice_lifecycle.private_calls;
         if fresh||!calls.incoming.contains_key(channel) {

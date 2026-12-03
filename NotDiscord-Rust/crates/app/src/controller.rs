@@ -452,6 +452,7 @@ impl Controller {
                 || done.action.extra.parse::<u64>().unwrap_or(0) == self.sidebar_epoch)
     }
     async fn complete_failed(&mut self, action: &UiAction) {
+        if action.kind == "__call-discovered" { self.complete_call_discovery(action, &Value::Null); }
         if action.kind=="__presence-reconciled"{let _=self.finish_presence_reconcile(action,None);}
         self.gif_failed(action);
         self.game_catalog_failed(action);
@@ -559,6 +560,8 @@ impl Controller {
             let mut snapshot=self.state.clone();
             presence::project_self(&mut snapshot);
             snapshot.upload_limit=self.upload_limit();
+            snapshot.call_discovery_uncertain = self.visible_call_discovery_uncertain();
+            snapshot.call_discovery_confirmed = self.visible_call_discovery_confirmed();
             *slot = Some(snapshot);
             self.snapshot_dirty.store(false, Ordering::Relaxed);
             *self.snapshot_at.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
@@ -634,6 +637,7 @@ impl Controller {
         self.publish();
     }
     fn completion_error(&mut self, action: &UiAction, error: String) {
+        if action.kind == "__call-discovered" { return; }
         if action.kind=="__mutation" {self.edit_result(action,&error);}
         if action.kind=="__group-member-removed" {self.finish_group_member_removal(action);}
         if action.kind=="__private-ring" {self.private_ring_failed(action);}
@@ -1302,9 +1306,6 @@ impl Controller {
                 .unwrap_or_default()
         };
         self.state.can_pin_messages = nav.as_ref().is_some_and(|n| n.can_pin) || is_dm;
-        if is_dm {
-            if let Err(error)=self.demand_private_call(id,false) {self.status(&error);}
-        }
         self.state.has_older_messages = true;
         if !self.state.channel_access.can_view || !self.state.channel_access.can_read_history {
             self.state.messages.clear();
@@ -1494,15 +1495,27 @@ impl Controller {
         .to_owned();
         match action.kind.as_str() {
             "status" | "presence-check" => return self.presence_action(action),
-            "call-refresh" => {
-                if !self.current_navigation_action(&action) { return Ok(()); }
-                if action.channel_id != self.state.selected_channel_id { return Ok(()); }
-                self.demand_private_call(&action.channel_id, true)?;
-                return Ok(());
-            }
             "dismiss-voice-error" => {
                 self.state.voice_error.clear();
                 self.publish();
+                return Ok(());
+            }
+            "return-active-call" => {
+                if action.extra.parse::<u64>().ok() == Some(self.voice_attempt)
+                    && action.channel_id.parse::<u64>().ok() == Some(self.generation)
+                    && action.id == self.voice_channel
+                    && (self.state.voice_connected || self.state.voice_connecting)
+                {
+                    let channel = if self.voice_guild.is_empty() {
+                        self.voice_channel.clone()
+                    } else if self.voice_guild == self.state.selected_guild_id {
+                        self.state.selected_channel_id.clone()
+                    } else {
+                        self.select_guild(&self.voice_guild.clone())?;
+                        return Ok(());
+                    };
+                    if !channel.is_empty() { self.select_channel(&channel)?; }
+                }
                 return Ok(());
             }
             "notification-open" => {
@@ -2428,7 +2441,7 @@ impl Controller {
         self.tick_connection();
         if let Err(error)=self.tick_voice_recovery().await {self.status(&error);}
         if let Err(error)=self.tick_screen_recovery().await {self.status(&error);}
-        self.poll_call_discovery();
+        self.advance_call_discovery();
         self.tick_game_activity().await;
         self.expire_outgoing_ring();
         self.expire_private_calls_at(Instant::now()).await;

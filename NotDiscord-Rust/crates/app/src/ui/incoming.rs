@@ -435,7 +435,8 @@ pub(super) struct IncomingPopup {
 }
 impl IncomingPopup {
     pub(super) fn audible_call<'a>(&self, state: &'a AppSnapshot) -> Option<&'a IncomingCall> {
-        state.incoming_calls.iter().find(|call| call.ringing && !muted(state, call)
+        state.incoming_calls.iter().find(|call| call.ringing && call.is_joinable()
+            && !state.connection_phase.suspended() && !muted(state, call)
             && !self.suppressed.contains(&RingKey::of(call))
             && self.pending(&RingKey::of(call)).is_none()
             && !(state.call_channel_id == call.channel_id && (state.voice_connecting || state.voice_connected)))
@@ -503,7 +504,7 @@ impl NotDiscordUi {
         let calls: Vec<_> = state
             .incoming_calls
             .iter()
-            .filter(|call| call.ringing && !call.channel_id.is_empty())
+            .filter(|call| call.ringing && call.is_joinable() && !call.channel_id.is_empty())
             .take(32)
             .collect();
         let live: HashSet<_> = calls.iter().map(|call| RingKey::of(call)).collect();
@@ -637,7 +638,7 @@ impl NotDiscordUi {
                         ),
                         |ui| self.incoming_popup_body(ui, &call),
                     );
-                    choice = self.incoming_popup_actions(ui, pending).or(choice);
+                    choice = self.incoming_popup_actions(ui, pending, !state.connection_phase.suspended()).or(choice);
                 });
                 if !open {
                     choice.get_or_insert(Choice::Ignore);
@@ -648,7 +649,7 @@ impl NotDiscordUi {
                     .show(popup_ctx, |ui| {
                         // Native viewports may perform another egui layout
                         // pass. Never erase a click detected by an earlier pass.
-                        choice = self.incoming_popup_actions(ui, pending).or(choice);
+                        choice = self.incoming_popup_actions(ui, pending, !state.connection_phase.suspended()).or(choice);
                     });
                 egui::CentralPanel::default()
                     .frame(egui::Frame::new().fill(self.theme.panel).inner_margin(16.))
@@ -733,6 +734,7 @@ impl NotDiscordUi {
         &mut self,
         ui: &mut egui::Ui,
         pending: Option<Choice>,
+        online: bool,
     ) -> Option<Choice> {
         if let Some(choice) = pending {
             ui.small(if choice == Choice::Accept {
@@ -750,7 +752,7 @@ impl NotDiscordUi {
                     button = button.fill(self.theme.accent_surface);
                 }
                 let response =
-                    ui.add_enabled(pending.is_none() || choice == Choice::Ignore, button);
+                    ui.add_enabled((pending.is_none() && online) || choice == Choice::Ignore, button);
                 #[cfg(test)]
                 {
                     let viewport = ui.ctx().viewport_id();

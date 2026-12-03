@@ -342,7 +342,7 @@ pub struct ChatMessage {
     pub message_type: i32,
     pub call_started_at: Option<Timestamp>,
     pub call_ended_at: Option<Timestamp>,
-    pub call_outcome: String,
+    /// True only for a complete roster. Absence from a partial roster proves nothing.
     pub call_participants_known: bool,
     #[serde(deserialize_with = "null_default")]
     pub call_participant_ids: Vec<String>,
@@ -498,6 +498,9 @@ impl IncomingCall {
     pub fn is_active(&self) -> bool {
         self.ringing || !self.participants.is_empty() || !self.call_participants.is_empty()
             || !self.roster_complete
+    }
+    pub fn is_joinable(&self) -> bool {
+        !self.observation_stale && (self.ringing || !self.participants.is_empty() || !self.call_participants.is_empty())
     }
 }
 
@@ -690,6 +693,8 @@ pub struct AppSnapshot {
     pub user_presences: HashMap<String, UserPresence>,
     pub presence_version: u64,
     pub incoming_calls: Vec<IncomingCall>,
+    pub call_discovery_uncertain: bool,
+    pub call_discovery_confirmed: bool,
     pub channel_access: ChannelAccess,
     pub guild_members: SharedList<ChannelMember>,
     pub guild_roles: Vec<GuildRole>,

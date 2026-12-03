@@ -674,7 +674,8 @@ impl Controller {
             ));
         }
         let call = self.state.incoming_calls.iter().find(|call| {
-            join_only && call.is_active() && call.channel_id == id && matches!(call.kind.as_str(), "dm" | "group")
+            join_only && call.channel_id == id && matches!(call.kind.as_str(), "dm" | "group")
+                && (call.is_active() || self.accepted_live_invitation(id, call.instance_id))
         })?;
         Some((
             NavItem {
@@ -693,13 +694,19 @@ impl Controller {
     }
     fn incoming_join_current(&self) -> bool {
         !self.voice_lifecycle.join_only
-            || self.state.incoming_calls.iter().any(|call| {
-                call.channel_id == self.voice_lifecycle.request_channel
-                    && call.is_active()
-                    && !call.observation_stale
-                    && (self.voice_lifecycle.request_instance == 0
-                        || call.instance_id == self.voice_lifecycle.request_instance)
-            })
+            || self.joinable_incoming_call(&self.voice_lifecycle.request_channel, self.voice_lifecycle.request_instance, true).is_ok()
+    }
+    fn joinable_incoming_call(&self, channel: &str, instance: u64, accepting: bool) -> Result<(), String> {
+        let call = self.state.incoming_calls.iter().find(|call| call.channel_id == channel
+            && (instance == 0 || call.instance_id == instance))
+            .ok_or("La llamada cambió o terminó.")?;
+        if call.observation_stale {
+            return Err("Estado de llamada sin confirmar.".into());
+        }
+        if !call.is_joinable() && !(accepting && self.accepted_live_invitation(channel, call.instance_id)) {
+            return Err("La llamada cambió o terminó.".into());
+        }
+        Ok(())
     }
     fn checked_voice_destination(&self,id:&str,video:bool,join_only:bool,instance:u64)->Result<(NavItem,bool),String> {
         if self.voice_lifecycle.mic_prior_deaf.is_some() {
@@ -709,11 +716,9 @@ impl Controller {
         if instance>0&&!self.state.incoming_calls.iter().any(|call|call.channel_id==id&&call.instance_id==instance) {
             return Err("La llamada entrante cambió o terminó.".into());
         }
-        if join_only&&self.state.incoming_calls.iter().any(|call|call.channel_id==id&&call.observation_stale) {
-            return Err("La información de la llamada está desactualizada. Abre el grupo y pulsa Actualizar llamada antes de unirte.".into());
-        }
-        if join_only&&!self.state.incoming_calls.iter().any(|call|call.channel_id==id && call.is_active()) {
-            return Err("La llamada ya terminó. No se inició una llamada nueva.".into());
+        if join_only {
+            self.joinable_incoming_call(id, instance, false)?;
+            if self.transport_suspended() { return Err(super::connection::OFFLINE.into()); }
         }
         self.gateway.as_ref().ok_or("La conexión aún no está preparada.")?;
         self.api()?;
@@ -731,7 +736,7 @@ impl Controller {
         Ok((item,is_dm))
     }
     async fn switch_voice(&mut self,id:&str,video:bool,join_only:bool,instance:u64)->Result<(),String> {
-        if self.voice_lifecycle.rejoin.as_ref().is_some_and(|target| target.channel == id) {
+        if !join_only && self.voice_lifecycle.rejoin.as_ref().is_some_and(|target| target.channel == id) {
             if self.voice_lifecycle.switching.is_some() || self.voice_lifecycle.request_pending {
                 return Ok(());
             }
@@ -871,9 +876,7 @@ impl Controller {
         {
             return Err("La llamada entrante cambió o terminó.".into());
         }
-        if join_only && !self.state.incoming_calls.iter().any(|c| c.channel_id == id && c.is_active() && !c.observation_stale) {
-            return Err("La llamada cambió, terminó o necesita actualizarse. No se inició una llamada nueva.".into());
-        }
+        if join_only { self.joinable_incoming_call(id, instance, true)?; }
         if !self.voice_channel.is_empty() {
             return Err("Ya hay una llamada abierta.".into());
         }
@@ -2841,12 +2844,9 @@ impl Controller {
             }
             "join-call" => {
                 let extra: Value = serde_json::from_str(&action.extra).unwrap_or_default();
-                self.switch_voice(
-                    &action.id,
-                    false,
-                    true,
-                    extra["instanceId"].as_u64().unwrap_or(0),
-                ).await?;
+                let instance = extra["instanceId"].as_u64().filter(|instance| *instance != 0)
+                    .ok_or("La llamada cambió o terminó.")?;
+                self.switch_voice(&action.id, false, true, instance).await?;
             }
             "retry-voice" => {
                 if action.extra.parse::<u64>().ok() == Some(self.voice_attempt)
@@ -5087,7 +5087,7 @@ mod tests {
         c.state.incoming_calls.push(IncomingCall {channel_id:"200".into(),kind:"group".into(),
             observation_stale:true,instance_id:1,..Default::default()});
         let error=c.switch_voice("200",false,true,1).await.unwrap_err();
-        assert!(error.contains("Actualizar llamada"));
+        assert_eq!(error, "Estado de llamada sin confirmar.");
         assert!(c.media.is_none()&&!c.voice_lifecycle.request_pending&&c.voice_lifecycle.opening.is_none());
     }
     fn share(c: &mut Controller) {
@@ -6019,7 +6019,9 @@ mod tests {
                 // inject that complete result before any request is launched.
                 c.voice_lifecycle.preflight_fixture=Some(("201".into(),json!({"ringable":false,"recipients":[{"id":"300","username":"Synthetic destination member"}]})));
                 c.state.direct_messages.push(NavItem{id:"201".into(),name:"Synthetic private destination".into(),kind:destination_kind.into(),..Default::default()});
-                c.state.incoming_calls.push(IncomingCall{channel_id:"201".into(),instance_id:12,kind:destination_kind.into(),..Default::default()});
+                c.state.incoming_calls.push(IncomingCall{channel_id:"201".into(),instance_id:12,
+                    kind:destination_kind.into(),roster_complete:true,
+                    participants:vec![Person{id:"300".into(),..Default::default()}],..Default::default()});
             } else {
                 c.state.selected_guild_id=destination_guild.into();
                 c.guild_raw=json!({"id":destination_guild,"roles":[{"id":destination_guild,"permissions":((1u64<<10)|(1<<20)|(1<<21)|(1<<9)).to_string()}]});
@@ -6064,7 +6066,9 @@ mod tests {
         c.api=Some(Api::new("SYNTHETIC-OFFLINE-ONLY-NOT-A-USER-ACCOUNT".into()).unwrap());
         let (gateway,_wire,task)=GatewayHandle::offline_recorder(c.api.as_ref().unwrap().safety());c.gateway=Some(gateway.clone());
         c.state.direct_messages.push(NavItem{id:"201".into(),kind:"group".into(),..Default::default()});
-        c.state.incoming_calls.push(IncomingCall{channel_id:"201".into(),instance_id:12,kind:"group".into(),..Default::default()});
+        c.state.incoming_calls.push(IncomingCall{channel_id:"201".into(),instance_id:12,
+            kind:"group".into(),roster_complete:true,
+            participants:vec![Person{id:"300".into(),..Default::default()}],..Default::default()});
         c.switch_voice("201",false,true,12).await.unwrap();c.voice_lifecycle.switching.as_mut().unwrap().deadline=Instant::now()-Duration::from_millis(1);
         c.expire_outgoing_ring();assert!(c.voice_lifecycle.switching.is_none()&&!c.state.voice_connecting&&c.state.call_channel_id.is_empty());
         c.state.incoming_calls.clear();assert!(c.switch_voice("201",false,true,12).await.is_err());assert!(!c.state.voice_connecting);

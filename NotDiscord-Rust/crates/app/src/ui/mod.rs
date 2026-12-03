@@ -1065,7 +1065,6 @@ impl NotDiscordUi {
     fn data_update(&mut self, kind: &str, data: Value) {
         if kind == "presence-result" { self.presence_result(&data); return; }
         if kind == "presence-discrepancy" { self.presence_discrepancy(&data); return; }
-        if kind == "call-discovery" {voice::call_discovery_update(&self.ctx,&self.state,data);return;}
         if kind == "edit-result" { self.edit_result(&data); return; }
         if kind == "history-page-result" {chat::finish_history_page_request(&self.ctx,&data);return;}
         if kind == "reaction-users" {
