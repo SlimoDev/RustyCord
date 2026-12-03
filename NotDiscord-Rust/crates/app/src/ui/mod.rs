@@ -359,6 +359,7 @@ pub struct NotDiscordUi {
     pictures: Pictures,
     video_frames: Option<notdiscord_core::video::SharedVideoFrames>,
     video_textures: HashMap<u64, egui::TextureHandle>,
+    video_upload: Option<video::Upload>,
     video_visibility: Option<(bool, bool)>,
     member_demand: Option<(String, String, String)>,
     logo_texture: Option<egui::TextureHandle>,
@@ -433,6 +434,7 @@ pub struct NotDiscordUi {
     performance: performance::Panel,
     composer_cursor: usize,
     nav_heights: HashMap<String, (u64, f32)>,
+    shell_rows: shell::row_index::RowCache,
     // Search metadata borrows the bundled TSV; opening the picker does not
     // duplicate thousands of labels into separate heap allocations.
     emojis: Vec<(&'static str, &'static str, &'static str)>,
@@ -556,6 +558,7 @@ impl NotDiscordUi {
             pictures,
             video_frames: None,
             video_textures: HashMap::new(),
+            video_upload: None,
             video_visibility: None,
             member_demand: None,
             logo_texture,
@@ -627,6 +630,7 @@ impl NotDiscordUi {
             performance: performance::Panel::default(),
             composer_cursor: 0,
             nav_heights: HashMap::new(),
+            shell_rows: Default::default(),
             emojis,
             emoji_textures: HashMap::new(),
             emoji_weight: 0,
@@ -868,6 +872,7 @@ impl NotDiscordUi {
                 }
                 UiUpdate::VideoFrames(frames) => {
                     self.video_textures.clear();
+                    self.video_upload = None;
                     self.video_frames = Some(frames);
                     self.video_visibility = None;
                 }
@@ -1024,6 +1029,7 @@ impl NotDiscordUi {
                         self.dm_sidebar_user_id.clear();
                         self.dm_sidebar_loading = false;
                         self.video_textures.clear();
+                        self.video_upload = None;
                         self.emoji_failed.clear();
                         self.drafts.clear();
                         self.composer_mention_history.clear(ctx);
@@ -1057,6 +1063,7 @@ impl NotDiscordUi {
                             == self.state.current_user.as_ref().map(|user| &user.id);
                     self.latest_scroll_version = snapshot.latest_messages_version;
                     self_presence::project_snapshot(ctx, &mut snapshot);
+                    self.shell_rows.snapshot_changed(&self.state, &snapshot);
                     self.state = snapshot;
                     self.sync_sticker_picker();
                     self.sync_call_source_picker();
@@ -1071,6 +1078,7 @@ impl NotDiscordUi {
         self.pictures.poll(ctx);
         if self.pictures.visuals_suspended() {
             self.video_textures.clear();
+            self.video_upload = None;
             if let Some(frames) = &self.video_frames {
                 frames
                     .lock()
@@ -1836,6 +1844,7 @@ impl NotDiscordUi {
                                 | Dialog::CamerasPreview
                         )
                     ));
+            if !visible { self.video_upload = None; }
             if self.video_visibility != Some((visible, call_panel_visible)) {
                 crate::diagnostics::call_sources(ctx, &self.state, call_panel_visible);
                 self.send(
@@ -1895,7 +1904,11 @@ impl NotDiscordUi {
             let _ = self.prefs.save(&self.data_dir);
             self.theme.apply(ctx, &self.prefs);
         }
+        let previous_members = self.shell_rows.has_members().then(|| self.state.guild_members.clone());
         self.project_visual_presence();
+        if let Some(previous) = previous_members {
+            self.shell_rows.members_projected(&previous, &self.state);
+        }
         let state = std::mem::replace(&mut self.state, AppSnapshot::welcome());
         ctx.data_mut(|data| {
             data.insert_temp(
@@ -1905,6 +1918,7 @@ impl NotDiscordUi {
         });
         member_demand::begin_frame(ctx);
         autoscroll::begin_frame(ctx);
+        self.shell_rows.begin_frame((self.prefs.compact, self.prefs.spacious, self.prefs.discord_layout));
         if !minimized {
             self.paint_scope = dialogs::PaintScope::of(&state);
             self.dismiss_outside_overlays(ctx);
@@ -1919,6 +1933,7 @@ impl NotDiscordUi {
             }
             self.flush_game_queries();
         }
+        self.shell_rows.end_frame();
         self.update_member_demand(ctx, &state);
         self.check_selection_preview_closed();
         // Incoming-call windows and their sounds remain useful while the main

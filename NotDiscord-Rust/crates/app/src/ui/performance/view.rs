@@ -17,7 +17,7 @@ fn memory_bar(ui: &mut egui::Ui, theme: &theme::Theme, current: process::Process
         ui.horizontal_wrapped(|ui|{
             ui.label(theme::author_text(mb(ram).as_str(),23.));
             ui.label("RAM privada");
-            if ram.is_some_and(|n|n>TARGET) {ui.strong("Supera los 200 MB");}
+            if ram.is_some_and(|n|n>TARGET) {ui.label("Por encima de la referencia");}
         });
         if let Some(n)=ram {
             let (track,_) = ui.allocate_exact_size(egui::vec2(ui.available_width(),10.),egui::Sense::hover());
@@ -51,9 +51,61 @@ fn memory_bar(ui: &mut egui::Ui, theme: &theme::Theme, current: process::Process
                 "Sobre todos los procesadores lógicos. Cliente {} · Multimedia {}. Requiere dos lecturas.",
                 percent(current.client.cpu_percent), percent(current.media.cpu_percent)));
             ui.label(format!("Memoria comprometida   {}",mb(commit)))
-                .on_hover_text("Memoria privada respaldada por Windows. Una parte puede estar fuera de la RAM.");
+                .on_hover_text(format!(
+                    "Memoria privada respaldada por Windows. Cliente {} · Multimedia {}.",
+                    mb(current.client.private_commit_bytes),
+                    mb(current.media.private_commit_bytes.filter(|_| current.media_complete))
+                ));
         });
     });
+}
+
+fn seconds(value: f64) -> String {
+    if value < 60. {
+        format!("{value:.1} s")
+    } else {
+        let whole = value as u64;
+        format!("{} min {:02} s", whole / 60, whole % 60)
+    }
+}
+
+fn exposure(ui: &mut egui::Ui, s: &Stats) {
+    if s.observed_seconds > 0. {
+        ui.label(format!(
+            "Tiempo estimado sobre 200 MB · {} en total · Racha máxima {}",
+            seconds(s.over_target_seconds),
+            seconds(s.longest_over_target_seconds)
+        ))
+        .on_hover_text(format!(
+            "Tiempo estimado entre dos lecturas completas consecutivas de la misma actividad. Cobertura de intervalos válidos: {}.",
+            seconds(s.observed_seconds)
+        ));
+    } else {
+        ui.small("Sin intervalos completos para estimar la duración.");
+    }
+}
+
+fn recovery_row(ui: &mut egui::Ui, title: &str, r: recovery::Recovery) {
+    use recovery::Status;
+    let result = match r.status {
+        Status::NoBaseline => "Sin referencia previa para esta actividad".into(),
+        Status::Observing => "Midiendo el regreso".into(),
+        Status::Recovered => format!("Regreso en {}", seconds(r.recovery_seconds.unwrap_or_default())),
+        Status::Interrupted => "Seguimiento interrumpido".into(),
+        Status::NotRecovered => "Sin regreso confirmado al terminar".into(),
+    };
+    ui.label(format!("{title} · {} · {result}", r.phase.label()));
+    if r.baseline_bytes.is_some() {
+        let observed = r.observed_seconds.map_or_else(String::new, |duration| {
+            format!(" · Observado hasta {}", seconds(duration))
+        });
+        ui.small(format!(
+            "Nivel previo {} · Hasta {} con margen{observed}",
+            mb(r.baseline_bytes),
+            mb(r.threshold_bytes),
+        ))
+        .on_hover_text("Se usa la mediana de tres lecturas previas de la misma actividad, con un margen del 10 % o 5 MB, el mayor de los dos. Dos lecturas seguidas dentro del margen confirman el regreso.");
+    }
 }
 
 fn summary(ui: &mut egui::Ui, title: &str, s: &Summary) {
@@ -68,7 +120,7 @@ fn summary(ui: &mut egui::Ui, title: &str, s: &Summary) {
         ui.horizontal_wrapped(|ui| {
             ui.label(format!("Mín. {}", mb(Some(r.min as u64))));
             ui.label(format!("Media {}", mb(Some(r.mean as u64))));
-            ui.label(format!("P95 {}", mb(s.p95)))
+            ui.label(format!("P95 {}", mb(stats.p95_private_resident_bytes)))
                 .on_hover_text("Percentil 95 de las últimas 600 lecturas válidas.");
             ui.strong(format!("Pico {}", mb(Some(r.peak as u64))));
         });
@@ -77,6 +129,56 @@ fn summary(ui: &mut egui::Ui, title: &str, s: &Summary) {
         "{} de {} lecturas completas · {} sobre 200 MB",
         r.count, stats.attempts, stats.over_target
     ));
+    exposure(ui, stats);
+    if s.phases.iter().filter(|(_, phase)| phase.attempts > 0).count() > 1 {
+        egui::CollapsingHeader::new("Por actividad")
+            .id_salt(title)
+            .default_open(true)
+            .show(ui, |ui| {
+                let phases = s.phases.iter().filter(|(_, stats)| stats.attempts > 0);
+                if ui.available_width() >= 460. {
+                    egui::Grid::new(("performance-by-activity", title))
+                        .num_columns(4).spacing(egui::vec2(14., 6.)).striped(true)
+                        .show(ui, |ui| {
+                            for label in ["Actividad", "P95", "Sobre 200 MB", "Racha máx."] {
+                                ui.label(theme::author_text(label, 13.));
+                            }
+                            ui.end_row();
+                            for (phase, stats) in phases {
+                                ui.label(phase.label());
+                                ui.label(mb(stats.p95_private_resident_bytes))
+                                    .on_hover_text("Percentil 95 de las últimas 600 lecturas completas de esta actividad.");
+                                for value in [stats.over_target_seconds, stats.longest_over_target_seconds] {
+                                    if stats.observed_seconds > 0. {
+                                        ui.label(seconds(value)).on_hover_text(format!(
+                                            "Duración estimada sobre {} de intervalos válidos.", seconds(stats.observed_seconds)));
+                                    } else {
+                                        ui.label("—").on_hover_text("Faltan lecturas consecutivas de esta actividad.");
+                                    }
+                                }
+                                ui.end_row();
+                            }
+                        });
+                    return;
+                }
+                for (phase, stats) in phases {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.strong(phase.label());
+                        ui.label(format!("P95 {}", mb(stats.p95_private_resident_bytes)))
+                            .on_hover_text("Últimas 600 lecturas completas de esta actividad.");
+                        exposure(ui, stats);
+                    });
+                }
+            });
+    }
+    if let Some(r) = s.recovery {
+        if let Some(r) = r.share_stopped {
+            recovery_row(ui, "Al dejar de compartir", r);
+        }
+        if let Some(r) = r.call_ended {
+            recovery_row(ui, "Al colgar", r);
+        }
+    }
     let d = &stats.ui;
     if d.updates > 0 {
         ui.label(format!(
@@ -118,7 +220,7 @@ impl NotDiscordUi {
         } else {
             ui.label("Esperando la primera lectura…");
         }
-        ui.small("Referencia de RAM · 60–90 MB en reposo y hasta 200 MB en llamada. Se excluyen las páginas compartidas y la GPU.");
+        ui.small("Referencias de RAM privada · 60–90 MB en reposo · 200 MB en llamada con pantalla compartida.");
         let live_call = call.as_ref().filter(|c| !c.finished);
         let recording = session.as_ref().filter(|s| !s.finished);
         if let Some(c) = live_call {
@@ -150,7 +252,7 @@ impl NotDiscordUi {
             {
                 let mut state = lock(&panel.shared);
                 state.notice = None;
-                state.session = Some(Session::new(now));
+                state.session = Some(Session::manual(now));
                 state.revision = state.revision.wrapping_add(1);
                 drop(state);
                 panel.wake();
@@ -205,10 +307,10 @@ impl NotDiscordUi {
         );
         ui.small("Medir y guardar sigue al cerrar Ajustes. No salgas de la aplicación ni cambies de cuenta hasta terminar. Solo se guardan contadores locales, sin mensajes, nombres ni envíos.");
         ui.collapsing("Archivos y alcance",|ui|{
-            ui.label("Cada informe sustituye al anterior de su tipo. El resumen separa voz, cámara, pantalla y recepción.");
+            ui.label("Cada informe sustituye al anterior de su tipo. El resumen agrupa los cambios de actividad observados por el panel.");
             ui.label(format!("Medición   {SESSION_FILE}"));
             ui.label(format!("Llamada   {CALL_FILE}"));
-            ui.small("1 MB = 1.000.000 bytes. El pico corresponde a las muestras disponibles. Un guion indica que falta una lectura.");
+            ui.small("1 MB = 1.000.000 bytes. Las páginas compartidas y la GPU quedan fuera. Las lecturas cada 3 s pueden omitir picos.");
         });
     }
 }

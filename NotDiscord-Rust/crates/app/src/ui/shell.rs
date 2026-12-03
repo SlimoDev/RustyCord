@@ -1,6 +1,10 @@
 use super::*;
 use eframe::egui::{self, Align, Layout, Vec2};
 use notdiscord_core::models::VoiceRejoinState;
+use std::sync::Arc;
+
+pub(super) mod row_index;
+use row_index::{MemberIndex, MemberSpan};
 
 #[derive(Clone)]
 struct FriendsFilter {
@@ -304,17 +308,19 @@ enum NavigationRow<'a> {
 fn category_key(state: &AppSnapshot) -> egui::Id {
     egui::Id::new(("collapsed-channel-categories", state.current_user.as_ref().map(|user| user.id.as_str()).unwrap_or(""), &state.selected_guild_id))
 }
+fn collapsed_categories(ctx: &egui::Context, state: &AppSnapshot) -> Option<Arc<HashSet<String>>> {
+    ctx.data(|data| data.get_temp(category_key(state)))
+}
+#[cfg(test)]
 fn hidden_by_category(ctx: &egui::Context, state: &AppSnapshot, item: &NavItem) -> bool {
-    ctx.data_mut(|data| {
-        let collapsed = data.get_temp_mut_or_default::<HashSet<String>>(category_key(state));
-        let mut parent = item.parent_id.as_str();
-        for _ in 0..16 {
-            if collapsed.contains(parent) { return true; }
-            let Some(item) = state.channels.iter().find(|item| item.id == parent) else { break; };
-            parent = item.parent_id.as_str();
-        }
-        false
-    })
+    let Some(collapsed) = collapsed_categories(ctx, state) else { return false; };
+    let mut parent = item.parent_id.as_str();
+    for _ in 0..16 {
+        if collapsed.contains(parent) { return true; }
+        let Some(item) = state.channels.iter().find(|item| item.id == parent) else { break; };
+        parent = item.parent_id.as_str();
+    }
+    false
 }
 fn own_game(state: &AppSnapshot) -> Option<&str> {
     (state.signed_in && state.game_activity_running && state.game_activity_configured && state.game_activity_enabled
@@ -387,6 +393,8 @@ fn left_footer_height(state: &AppSnapshot, compact: bool, update_visible: bool, 
             else { 0. }
         + if !state.voice_error.is_empty() { if compact { 86. } else { 122. } } else { 0. }
 }
+// Rebuild used as a reference in the synthetic tests.
+#[cfg(test)]
 fn navigation_rows(state: &AppSnapshot) -> Vec<NavigationRow<'_>> {
     if !state.selected_guild_id.is_empty() {
         let hidden = state.guilds.iter().find(|guild|guild.id==state.selected_guild_id)
@@ -447,10 +455,12 @@ fn member_group(member: &ChannelMember) -> &str {
         }
     }
 }
+#[cfg(test)]
 enum MemberListRow<'a> {
     Section { label: String, color: i32 },
     Member(&'a ChannelMember),
 }
+#[cfg(test)]
 fn member_rows<'a>(state: &AppSnapshot, members: &'a [ChannelMember]) -> Vec<MemberListRow<'a>> {
     if state.selected_guild_id.is_empty() {
         return members.iter().map(MemberListRow::Member).collect();
@@ -1533,13 +1543,14 @@ impl NotDiscordUi {
                     );
                     fitted_text(ui, rect.shrink2(egui::vec2(8., 0.)), "CANALES", 12., self.theme.muted);
                 }
-                let rows = navigation_rows(state);
+                let navigation = self.shell_rows.navigation(state);
+                let mut collapsed = collapsed_categories(ui.ctx(), state);
                 theme::vertical_scroll(ui)
                     .id_salt(("channels", &state.selected_guild_id))
                     .max_height(ui.available_height().max(0.))
                     .show_viewport(ui, |ui, viewport| {
                         let mut content_y = 0.;
-                        for row in &rows {
+                        for (position, row) in navigation.rows(state) {
                             match row {
                                 NavigationRow::Section(label) => {
                                     let height = if desktop { 28. } else { 36. };
@@ -1552,7 +1563,7 @@ impl NotDiscordUi {
                                             egui::Sense::hover(),
                                         );
                                         let mut label_rect = rect.shrink2(egui::vec2(8., 0.));
-                                        if *label == "CONVERSACIONES" {
+                                        if label == "CONVERSACIONES" {
                                             let add_rect = egui::Rect::from_center_size(
                                                 rect.right_center() - egui::vec2(height / 2., 0.), Vec2::splat(height),
                                             );
@@ -1571,12 +1582,25 @@ impl NotDiscordUi {
                                     content_y += estimate;
                                 }
                                 NavigationRow::Item(item) => {
-                                    if hidden_by_category(ui.ctx(), state, item) { continue; }
+                                    if collapsed.as_ref().is_some_and(|values| navigation.hidden_by_category(state, values, position)) {
+                                        continue;
+                                    }
                                     let (flags, base) = nav_metrics(item, self.prefs.compact, self.prefs.spacious, self.prefs.discord_layout);
-                                    let members=state.guild_voice_members.iter().filter(|member|matches!(item.kind.as_str(),"voice"|"stage")&&member.guild_id==state.selected_guild_id&&member.channel_id==item.id).collect::<Vec<_>>();
-                                    let games=members.iter().filter(|member|!guild_voice_game(state,member).is_empty()).count();
-                                    let flags = u64::from(flags) | ((members.len() as u64) << 8) | ((games as u64)<<32);
-                                    let base = base + members.iter().map(|member|guild_voice_member_height(state,member)+ui.spacing().item_spacing.y).sum::<f32>();
+                                    let mut members = 0;
+                                    let mut games = 0;
+                                    let mut voice_height = 0.;
+                                    if matches!(item.kind.as_str(), "voice" | "stage") {
+                                        for member in state.guild_voice_members.iter().filter(|member| {
+                                            member.guild_id == state.selected_guild_id && member.channel_id == item.id
+                                        }) {
+                                            members += 1;
+                                            let height = guild_voice_member_height(state, member);
+                                            games += u64::from(height > 32.);
+                                            voice_height += height + ui.spacing().item_spacing.y;
+                                        }
+                                    }
+                                    let flags = u64::from(flags) | (members << 8) | (games << 32);
+                                    let base = base + voice_height;
                                     let estimate = self
                                         .nav_heights
                                         .get(&item.id)
@@ -1588,6 +1612,10 @@ impl NotDiscordUi {
                                     {
                                         let start = ui.cursor().top();
                                         self.nav_row(ui, item, state);
+                                        if item.kind == "category" {
+                                            // A click affects descendants drawn later in this pass.
+                                            collapsed = collapsed_categories(ui.ctx(), state);
+                                        }
                                         self.draw_guild_voice_members(ui, item, state);
                                         let height = (ui.cursor().top() - start).max(18.);
                                         self.nav_heights.insert(item.id.clone(), (flags, height));
@@ -1601,9 +1629,8 @@ impl NotDiscordUi {
                         }
                     });
                 if self.nav_heights.len() > 2048 {
-                    let valid = rows
-                        .iter()
-                        .filter_map(|row| match row {
+                    let valid = navigation.rows(state)
+                        .filter_map(|(_, row)| match row {
                             NavigationRow::Item(item) => Some(item.id.as_str()),
                             _ => None,
                         })
@@ -2391,13 +2418,13 @@ impl NotDiscordUi {
                 response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), &item.name));
                 if response.clicked() {
                     ui.ctx().data_mut(|data| {
-                        let values = data.get_temp_mut_or_default::<HashSet<String>>(category_key(state));
+                        let values = Arc::make_mut(data.get_temp_mut_or_default::<Arc<HashSet<String>>>(category_key(state)));
                         if !values.remove(&item.id) && values.len() < 2000 { values.insert(item.id.clone()); }
                     });
                     ui.ctx().request_repaint();
                 }
             }
-            let collapsed = ui.ctx().data(|data| data.get_temp::<HashSet<String>>(category_key(state))).unwrap_or_default().contains(&item.id);
+            let collapsed = collapsed_categories(ui.ctx(), state).is_some_and(|values| values.contains(&item.id));
             if desktop {
                 let expandable = item.kind == "category";
                 let ink = if response.hovered() { self.theme.ink } else { self.theme.muted };
@@ -3197,7 +3224,7 @@ impl NotDiscordUi {
         if !state.guild_members_note.is_empty() {
             ui.add(egui::Label::new(RichText::new(&state.guild_members_note).size(12.).color(self.theme.muted)).wrap());
         }
-        let rows = member_rows(state, members);
+        let index = self.shell_rows.members(state);
         let member_height = self.member_row_height();
         let section_height = if self.prefs.discord_layout { 30. } else { 38. };
         theme::vertical_scroll(ui)
@@ -3215,37 +3242,33 @@ impl NotDiscordUi {
             )
             .show_viewport(ui, |ui, viewport| {
                 ui.spacing_mut().item_spacing.y = 0.;
-                let mut y = 0.;
-                for row in &rows {
-                    let height = match row {
-                        MemberListRow::Section { .. } => section_height,
-                        MemberListRow::Member(_) => member_height,
-                    };
-                    if y + height >= viewport.min.y - 64. && y <= viewport.max.y + 64. {
-                        match row {
-                            MemberListRow::Section { label, color } => {
-                                let (rect, _) = ui.allocate_exact_size(
-                                    egui::vec2(ui.available_width(), height),
-                                    egui::Sense::hover(),
-                                );
-                                fitted_text(
-                                    ui,
-                                    egui::Rect::from_min_max(
-                                        rect.left_top() + egui::vec2(7., if self.prefs.discord_layout { 7. } else { 14. }),
-                                        rect.right_bottom() - egui::vec2(2., 4.),
-                                    ),
-                                    label,
-                                    12.,
-                                    self.readable_role(*color),
-                                );
-                            }
-                            MemberListRow::Member(member) => self.member_row(ui, member, state),
+                MemberIndex::visit(
+                    index.as_deref(),
+                    members.len(),
+                    member_height,
+                    section_height,
+                    (viewport.min.y - 64.)..(viewport.max.y + 64.),
+                    |span| match span {
+                        MemberSpan::Section(section) => {
+                            let (rect, _) = ui.allocate_exact_size(
+                                egui::vec2(ui.available_width(), section_height),
+                                egui::Sense::hover(),
+                            );
+                            fitted_text(
+                                ui,
+                                egui::Rect::from_min_max(
+                                    rect.left_top() + egui::vec2(7., if self.prefs.discord_layout { 7. } else { 14. }),
+                                    rect.right_bottom() - egui::vec2(2., 4.),
+                                ),
+                                &section.label,
+                                12.,
+                                self.readable_role(section.color),
+                            );
                         }
-                    } else {
-                        ui.add_space(height);
-                    }
-                    y += height;
-                }
+                        MemberSpan::Member(position) => self.member_row(ui, &members[position], state),
+                        MemberSpan::Space(height) => ui.add_space(height),
+                    },
+                );
             });
         if state.guild_members_partial {
             ui.label(
@@ -4264,7 +4287,18 @@ mod shell_tests {
         let draw=|app:&mut NotDiscordUi,events|ctx.run(egui::RawInput{
             screen_rect:Some(egui::Rect::from_min_size(egui::Pos2::ZERO,egui::vec2(360.,250.))),events,..Default::default()
         },|ctx|{egui::CentralPanel::default().show(ctx,|ui|{
-            for item in &state.channels { if !hidden_by_category(ctx,&state,item) {app.nav_row(ui,item,&state);} }
+            let index = app.shell_rows.navigation(&state);
+            let mut collapsed = collapsed_categories(ctx, &state);
+            for (position, row) in index.rows(&state) {
+                let NavigationRow::Item(item) = row else { continue; };
+                if collapsed.as_ref().is_some_and(|values| index.hidden_by_category(&state, values, position)) {
+                    continue;
+                }
+                app.nav_row(ui, item, &state);
+                if item.kind == "category" {
+                    collapsed = collapsed_categories(ctx, &state);
+                }
+            }
         });});
         for _ in 0..3 {draw(&mut app,vec![]);}
         let point=egui::pos2(330.,22.);

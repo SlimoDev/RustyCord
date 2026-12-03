@@ -12,6 +12,8 @@ pub(super) fn cdn_ready() -> bool { admission::cdn_ready() }
 pub(super) fn cdn_rate_limited(headers: &reqwest::header::HeaderMap) { admission::rate_limited(headers); }
 #[path = "resources/gif_source.rs"]
 mod gif_source;
+#[path = "resources/gif_body.rs"]
+mod gif_body;
 #[path = "resources/webp_animation.rs"]
 mod webp_animation;
 #[path = "resources/animation_clock.rs"]
@@ -25,7 +27,7 @@ use avatar_cache::AvatarCache;
 use image_spool::{DecodeGate, DecodePermit, EncodedSpool};
 use std::{
     collections::{HashMap, HashSet},
-    io::{Cursor, Read, Write},
+    io::{BufRead, Cursor, Read, Seek, Write},
     path::{Path, PathBuf},
     sync::{
         Arc, Condvar, Mutex, OnceLock,
@@ -434,26 +436,41 @@ fn response_bytes(
     response_bytes_cancellable(response, advertised, limit, || false)
 }
 fn response_bytes_cancellable(
-    mut response: impl Read,
+    response: impl Read,
     advertised: Option<u64>,
     limit: u64,
     cancelled: impl Fn() -> bool,
 ) -> Result<Vec<u8>, String> {
+    let mut out = Vec::new();
+    read_body_chunks(response, advertised, limit, cancelled, |chunk| {
+        out.extend_from_slice(chunk);
+        Ok(())
+    })?;
+    Ok(out)
+}
+fn read_body_chunks(
+    mut response: impl Read,
+    advertised: Option<u64>,
+    limit: u64,
+    cancelled: impl Fn() -> bool,
+    mut write: impl FnMut(&[u8]) -> Result<(), String>,
+) -> Result<(), String> {
     if advertised.is_some_and(|n| n > limit) {
         return Err(super::media_limit::error(limit));
     }
-    let mut out = Vec::new();
+    let mut length = 0;
     let mut buffer = [0u8; 32 * 1024];
     loop {
         if cancelled() { return Err("Carga de imagen cancelada.".into()); }
-        let remaining = (limit + 1).saturating_sub(out.len() as u64).min(buffer.len() as u64) as usize;
+        let remaining = (limit + 1 - length).min(buffer.len() as u64) as usize;
         let count = response.read(&mut buffer[..remaining])
             .map_err(|_| "La descarga de la imagen se interrumpió.".to_string())?;
-        if count == 0 { break; }
-        out.extend_from_slice(&buffer[..count]);
-        if out.len() as u64 > limit { return Err(super::media_limit::error(limit)); }
+        if cancelled() { return Err("Carga de imagen cancelada.".into()); }
+        if count == 0 { return Ok(()); }
+        length += count as u64;
+        if length > limit { return Err(super::media_limit::error(limit)); }
+        write(&buffer[..count])?;
     }
-    Ok(out)
 }
 fn http_image_error(status: reqwest::StatusCode) -> Option<String> {
     if status.is_success() {
@@ -466,7 +483,7 @@ fn http_image_error(status: reqwest::StatusCode) -> Option<String> {
         _ => "No se pudo descargar la imagen del servidor.",
     }.into())
 }
-fn download_bytes_cancellable(url: &str, limit: u64, cancelled: impl Fn() -> bool) -> Result<Vec<u8>, String> {
+fn animation_response(url: &str, cancelled: impl Fn() -> bool) -> Result<reqwest::blocking::Response, String> {
     if cancelled() { return Err("Carga de imagen cancelada.".into()); }
     let source = gif_source::resolve(url,gif_source::Want::Animation,&cancelled)?;
     let response = gif_source::follow(&source, &cancelled)?;
@@ -477,8 +494,17 @@ fn download_bytes_cancellable(url: &str, limit: u64, cancelled: impl Fn() -> boo
         }
         return Err(error);
     }
+    Ok(response)
+}
+fn download_bytes_cancellable(url: &str, limit: u64, cancelled: impl Fn() -> bool) -> Result<Vec<u8>, String> {
+    let response = animation_response(url, &cancelled)?;
     let length = response.content_length();
     response_bytes_cancellable(response, length, limit, cancelled)
+}
+fn download_animation(url: &str, limit: u64, cancelled: impl Fn() -> bool) -> Result<gif_body::AnimationBody, String> {
+    let response = animation_response(url, &cancelled)?;
+    let length = response.content_length();
+    gif_body::AnimationBody::read(response, length, limit, Some(&std::env::temp_dir()), cancelled)
 }
 /// Clipboard receives the original pixels; display thumbnails use a separate, smaller decode.
 pub fn decode_original(value: &str, limit: u64) -> PictureResult {
@@ -854,17 +880,15 @@ impl Pictures {
                 if epoch.load(Ordering::Acquire) != generation {
                     continue;
                 }
-                let frames = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| download_bytes_cancellable(&url, animation_limit.load(Ordering::Acquire), || epoch.load(Ordering::Acquire) != generation)
-                    .and_then(|bytes| {
-                        decode_animation_for(&bytes, surface, || {
-                            epoch.load(Ordering::Acquire) != generation
-                        })
-                    }).and_then(|animation| {
-                        if animation.frames.len() == 1 {
-                            return Err("El origen devolvió un solo fotograma. Puedes ver la imagen fija o abrir el original.".into());
-                        }
-                        Ok(animation)
-                    }))).unwrap_or_else(|_|Err("No se pudo decodificar este GIF. Puedes reintentar o abrir el original.".into()));
+                let cancelled = || epoch.load(Ordering::Acquire) != generation;
+                let frames = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let body = download_animation(&url, animation_limit.load(Ordering::Acquire), cancelled)?;
+                    let animation = body.decode(surface, cancelled)?;
+                    if animation.frames.len() == 1 {
+                        return Err("El origen devolvió un solo fotograma. Puedes ver la imagen fija o abrir el original.".into());
+                    }
+                    Ok(animation)
+                })).unwrap_or_else(|_|Err("No se pudo decodificar este GIF. Puedes reintentar o abrir el original.".into()));
                 if epoch.load(Ordering::Acquire) != generation { continue; }
                 if done.send((generation, url, frames)).is_err() {
                     break;
@@ -1642,7 +1666,14 @@ fn decode_animation_for(
     cancelled: impl Fn() -> bool,
 ) -> Result<DecodedAnimation, String> {
     if bytes.starts_with(b"RIFF"){return webp_animation::decode(bytes,surface,cancelled);}
-    let Ok(mut scan) = gif::DecodeOptions::new().read_info(Cursor::new(bytes)) else {
+    decode_gif(Cursor::new(bytes), surface, cancelled)
+}
+fn decode_gif(
+    mut reader: impl BufRead + Seek,
+    surface: GifSurface,
+    cancelled: impl Fn() -> bool,
+) -> Result<DecodedAnimation, String> {
+    let Ok(mut scan) = gif::DecodeOptions::new().read_info(&mut reader) else {
         return Err("Decodificación GIF: cabecera no válida o archivo incompatible.".into());
     };
     let (w, h) = (scan.width() as u32, scan.height() as u32);
@@ -1681,7 +1712,9 @@ fn decode_animation_for(
     if target_w as usize * target_h as usize * 4 * count > BUDGET {
         return Err("Presupuesto local GIF: máximo 8 MiB de fotogramas reducidos.".into());
     }
-    let Ok(dec) = image::codecs::gif::GifDecoder::new(Cursor::new(bytes)) else {
+    drop(scan);
+    reader.rewind().map_err(|_| "No se pudo volver a leer el GIF descargado.")?;
+    let Ok(dec) = image::codecs::gif::GifDecoder::new(reader) else {
         return Err("Decodificación GIF: no se pudo iniciar el decodificador.".into());
     };
     let mut frames = Vec::with_capacity(count);

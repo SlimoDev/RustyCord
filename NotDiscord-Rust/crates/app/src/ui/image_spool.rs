@@ -12,6 +12,30 @@ use std::{
 pub(super) const MAX_ENCODED: u64 = super::super::media_limit::MAX_BYTES;
 const REPARSE_POINT: u32 = 0x400;
 const COPY_BUFFER: usize = 32 * 1024;
+const FILE_FLAG_DELETE_ON_CLOSE: u32 = 0x0400_0000;
+
+fn scratch_path(directory: &Path) -> std::io::Result<PathBuf> {
+    let metadata = fs::symlink_metadata(directory)?;
+    if !metadata.is_dir() || metadata.file_attributes() & REPARSE_POINT != 0 {
+        return Err(std::io::Error::from(std::io::ErrorKind::InvalidInput));
+    }
+    Ok(fs::canonicalize(directory)?.join(format!(
+        "NotDiscord.image.{}.tmp",
+        uuid::Uuid::new_v4().simple()
+    )))
+}
+
+/// Animation decoding keeps the original handle, so no other open is needed.
+/// Delete-on-close also covers termination before Rust can run destructors.
+pub(super) fn create_seekable(directory: &Path) -> std::io::Result<File> {
+    OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .share_mode(0)
+        .custom_flags(FILE_FLAG_DELETE_ON_CLOSE)
+        .open(scratch_path(directory)?)
+}
 
 /// A new UUID file created by this operation, never a path supplied by content.
 /// Its read handle prevents replacement while a filename-based decoder runs.
@@ -40,17 +64,8 @@ impl EncodedSpool {
         if limit == 0 || limit > MAX_ENCODED || advertised.is_some_and(|n| n > limit) {
             return Err(super::super::media_limit::error(limit));
         }
-        let metadata = fs::symlink_metadata(directory)
+        let path = scratch_path(directory)
             .map_err(|_| "No se pudo preparar el archivo temporal de la imagen.")?;
-        if !metadata.is_dir() || metadata.file_attributes() & REPARSE_POINT != 0 {
-            return Err("No se pudo preparar el archivo temporal de la imagen.".into());
-        }
-        let directory = fs::canonicalize(directory)
-            .map_err(|_| "No se pudo preparar el archivo temporal de la imagen.")?;
-        let path = directory.join(format!(
-            "NotDiscord.image.{}.tmp",
-            uuid::Uuid::new_v4().simple()
-        ));
         let handle = OpenOptions::new()
             .read(true)
             .write(true)

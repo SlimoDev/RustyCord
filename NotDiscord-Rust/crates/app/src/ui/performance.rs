@@ -6,17 +6,70 @@ use eframe::egui;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
+mod recovery;
 mod report;
 #[cfg(test)]
 mod tests;
 mod view;
+use recovery::{Recoveries, Tracker};
 use report::{Draw, Phase, Report, Stats, TARGET, WINDOW, total};
 
 pub(super) const PAGE: usize = 4;
 const INTERVAL: Duration = Duration::from_secs(3);
+const MAX_SAMPLE_GAP: Duration = Duration::from_secs(INTERVAL.as_secs() + 1);
+const CLOCK_TOLERANCE: Duration = Duration::from_millis(50);
 const RECORD_TIME: Duration = Duration::from_secs(30 * 60);
 const SESSION_FILE: &str = "notdiscord-performance.json";
 const CALL_FILE: &str = "notdiscord-call-performance.json";
+
+// Windows interrupt time includes suspension. Its unbiased counterpart only
+// advances while Windows is awake. Compare them without using the wall clock.
+#[derive(Clone, Copy, Debug, Default)]
+struct SampleClock {
+    elapsed: u64,
+    awake: u64,
+}
+
+impl SampleClock {
+    fn now() -> Self {
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            #[link_name = "QueryInterruptTimePrecise"]
+            fn interrupt_time(precise: *mut u64);
+            #[link_name = "QueryUnbiasedInterruptTimePrecise"]
+            fn unbiased_interrupt_time(precise: *mut u64);
+        }
+
+        let mut clock = Self::default();
+        // Both APIs write one 64-bit value to the supplied pointer in 100 ns units.
+        unsafe {
+            interrupt_time(&mut clock.elapsed);
+            unbiased_interrupt_time(&mut clock.awake);
+        }
+        clock
+    }
+
+    fn duration(ticks: u64) -> Duration {
+        const TICKS_PER_SECOND: u64 = 10_000_000;
+        Duration::new(ticks / TICKS_PER_SECOND, (ticks % TICKS_PER_SECOND) as u32 * 100)
+    }
+
+    fn elapsed_since(self, before: Self) -> Duration {
+        Self::duration(self.elapsed.saturating_sub(before.elapsed))
+    }
+
+    fn awake_elapsed_since(self, before: Self) -> Option<Duration> {
+        let elapsed = self.elapsed.checked_sub(before.elapsed)?;
+        let awake = self.awake.checked_sub(before.awake)?;
+        (Self::duration(elapsed.abs_diff(awake)) <= CLOCK_TOLERANCE)
+            .then(|| Self::duration(elapsed))
+    }
+
+    fn adjacent_since(self, before: Self) -> Option<Duration> {
+        self.awake_elapsed_since(before)
+            .filter(|&elapsed| elapsed <= MAX_SAMPLE_GAP)
+    }
+}
 
 #[derive(Default, Clone, Copy, PartialEq, Eq)]
 struct Input {
@@ -24,6 +77,7 @@ struct Input {
     // In-memory routing only. Never serialize this struct.
     call: Option<u64>,
     panel: bool,
+    sharing: bool,
     auto_save: bool,
 }
 impl Input {
@@ -57,6 +111,7 @@ impl Input {
         Self {
             phase,
             call: active.then_some(s.call_instance_id),
+            sharing: active && s.screen_sharing,
             panel,
             auto_save,
         }
@@ -67,7 +122,7 @@ struct Session {
     start: Instant,
     report: Report,
     end: Option<Instant>,
-    p95: Option<u64>,
+    recovery: Option<Tracker>,
 }
 impl Session {
     fn new(now: Instant) -> Self {
@@ -75,7 +130,13 @@ impl Session {
             start: now,
             report: Report::default(),
             end: None,
-            p95: None,
+            recovery: None,
+        }
+    }
+    fn manual(now: Instant) -> Self {
+        Self {
+            recovery: Some(Tracker::default()),
+            ..Self::new(now)
         }
     }
     fn duration(&self, now: Instant) -> Duration {
@@ -87,11 +148,14 @@ impl Session {
         Export {
             name,
             body: serde_json::json!({
-                "schema":1, "version":crate::updates::installed_version(),
+                "schema":2, "version":crate::updates::installed_version(),
                 "kind":if name == CALL_FILE {"call"} else {"session"},
                 "finished":self.end.is_some(), "duration_seconds":self.duration(now).as_secs_f64(),
                 "sample_interval_seconds":INTERVAL.as_secs(), "target_bytes":TARGET,
-                "p95_last_valid_samples":WINDOW, "p95_private_resident_bytes":self.p95,
+                "max_sample_gap_seconds":MAX_SAMPLE_GAP.as_secs(),
+                "p95_last_valid_samples":WINDOW,
+                "p95_private_resident_bytes":self.report.overall.p95_private_resident_bytes,
+                "recovery":self.recovery.as_ref().map(|r| r.summary),
                 "stats":self.report,
             }),
         }
@@ -99,8 +163,14 @@ impl Session {
     fn summary(&self, now: Instant) -> Summary {
         Summary {
             duration: self.duration(now),
-            p95: self.p95,
-            stats: self.report.overall.clone(),
+            recovery: self.recovery.as_ref().map(|r| r.summary),
+            phases: self
+                .report
+                .by_phase
+                .iter()
+                .map(|(phase, stats)| (*phase, *stats))
+                .collect(),
+            stats: self.report.overall,
             finished: self.end.is_some(),
         }
     }
@@ -112,7 +182,8 @@ struct Export {
 struct Summary {
     duration: Duration,
     stats: Stats,
-    p95: Option<u64>,
+    phases: Vec<(Phase, Stats)>,
+    recovery: Option<Recoveries>,
     finished: bool,
 }
 #[derive(Default)]
@@ -135,8 +206,19 @@ impl State {
     fn active(&self) -> bool {
         self.input.panel || self.input.call.is_some() || self.recording()
     }
-    fn change(&mut self, next: Input, now: Instant) {
+    fn change(&mut self, next: Input, now: Instant, clock: SampleClock) {
         let last = self.input;
+        let activity_changed =
+            last.phase != next.phase || last.call != next.call || last.sharing != next.sharing;
+        if activity_changed {
+            // An intermediate phase can begin and end before the next sample.
+            for session in self.sessions() {
+                session.report.break_run();
+                if let Some(recovery) = session.recovery.as_mut() {
+                    recovery.change(last, next, clock);
+                }
+            }
+        }
         if last.call != next.call {
             if last.call.is_some()
                 && let Some(call) = self.call.as_mut()
@@ -150,7 +232,7 @@ impl State {
                 self.call = Some(Session::new(now));
             }
         }
-        if last.phase != next.phase || last.call != next.call || !self.active() {
+        if activity_changed || !self.active() {
             self.revision = self.revision.wrapping_add(1);
             self.latest = None;
         }
@@ -168,20 +250,25 @@ impl State {
             .filter_map(Option::as_mut)
             .filter(|s| s.end.is_none())
     }
-    fn sampled(&mut self, revision: u64, sample: process::ProcessSample) {
+    fn sampled(&mut self, revision: u64, clock: SampleClock, sample: process::ProcessSample) {
         if revision != self.revision || !self.active() {
             return;
         }
         self.latest = Some(sample);
-        let phase = self.input.phase;
+        let input = self.input;
         for s in self.sessions() {
-            s.report.add(phase, &sample);
-            s.p95 = s.report.percentile();
+            s.report.add(input.phase, clock, &sample);
+            if let Some(recovery) = s.recovery.as_mut() {
+                recovery.sample(input, clock, total(&sample).0);
+            }
         }
     }
     fn finish(&mut self, now: Instant) {
         if let Some(s) = self.session.as_mut().filter(|s| s.end.is_none()) {
             s.end = Some(now);
+            if let Some(recovery) = s.recovery.as_mut() {
+                recovery.finish();
+            }
             if s.report.overall.attempts > 0 {
                 self.pending_session = Some(s.file(SESSION_FILE, now));
                 self.notice = Some("Guardando medición…");
@@ -229,7 +316,7 @@ impl Panel {
         }
         self.input = next;
         let mut state = lock(&self.shared);
-        state.change(next, Instant::now());
+        state.change(next, Instant::now(), SampleClock::now());
         let active = state.active();
         drop(state);
         if active && self.worker.is_none() {
@@ -301,12 +388,20 @@ fn work(shared: Arc<Mutex<State>>, rx: mpsc::Receiver<()>, path: PathBuf, ctx: e
             changed = true;
         }
         if active && now >= due {
-            if prior != Some(revision) || now.saturating_duration_since(due) > INTERVAL * 2 {
+            let started = SampleClock::now();
+            if !prior.is_some_and(|(prior_revision, clock)| {
+                prior_revision == revision && started.adjacent_since(clock).is_some()
+            }) {
                 sampler = process::ProcessSampler::default();
             }
-            let sample = sampler.sample();
-            lock(&shared).sampled(revision, sample);
-            prior = Some(revision);
+            let mut sample = sampler.sample();
+            let clock = SampleClock::now();
+            if clock.adjacent_since(started).is_none() {
+                sample = process::ProcessSample::default();
+                sampler = process::ProcessSampler::default();
+            }
+            lock(&shared).sampled(revision, clock, sample);
+            prior = Some((revision, clock));
             due = Instant::now() + INTERVAL;
             changed = true;
         }
