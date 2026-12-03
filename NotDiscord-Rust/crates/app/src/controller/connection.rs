@@ -42,6 +42,7 @@ impl Controller {
         if self.state.connection_phase.suspended() { self.suspend_presence_changes(); self.suspend_call_discovery(); }
         if suspended { self.read_acks.discard_pending(); }
         let was_suspended = std::mem::replace(&mut self.recovery.transport_closed, suspended);
+        if suspended && !was_suspended { self.invalidate_sticker_catalogue(None); }
         if was_suspended && !suspended { self.admit_visible_read(); }
     }
     pub(super) fn connection_changed(&mut self, change: ConnectionChange) {

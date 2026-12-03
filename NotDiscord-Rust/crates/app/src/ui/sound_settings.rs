@@ -38,7 +38,7 @@ impl NotDiscordUi {
                 if let Some(error)=self.sounds.poll_error(){self.dialog_error=error;}
                 if !self.dialog_error.is_empty(){ui.colored_label(ui.visuals().error_fg_color,&self.dialog_error);}
                 ui.horizontal(|ui|{
-                    if ui.add_enabled(!self.sound_importer.busy(),egui::Button::new("Guardar")).clicked(){match self.sound_preferences.save(&self.data_dir){Ok(())=>self.dialog_error="Sonidos guardados.".into(),Err(e)=>self.dialog_error=e}}
+                    if ui.add_enabled(!self.sound_importer.busy(),theme::primary(&self.theme, "Guardar")).clicked(){match self.sound_preferences.save(&self.data_dir){Ok(())=>self.dialog_error="Sonidos guardados.".into(),Err(e)=>self.dialog_error=e}}
                     if ui.button("Detener prueba").clicked(){self.sounds.stop_preview();}
                 });
                 ui.small("Una prueba respeta el volumen elegido. Desactivar un evento silencia su reproducción automática. Guarda para conservar los cambios al reiniciar.");

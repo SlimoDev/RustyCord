@@ -173,88 +173,127 @@ impl NotDiscordUi {
         let scale = current_zoom / opening_zoom.max(0.1);
         let bounds = egui::Rect::from_min_max(ctx.content_rect().min * scale, ctx.content_rect().max * scale);
         let available = bounds.size();
-        let maximum = (available - egui::vec2(32., 64.)).max(egui::vec2(280., 180.));
-        let initial = egui::vec2(620., 720.).min(maximum);
+        let maximum = (available - egui::vec2(64., 128.)).max(egui::vec2(264., 160.));
+        let initial = egui::vec2(712., 576.).min(maximum);
         let mut close = false;
-        egui::Window::new("Ajustes de NotDiscord")
+        egui::Window::new(format!("Ajustes  ·  {}", crate::updates::installed_label()))
             .order(egui::Order::Foreground)
             .id(egui::Id::new("settings-dialog"))
             .open(open).default_size(initial).max_size(maximum)
-            .default_pos(bounds.center() - initial * 0.5)
-            .constrain_to(bounds).resizable(true).collapsible(false)
+            .default_pos(bounds.center() - (initial + egui::vec2(32., 80.)) * 0.5)
+            .constrain_to(bounds.shrink(8.)).resizable(true).collapsible(false)
             .show(ctx, |ui| {
-                theme::vertical_scroll(ui).id_salt("appearance-settings-scroll").max_height((maximum.y - 60.).clamp(100., 630.)).show(ui, |ui| {
-                    ui.heading("Apariencia y accesibilidad");
-                    ui.horizontal_wrapped(|ui| {
-                        if ui.button("Voz, vídeo y dispositivos").clicked() { self.open_media(); }
-                        if ui.button("Sonidos de eventos").clicked() { self.dialog = Some(Dialog::Sounds); }
-                    });
-                    ui.separator();
-                    ui.label(RichText::new("Escala y texto").strong());
-                    ui.label("Los colores se previsualizan en toda la aplicación. Cancelar recupera el tema guardado.");
-                    let zoom_control = ui.add(egui::Slider::new(&mut self.prefs.zoom, 0.8..=1.5).step_by(0.05).text("Escala de interfaz"));
-                    #[cfg(test)]
-                    ctx.data_mut(|data| data.insert_temp(egui::Id::new("settings-test-slider"), zoom_control.rect));
-                    let _ = zoom_control;
-                    ui.label(RichText::new("Este menú conserva su escala mientras esté abierto. Al volver a abrirlo usará la escala nueva.").small().color(self.theme.muted));
-                    ui.add(egui::Slider::new(&mut self.prefs.chat_size, 14.0..=22.0).step_by(1.).text("Texto de mensajes"));
-                    ui.checkbox(&mut self.prefs.compact, "Diseño compacto");
-                    ui.separator();
-                    ui.label(RichText::new("Perfiles y adornos").strong());
-                    ui.checkbox(&mut self.prefs.color_name_emojis, "Emojis en color en nombres y estados");
-                    ui.checkbox(&mut self.prefs.show_server_tags, "Mostrar etiquetas oficiales de servidor");
-                    ui.checkbox(&mut self.prefs.highlight_profiles, "Resaltar nombres y perfiles al interactuar");
-                    ui.checkbox(&mut self.prefs.lightweight_appearance, "Modo ligero de adornos");
-                    ui.label(RichText::new("El modo ligero conserva el texto de las etiquetas, con un fondo plano y sin emblemas.").small().color(self.theme.muted));
-                    ui.separator();
-                    ui.label(RichText::new("Notificaciones y escritura").strong());
-                    ui.checkbox(&mut self.prefs.windows_notifications, "Notificaciones de mensajes y llamadas en Windows");
-                    ui.checkbox(&mut self.prefs.send_typing, "Enviar indicador de escritura");
-                    ui.label(RichText::new("Se respetan No molestar y las conversaciones silenciadas. Pulsar un aviso abre el chat sin responder llamadas.").small().color(self.theme.muted));
-                    ui.separator();
-                    ui.label(RichText::new("Colores y fondos").strong());
-                    for field in [ColorField::Background, ColorField::Separator, ColorField::Accent] { self.color_row(ui, field); }
-                    ui.horizontal_wrapped(|ui| {
-                        for (name, bg, line, accent) in [("Discord", "#313338", "#45474D", "#5865F2"), ("Noche azul", "#13263A", "#36516A", "#54BDFF"), ("Bosque", "#142B25", "#386652", "#60D49A"), ("Claro", "#F1F3F6", "#ABB4C1", "#4055CB")] {
-                            if ui.button(name).clicked() { self.prefs.background = bg.into(); self.prefs.separator = line.into(); self.prefs.accent_color = accent.into(); }
-                        }
-                    });
-                    ui.add(egui::Slider::new(&mut self.prefs.opacity, 0.2..=1.).step_by(0.01).text("Opacidad de fondos"));
-                    ui.label(RichText::new("La transparencia de los fondos permite ver las ventanas de detrás. El texto, los iconos y los medios conservan su opacidad.").small().color(self.theme.muted));
-                    let mut blur = self.prefs.blur_fraction();
-                    if ui.add(egui::Slider::new(&mut blur, 0.0..=1.0).step_by(0.01).fixed_decimals(2).text("Intensidad de desenfoque")).changed() { self.prefs.set_blur_fraction(blur); }
-                    ui.label(RichText::new("Mezcla gradualmente el fondo original con el desenfoque de Windows. El texto, las líneas y los medios permanecen nítidos. Con fondos opacos el efecto no se activa.").small().color(self.theme.muted));
-                    if let Some(error) = &self.backdrop.error { ui.colored_label(ui.visuals().error_fg_color, error); }
-                    ui.separator();
-                    ui.label(RichText::new("Imágenes y animaciones").strong());
-                    ui.checkbox(&mut self.prefs.allow_gif_playback, "Permitir animaciones GIF y emojis personalizados");
-                    ui.checkbox(&mut self.prefs.reduce_motion, "Reducir movimiento");
-                    ui.label(RichText::new("Los emojis personalizados se animan sólo al pasar el puntero por su sección visible.").small().color(self.theme.muted));
-                    let limit_setting = ui.group(|ui| {
-                        ui.label("Descarga de imágenes y GIFs");
-                        ui.add(egui::Slider::new(&mut self.prefs.image_download_limit_mib, 1..=super::media_limit::MAX_MIB).suffix(" MiB").text("Límite por archivo"));
-                        ui.label(RichText::new("Se aplica a vistas previas, reproducción, visor, copia y guardado de originales. Los límites de resolución y fotogramas siguen vigentes. No cambia el tamaño permitido al enviar adjuntos.").small().color(self.theme.muted));
-                    }).response;
-                    #[cfg(test)]
-                    ctx.data_mut(|data| data.insert_temp(egui::Id::new("settings-image-limit-rect"), limit_setting.rect.intersect(ui.clip_rect())));
-                    if ctx.data_mut(|data| data.remove_temp::<bool>(egui::Id::new("settings-focus-image-limit"))).unwrap_or(false) {
-                        ui.scroll_to_rect_animation(limit_setting.rect, Some(egui::Align::Center), egui::style::ScrollAnimation::none());
+                let pages = ["Interfaz", "Colores", "Multimedia", "Actividad"];
+                let section_id = egui::Id::new("appearance-section");
+                let mut page = ctx.data(|d| {
+                    if d.get_temp::<bool>(egui::Id::new("settings-focus-image-limit")).unwrap_or(false) {
+                        2
+                    } else {
+                        d.get_temp::<usize>(section_id).unwrap_or(0).min(pages.len()-1)
                     }
-                    ui.separator();
-                    ui.label(RichText::new("Actividad de juegos y Discord RPC").strong());
-                    if ui.button(if state.game_activity_enabled { "Ocultar actividad de juego en Discord" } else { "Mostrar actividad de juego en Discord" }).clicked() { self.simple("toggle-game-activity"); }
-                    ui.checkbox(&mut self.prefs.detect_games, "Detectar juegos y recibir Discord RPC en este equipo");
-                    if !state.game_detection_note.is_empty() { ui.label(RichText::new(&state.game_detection_note).small().color(self.theme.muted)); }
-                    ui.label(RichText::new("Se reconocen ejecutables y ventanas de juegos compatibles y se recibe su actividad por Discord RPC local. No se lee la memoria de los juegos ni se guarda la lista de procesos. Sólo se comparte actividad cuando es visible en Discord y tu estado permite mostrarla.").small().color(self.theme.muted));
-                    if !state.custom_activity_label.is_empty() { ui.label(format!("Actividad actual: {}", state.custom_activity_label)); }
-                    if ui.button("Publicar actividad personalizada…").clicked() { self.prompt_for("Actividad personalizada", "Nombre que se publicará como «Jugando a…». Tiene prioridad sobre la detección automática.", "custom-activity", "", "", "", false); }
-                    if ui.button("Quitar actividad personalizada").clicked() { self.simple("custom-activity"); }
+                });
+                ui.horizontal_wrapped(|ui| {
+                    for (i, title) in pages.into_iter().enumerate() {
+                        if theme::tab(ui, &self.theme, title, page == i).clicked() { page = i; }
+                    }
+                });
+                ctx.data_mut(|d| d.insert_temp(section_id, page));
+                ui.add_space(8.);
+                let footer = if ui.available_width() < 380. { 104. } else { 60. };
+                // Account for wrapped tabs and the window title in the same logical
+                // coordinate space as the opening zoom.
+                let body_height = (ui.available_height() - footer).clamp(36., 476.);
+                theme::vertical_scroll(ui).id_salt(("appearance-settings-scroll",page))
+                    .auto_shrink([false,false]).max_height(body_height).show(ui, |ui| {
+                    match page {
+                    0 => {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(theme::author_text("Densidad", 14.));
+                            for (compact,label) in [(false,"Cómoda"),(true,"Compacta")] {
+                                if theme::tab(ui,&self.theme,label,self.prefs.compact==compact).clicked() {
+                                    self.prefs.compact = compact;
+                                }
+                            }
+                        });
+                        let zoom_control = ui.add(egui::Slider::new(&mut self.prefs.zoom, 0.8..=1.5).step_by(0.05).text("Escala de interfaz"));
+                        #[cfg(test)]
+                        ctx.data_mut(|data| data.insert_temp(egui::Id::new("settings-test-slider"), zoom_control.rect));
+                        let _ = zoom_control;
+                        ui.add(egui::Slider::new(&mut self.prefs.chat_size, 14.0..=22.0).step_by(1.).text("Texto de mensajes"));
+                        ui.add_space(4.);
+                        theme::toggle_row(ui, &self.theme, "Cerrar a la bandeja de Windows",
+                            "Al cerrar con X o Alt+F4 siguen activos la llamada, el micrófono, la cámara y la pantalla que compartas. Para terminar, elige Salir de NotDiscord.", &mut self.prefs.close_to_tray);
+                        theme::toggle_row(ui, &self.theme, "Emojis en color",
+                            "Usa los emojis de Windows en nombres y estados.", &mut self.prefs.color_name_emojis);
+                        theme::toggle_row(ui, &self.theme, "Etiquetas de servidor",
+                            "Muestra la etiqueta junto al nombre cuando hay espacio.", &mut self.prefs.show_server_tags);
+                        theme::toggle_row(ui, &self.theme, "Resaltar perfiles",
+                            "Destaca la fila al pasar el cursor.", &mut self.prefs.highlight_profiles);
+                        theme::toggle_row(ui, &self.theme, "Modo ligero",
+                            "Omite emblemas, fondos de nombre y portadas de juegos.", &mut self.prefs.lightweight_appearance);
+                        theme::toggle_row(ui, &self.theme, "Reducir movimiento",
+                            "Detiene las animaciones automáticas. Puedes reproducir GIF manualmente.", &mut self.prefs.reduce_motion);
+                    }
+                    1 => {
+                        ui.label(RichText::new("Vista previa de colores").strong());
+                        ui.label("Cancelar recupera el tema anterior.");
+                        for field in [ColorField::Background, ColorField::Separator, ColorField::Accent] { self.color_row(ui, field); }
+                        ui.horizontal_wrapped(|ui| {
+                            for (name, bg, line, accent) in [("NotDiscord", "#232733", "#393F50", "#5865F2"), ("Discord", "#313338", "#45474D", "#5865F2"), ("Noche azul", "#13263A", "#36516A", "#54BDFF"), ("Bosque", "#142B25", "#386652", "#60D49A"), ("Claro", "#F1F3F6", "#ABB4C1", "#4055CB")] {
+                                if ui.button(name).clicked() { self.prefs.background = bg.into(); self.prefs.separator = line.into(); self.prefs.accent_color = accent.into(); }
+                            }
+                        });
+                        ui.add(egui::Slider::new(&mut self.prefs.opacity, 0.2..=1.).step_by(0.01).text("Opacidad de fondos"));
+                        ui.label(RichText::new("La transparencia de los fondos permite ver las ventanas de detrás. El texto, los iconos y los medios conservan su opacidad.").small().color(self.theme.muted));
+                        let mut blur = self.prefs.blur_fraction();
+                        if ui.add(egui::Slider::new(&mut blur, 0.0..=1.0).step_by(0.01).fixed_decimals(2).text("Intensidad de desenfoque")).changed() { self.prefs.set_blur_fraction(blur); }
+                        ui.label(RichText::new("Mezcla gradualmente el fondo original con el desenfoque de Windows. El texto, las líneas y los medios permanecen nítidos. Con fondos opacos el efecto no se activa.").small().color(self.theme.muted));
+                        if let Some(error) = &self.backdrop.error { ui.colored_label(ui.visuals().error_fg_color, error); }
+                        ui.separator();
+                    }
+                    2 => {
+                        ui.horizontal_wrapped(|ui| {
+                            if ui.button("Voz, vídeo y dispositivos").clicked() { self.open_media(); }
+                            if ui.button("Sonidos de eventos").clicked() { self.dialog = Some(Dialog::Sounds); }
+                        });
+                        ui.separator();
+                        theme::toggle_row(ui, &self.theme, "Permitir animaciones GIF y emojis personalizados",
+                            "Un solo GIF se reproduce a la vez. Los emojis animados se activan al pasar el cursor.", &mut self.prefs.allow_gif_playback);
+                        let limit_setting = ui.group(|ui| {
+                            ui.label("Descarga de imágenes y GIFs");
+                            ui.add(egui::Slider::new(&mut self.prefs.image_download_limit_mib, 1..=super::media_limit::MAX_MIB).suffix(" MiB").text("Límite por archivo"));
+                            ui.label(RichText::new("Se aplica a vistas previas, reproducción, visor, copia y guardado de originales. Los límites de resolución y fotogramas siguen vigentes. No cambia el tamaño permitido al enviar adjuntos.").small().color(self.theme.muted));
+                        }).response;
+                        #[cfg(test)]
+                        ctx.data_mut(|data| data.insert_temp(egui::Id::new("settings-image-limit-rect"), limit_setting.rect.intersect(ui.clip_rect())));
+                        if ctx.data_mut(|data| data.remove_temp::<bool>(egui::Id::new("settings-focus-image-limit"))).unwrap_or(false) {
+                            ui.scroll_to_rect_animation(limit_setting.rect, Some(egui::Align::Center), egui::style::ScrollAnimation::none());
+                        }
+                        ui.separator();
+                    }
+                    _ => {
+                        theme::toggle_row(ui,&self.theme,"Notificaciones de Windows",
+                            "Respeta No molestar y los chats silenciados. Abrir un aviso no responde la llamada.",&mut self.prefs.windows_notifications);
+                        theme::toggle_row(ui,&self.theme,"Indicador de escritura",
+                            "Permite que los participantes vean cuándo escribes.",&mut self.prefs.send_typing);
+                        ui.label(RichText::new("Actividad de juegos y Discord RPC").strong());
+                        if ui.button(if state.game_activity_enabled { "Ocultar actividad de juego en Discord" } else { "Mostrar actividad de juego en Discord" }).clicked() { self.simple("toggle-game-activity"); }
+                        ui.checkbox(&mut self.prefs.detect_games, "Detectar juegos y recibir Discord RPC en este equipo");
+                        if !state.game_detection_note.is_empty() { ui.label(RichText::new(&state.game_detection_note).small().color(self.theme.muted)); }
+                        ui.label(RichText::new("Se reconocen ejecutables y ventanas de juegos compatibles y se recibe su actividad por Discord RPC local. No se lee la memoria de los juegos ni se guarda la lista de procesos. Sólo se comparte actividad cuando es visible en Discord y tu estado permite mostrarla.").small().color(self.theme.muted));
+                        if !state.custom_activity_label.is_empty() { ui.label(format!("Actividad actual: {}", state.custom_activity_label)); }
+                        if ui.button("Publicar actividad personalizada…").clicked() { self.prompt_for("Actividad personalizada", "Nombre que se publicará como «Jugando a…». Tiene prioridad sobre la detección automática.", "custom-activity", "", "", "", false); }
+                        if ui.button("Quitar actividad personalizada").clicked() { self.simple("custom-activity"); }
+                    }
+                    }
                 });
                 ui.separator();
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     if ui.button("Restablecer").clicked() { self.prefs = Preferences::default(); }
+                    let spare = ui.max_rect().right() - ui.cursor().left() - 220.;
+                    if spare > 0. { ui.add_space(spare); }
                     if ui.button("Cancelar").clicked() { if let Some(p) = self.settings_backup.take() { self.prefs = p; } close = true; }
-                    if ui.button("Guardar").clicked() || super::input_ownership::take_action(ctx,"appearance-save") {
+                    if ui.add(theme::primary(&self.theme,"Guardar cambios")).clicked() || super::input_ownership::take_action(ctx,"appearance-save") {
                         if theme::parse_color(&self.prefs.background).is_none() || theme::parse_color(&self.prefs.separator).is_none() || theme::parse_color(&self.prefs.accent_color).is_none() { self.error = "Usa colores como #10151C.".into(); }
                         else { match self.prefs.save(&self.data_dir) { Ok(()) => { self.settings_backup = None; self.send("ui-settings", "", serde_json::to_string(&self.prefs).unwrap_or_default(), "", ""); close = true; }, Err(e) => self.error = e } }
                     }
@@ -332,6 +371,36 @@ mod tests {
         let visible=ctx.data(|data|data.get_temp::<egui::Rect>(egui::Id::new("settings-image-limit-rect"))).unwrap();
         assert!(visible.is_positive() && visible.height()>60.,"The setting must be in the settings viewport after clicking its warning: {visible:?}");
         assert!(ctx.data(|data|data.get_temp::<bool>(egui::Id::new("settings-focus-image-limit"))).is_none(),"The one-shot deep link must not override subsequent manual settings scrolling");
+    }
+    #[test]
+    fn settings_footer_remains_visible_at_minimum_size_and_high_zoom() {
+        for (width,height,zoom) in [(1280.,800.,1.), (760.,650.,1.), (760.,650.,1.25), (760.,650.,1.5)] {
+            let (mut app,_,_commands) = super::super::tests::harness();
+            let ctx = app.ctx.clone();
+            app.prefs.zoom = zoom;
+            app.theme.apply(&ctx,&app.prefs);
+            let state = AppSnapshot::welcome();
+            app.dialog = Some(Dialog::Settings);
+            let bounds = egui::Rect::from_min_size(egui::Pos2::ZERO,egui::vec2(width,height)/zoom);
+            for page in 0usize..4 {
+                ctx.data_mut(|d|d.insert_temp(egui::Id::new("appearance-section"), page));
+                let mut frame = None;
+                for _ in 0..6 {
+                    frame = Some(ctx.run(egui::RawInput{screen_rect:Some(bounds),..Default::default()},|ctx| {
+                        app.draw_modal_barrier(ctx);
+                        app.draw_dialog(ctx, &state);
+                    }));
+                }
+                let frame=frame.unwrap();
+                for label in ["Restablecer","Cancelar","Guardar cambios"] {
+                    assert!(frame.shapes.iter().any(|item| match &item.shape {
+                        egui::Shape::Text(t) if t.galley.job.text==label => bounds.intersect(item.clip_rect).expand(1.)
+                            .contains_rect(t.galley.mesh_bounds.translate(t.pos.to_vec2())),
+                        _ => false
+                    }), "{label} clipped on page {page} at {width}x{height} zoom {zoom}");
+                }
+            }
+        }
     }
     #[test]
     fn open_settings_cancel_the_global_zoom_in_physical_coordinates() {

@@ -1,5 +1,7 @@
 #![cfg(windows_platform)]
 
+// NotDiscord change, 2026-12-03: post redraw requests when the HWND is hidden.
+
 use std::cell::Cell;
 use std::ffi::c_void;
 use std::mem::{self, MaybeUninit};
@@ -59,7 +61,9 @@ use crate::platform_impl::platform::dpi::{
     dpi_to_scale_factor, enable_non_client_dpi_scaling, hwnd_dpi,
 };
 use crate::platform_impl::platform::drop_handler::FileDropHandler;
-use crate::platform_impl::platform::event_loop::{self, ActiveEventLoop, DESTROY_MSG_ID};
+use crate::platform_impl::platform::event_loop::{
+    self, ActiveEventLoop, DESTROY_MSG_ID, HIDDEN_REDRAW_MSG_ID,
+};
 use crate::platform_impl::platform::icon::{self, IconType, WinCursor};
 use crate::platform_impl::platform::ime::ImeContext;
 use crate::platform_impl::platform::keyboard::KeyEventBuilder;
@@ -150,6 +154,16 @@ impl Window {
 
     #[inline]
     pub fn request_redraw(&self) {
+        if unsafe { IsWindowVisible(self.window) } == 0 {
+            // Hidden Windows HWNDs do not receive ordinary WM_PAINT. Deliver
+            // explicit redraws through the event queue, without waking idle UI.
+            let mut state = self.window_state.lock().unwrap();
+            if !state.hidden_redraw_requested {
+                state.hidden_redraw_requested =
+                    unsafe { PostMessageW(self.window, HIDDEN_REDRAW_MSG_ID.get(), 0, 0) } != 0;
+            }
+            return;
+        }
         // NOTE: mark that we requested a redraw to handle requests during `WM_PAINT` handling.
         self.window_state.lock().unwrap().redraw_requested = true;
         unsafe {

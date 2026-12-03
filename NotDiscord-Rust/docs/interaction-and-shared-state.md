@@ -152,9 +152,14 @@ handoff seguro existente; no adquiere la exclusión de las ventanas principales.
 Un mutex de admisión serializa los inicios y otro mantiene la propiedad de la
 instancia de escritorio por usuario. El protocolo y su espacio de nombres están
 preparados para ambas variantes, pero en esta entrega sólo NotDiscord los
-implementa. Entre instancias que implementan el protocolo, la nueva señala un evento de cierre y
-espera la liberación de la propiedad antes de abrir preferencias, sesión,
-conexiones o multimedia. No se termina forzosamente ningún proceso.
+implementa. Desde la 0.17.0, abrir de nuevo el mismo ejecutable, versión, canal
+de actualización y directorio de datos restaura la ventana existente. La
+solicitud de activación puede quedar pendiente durante el arranque. Si esa
+instancia está terminando, el nuevo inicio espera a que libere la propiedad.
+Entre instancias diferentes que implementan el protocolo, la nueva señala un
+evento de cierre ordenado y espera la liberación de la propiedad antes de abrir
+preferencias, sesión, conexiones o multimedia. El protocolo evita terminar
+procesos por la fuerza.
 
 La instancia anterior intenta guardar los cambios de ajustes que estén abiertos
 antes de cerrar. Si falla, muestra el error y permite reintentar, conservando la
@@ -182,6 +187,28 @@ documentan en [updates.md](updates.md). La correspondencia definida es
 `NotDiscord` para la variante estándar y `codex/notdiscord-plus` para Plus.
 La rama y el cliente de Plus no reciben esta entrega; la comprobación e
 instalación nuevas se entregan únicamente con NotDiscord.
+
+## Bandeja de Windows
+
+El ajuste **Cerrar a la bandeja de Windows** empieza desactivado. Una vez
+guardado, la X principal y Alt+F4 ocultan la ventana si Windows confirma la
+presencia del icono. Minimizar conserva su comportamiento habitual y la X de
+una ventana auxiliar sólo cierra esa ventana. Al ocultar la ventana se
+conservan los borradores en memoria, el estado de los medios y la recepción de
+eventos. Las animaciones y superficies ordinarias dejan de dibujarse. Se puede
+restaurar la misma ventana desde el icono, el menú o un segundo lanzamiento.
+Si Explorer reinicia, NotDiscord recupera el icono o muestra la ventana para
+mantener un acceso. El punto verde y el texto del icono indican medios activos
+sin mostrar nombres.
+
+**Buscar actualizaciones…** consulta con el mismo gestor de la ventana y
+presenta el resultado en la bandeja. **Salir de NotDiscord** ejecuta el cierre
+ordenado. Si hay borradores o envíos pendientes, restaura la ventana y pide
+confirmación para descartar los borradores y salir. Los borradores permanecen
+disponibles si se continúa en la sesión. El cierre durante una descarga impide
+iniciar el instalador. Si ya se inició la preparación, la salida se coordina
+con el resultado del instalador. El fin de sesión de Windows y el reinicio de
+una actualización pasan al cierre real.
 
 ## Continuación de entrada 0.7.0
 

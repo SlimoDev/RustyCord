@@ -8,7 +8,8 @@ use std::{
     ffi::c_void,
     os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, atomic::{AtomicBool, Ordering}},
+    thread::JoinHandle,
     time::{Duration, Instant},
 };
 type Handle = *mut c_void;
@@ -17,9 +18,11 @@ unsafe extern "system" {
     fn CreateMutexW(attributes: *const c_void, initial: i32, name: *const u16) -> Handle;
     fn ReleaseMutex(handle: Handle) -> i32;
     fn CreateEventW(attributes: *const c_void, manual: i32, initial: i32, name: *const u16) -> Handle;
+    fn OpenEventW(access: u32, inherit: i32, name: *const u16) -> Handle;
     fn SetEvent(handle: Handle) -> i32;
     fn ResetEvent(handle: Handle) -> i32;
     fn WaitForSingleObject(handle: Handle, milliseconds: u32) -> u32;
+    fn WaitForMultipleObjects(count: u32, handles: *const Handle, wait_all: i32, milliseconds: u32) -> u32;
     fn OpenProcess(access: u32, inherit: i32, pid: u32) -> Handle;
     fn QueryFullProcessImageNameW(process: Handle, flags: u32, path: *mut u16, length: *mut u32) -> i32;
 }
@@ -39,17 +42,65 @@ fn owned(handle: Handle) -> Result<OwnedHandle, String> {
     if handle.is_null() { Err("Windows no pudo coordinar las instancias de NotDiscord.".into()) }
     else { Ok(unsafe { OwnedHandle::from_raw_handle(handle) }) }
 }
-pub struct ShutdownSignal { event: OwnedHandle }
+pub struct ShutdownSignal {
+    event: OwnedHandle,
+    activation: OwnedHandle,
+    retiring: OwnedHandle,
+    activate_pending: AtomicBool,
+}
 impl ShutdownSignal {
     pub fn requested(&self) -> bool { unsafe { WaitForSingleObject(self.event.as_raw_handle(), 0) == WAIT_OBJECT } }
+
+    pub fn take_activation(&self) -> bool {
+        self.activate_pending.swap(false, Ordering::AcqRel)
+            || unsafe { WaitForSingleObject(self.activation.as_raw_handle(), 0) == WAIT_OBJECT }
+    }
+
+    pub fn mark_retiring(&self) {
+        unsafe { SetEvent(self.retiring.as_raw_handle()); }
+    }
+
+    pub fn wake_ui(self: &Arc<Self>, ctx: &eframe::egui::Context) -> Result<InstanceWatcher, String> {
+        let stop = Arc::new(owned(unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) })?);
+        let thread_stop = Arc::clone(&stop);
+        let signal = Arc::clone(self);
+        let ctx = ctx.clone();
+        let thread = std::thread::Builder::new().name("notdiscord-instance".into()).spawn(move || {
+            let mut handles = [thread_stop.as_raw_handle(), signal.activation.as_raw_handle(), signal.event.as_raw_handle()];
+            let mut count = handles.len() as u32;
+            loop {
+                match unsafe { WaitForMultipleObjects(count, handles.as_mut_ptr(), 0, u32::MAX) } {
+                    1 => signal.activate_pending.store(true, Ordering::Release),
+                    2 => count = 2, // The manual-reset close event stays signaled for the UI.
+                    _ => break,
+                }
+                ctx.request_repaint_of(eframe::egui::ViewportId::ROOT);
+            }
+        }).map_err(|_| "No se pudo escuchar los cambios de instancia.")?;
+        Ok(InstanceWatcher { stop, thread: Some(thread) })
+    }
+}
+
+pub struct InstanceWatcher {
+    stop: Arc<OwnedHandle>,
+    thread: Option<JoinHandle<()>>,
+}
+impl Drop for InstanceWatcher {
+    fn drop(&mut self) {
+        unsafe { SetEvent(self.stop.as_raw_handle()); }
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
 }
 struct HeldMutex(OwnedHandle);
 impl Drop for HeldMutex {
     fn drop(&mut self) { unsafe { ReleaseMutex(self.0.as_raw_handle()); } }
 }
 pub struct InstanceGuard {
-    _ownership: HeldMutex,
     signal: Arc<ShutdownSignal>,
+    _ownership: HeldMutex,
+    identity: String,
     replaced: bool,
 }
 fn namespace() -> Result<String, String> {
@@ -67,11 +118,21 @@ pub fn coordination_names() -> Result<(String, String), String> {
 impl InstanceGuard {
     pub fn signal(&self) -> Arc<ShutdownSignal> { self.signal.clone() }
     pub fn replaced_previous(&self) -> bool { self.replaced }
+    pub fn activation_identity(&self) -> &str { &self.identity }
 
-    pub fn acquire(_data: &Path, executable_root: &Path) -> Result<Self, String> {
+    pub fn acquire(data: &Path, executable_root: &Path) -> Result<Option<Self>, String> {
         // Both editions and explicit portable data roots use the same per-user
         // ownership namespace; offline preview processes never acquire it.
         let prefix = namespace()?;
+        let executable = std::env::current_exe().map_err(|_| "No se pudo identificar el ejecutable.")?;
+        let executable = std::fs::canonicalize(&executable).unwrap_or(executable);
+        let fingerprint = format!("{}\0{}\0{}\0{}",
+            executable.to_string_lossy().to_lowercase(), data.to_string_lossy().to_lowercase(),
+            crate::updates::source_branch(), crate::updates::installed_version());
+        let digest = format!("{:x}", Sha256::digest(fingerprint.as_bytes()));
+        let identity = format!("{prefix}.Activate.{}", &digest[..24]);
+        let activation_name = wide(&identity);
+        let retiring_name = wide(&format!("{identity}.Retiring"));
         let admission = owned(unsafe { CreateMutexW(std::ptr::null(), 0, wide(&format!("{prefix}.Admission")).as_ptr()) })?;
         wait_mutex(&admission, None)?;
         let _admission = HeldMutex(admission);
@@ -82,9 +143,27 @@ impl InstanceGuard {
         match status {
             WAIT_OBJECT | WAIT_ABANDONED => {},
             WAIT_TIMEOUT => {
-                replaced = true;
-                if unsafe { SetEvent(event.as_raw_handle()) } == 0 { return Err("No se pudo solicitar el cierre de la instancia anterior.".into()); }
-                wait_mutex(&ownership, Some("La instancia anterior está guardando sus cambios y cerrando las conexiones. Espera a que termine. Si no responde, ciérrala normalmente y pulsa Reintentar."))?;
+                // Same executable, channel, version and data root. Even while
+                // the first window is starting, the pending activation survives.
+                if let Ok(existing) = owned(unsafe { OpenEventW(0x0002, 0, activation_name.as_ptr()) }) {
+                    let active = owned(unsafe { OpenEventW(0x00100000, 0, retiring_name.as_ptr()) })
+                        .is_ok_and(|retiring| unsafe { WaitForSingleObject(retiring.as_raw_handle(), 0) == WAIT_TIMEOUT });
+                    if !active {
+                        // The first process may close this handle between our
+                        // two opens, just ahead of releasing the owner mutex.
+                        wait_mutex(&ownership, Some("NotDiscord está terminando de cerrar. Espera a que libere sus conexiones y pulsa Reintentar."))?;
+                    } else {
+                        crate::tray::allow_activation_foreground(&identity);
+                        if unsafe { SetEvent(existing.as_raw_handle()) } != 0 {
+                            return Ok(None);
+                        }
+                        return Err("No se pudo activar la instancia abierta.".into());
+                    }
+                } else {
+                    replaced = true;
+                    if unsafe { SetEvent(event.as_raw_handle()) } == 0 { return Err("No se pudo solicitar el cierre de la instancia anterior.".into()); }
+                    wait_mutex(&ownership, Some("La instancia anterior está guardando sus cambios y cerrando las conexiones. Espera a que termine. Si no responde, ciérrala normalmente y pulsa Reintentar."))?;
+                }
             },
             _ => return Err("No se pudo comprobar la instancia anterior.".into()),
         }
@@ -101,7 +180,17 @@ impl InstanceGuard {
             }
         }
         if unsafe { ResetEvent(event.as_raw_handle()) } == 0 { return Err("No se pudo preparar el cierre coordinado.".into()); }
-        Ok(Self { _ownership: ownership, signal: Arc::new(ShutdownSignal { event }), replaced })
+        let activation = owned(unsafe { CreateEventW(std::ptr::null(), 0, 0, activation_name.as_ptr()) })?;
+        let retiring = owned(unsafe { CreateEventW(std::ptr::null(), 1, 0, retiring_name.as_ptr()) })?;
+        if unsafe { ResetEvent(retiring.as_raw_handle()) } == 0 {
+            return Err("No se pudo preparar la activación de NotDiscord.".into());
+        }
+        Ok(Some(Self {
+            _ownership: ownership,
+            signal: Arc::new(ShutdownSignal { event, activation, retiring, activate_pending: AtomicBool::new(false) }),
+            identity,
+            replaced,
+        }))
     }
 }
 fn ask_retry(text: &str) -> bool {

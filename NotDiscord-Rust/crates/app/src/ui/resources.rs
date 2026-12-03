@@ -73,6 +73,7 @@ struct MediaGeometry {
 enum PictureSource {
     Remote(String),
     Local(PathBuf),
+    StickerPreview(String),
 }
 struct PictureRequest {
     generation: u64,
@@ -562,6 +563,7 @@ enum PreparedImage {
     Local(PathBuf),
     Cached(avatar_cache::CachedAvatar, String),
     Download(EncodedSpool, String, reqwest::header::HeaderMap),
+    StickerPreview(EncodedSpool),
 }
 fn prepare_source(
     source: &PictureSource,
@@ -571,6 +573,10 @@ fn prepare_source(
 ) -> Result<PreparedImage, String> {
     match source {
         PictureSource::Local(path) => Ok(PreparedImage::Local(path.clone())),
+        PictureSource::StickerPreview(url) => {
+            let (spool, _) = download_spool(url, limit.min(512 * 1024), cancelled)?;
+            Ok(PreparedImage::StickerPreview(spool))
+        }
         PictureSource::Remote(url) => {
             if let Some(cached) = cache.and_then(|cache| cache.lookup(url, unix_now())) {
                 return Ok(PreparedImage::Cached(cached, url.clone()));
@@ -587,6 +593,7 @@ fn decode_prepared(
 ) -> PictureResult {
     match prepared {
         PreparedImage::Local(path) => decode_file(&path, side),
+        PreparedImage::StickerPreview(spool) => decode_sticker_preview(spool.path(), side),
         PreparedImage::Cached(cached, url) => {
             let result = decode_file(cached.path(), side);
             drop(cached);
@@ -607,6 +614,21 @@ fn decode_prepared(
             result
         }
     }
+}
+fn decode_sticker_preview(path: &Path, side: u32) -> PictureResult {
+    let mut reader = image::ImageReader::open(path).and_then(image::ImageReader::with_guessed_format)
+        .map_err(|_| "No se pudo leer la vista previa del sticker.")?;
+    if !matches!(reader.format(), Some(image::ImageFormat::Png | image::ImageFormat::Gif)) {
+        return Err("Formato de vista previa no disponible.".into());
+    }
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(512);
+    limits.max_image_height = Some(512);
+    limits.max_alloc = Some(2 * 1024 * 1024);
+    reader.limits(limits);
+    let pixels = reader.decode().map_err(|_| "Vista previa dañada o demasiado grande.")?
+        .thumbnail(side, side).into_rgba8();
+    Ok((pixels.width(), pixels.height(), pixels.into_raw()))
 }
 fn avatar_download_url(url: &str, width: u32) -> String {
     let Ok(mut value) = url::Url::parse(url) else {
@@ -1148,6 +1170,27 @@ impl Pictures {
             return None;
         };
         self.texture_source(image_key(url, width), source, side_bucket(width))
+    }
+    pub(super) fn sticker_preview(&mut self, sticker: &notdiscord_core::models::ChatSticker) -> Option<TextureHandle> {
+        let url = sticker.preview_url_sized(64)?;
+        const SUFFIX: &str = "\tsticker-preview";
+        const RETAINED_THUMBNAILS: usize = 16;
+        let key = format!("{url}{SUFFIX}");
+        if !self.textures.contains_key(&key) {
+            if self.pending.iter().any(|key| key.ends_with(SUFFIX))
+                || self.failed.contains_key(&key)
+                || self.failures.state(&key, false, false, false) != admission::State::Fresh
+                || self.visuals_suspended()
+            { return None; }
+            if self.textures.keys().filter(|key| key.ends_with(SUFFIX)).count() >= RETAINED_THUMBNAILS {
+                let oldest = self.textures.iter().filter(|(key, _)| key.ends_with(SUFFIX))
+                    .min_by_key(|(_, (_, _, used))| *used).map(|(key, _)| key.clone());
+                if let Some(oldest) = oldest && let Some((_, bytes, _)) = self.textures.remove(&oldest) {
+                    self.used = self.used.saturating_sub(bytes);
+                }
+            }
+        }
+        self.texture_source(key, PictureSource::StickerPreview(url), 64)
     }
     /// Only a path explicitly supplied by the local file picker/paste flow may use this entry point.
     pub fn texture_path(&mut self, path: &Path, width: u32) -> Option<TextureHandle> {

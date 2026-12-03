@@ -338,10 +338,14 @@ impl ChatSticker {
     /// Static thumbnail. Format 3 (Lottie) is not an image and must not be
     /// passed to a bitmap decoder. A name remains available for every format.
     pub fn preview_url(&self) -> Option<String> {
+        self.preview_url_sized(128)
+    }
+    pub fn preview_url_sized(&self, side: u32) -> Option<String> {
         if !crate::parsing::valid_id(&self.id) { return None; }
+        let side = side.clamp(32, 128).next_power_of_two();
         match self.format_type {
-            1 | 2 => Some(format!("https://cdn.discordapp.com/stickers/{}.png?size=128", self.id)),
-            4 => Some(format!("https://media.discordapp.net/stickers/{}.gif?size=128", self.id)),
+            1 | 2 => Some(format!("https://cdn.discordapp.com/stickers/{}.png?size={side}", self.id)),
+            4 => Some(format!("https://media.discordapp.net/stickers/{}.gif?size={side}", self.id)),
             _ => None,
         }
     }

@@ -334,7 +334,9 @@ impl NotDiscordUi {
             .iter()
             .enumerate()
             {
-                ui.selectable_value(&mut editor.section, index as u8, *label);
+                if theme::tab(ui, &self.theme, label, editor.section == index as u8).clicked() {
+                    editor.section = index as u8;
+                }
             }
         });
         ui.separator();
@@ -386,7 +388,7 @@ impl NotDiscordUi {
                 for (value,name) in ["No analizar","Miembros sin rol","Todos los miembros"].iter().enumerate(){ui.selectable_value(&mut editor.filter,value as i32,*name);}
             });
             egui::ComboBox::from_label("Notificaciones predeterminadas").selected_text(if editor.notifications==0{"Todos los mensajes"}else{"Solo menciones"}).show_ui(ui,|ui|{ui.selectable_value(&mut editor.notifications,0,"Todos los mensajes");ui.selectable_value(&mut editor.notifications,1,"Solo menciones");});
-            if ui.button("Guardar configuración general").clicked() || super::input_ownership::take_action(ui.ctx(),"guild-general"){self.guild_write(&settings.guild_id,"general","",json!({"name":editor.name.trim(),"description":editor.description,"verification_level":editor.verification,"explicit_content_filter":editor.filter,"default_message_notifications":editor.notifications}));}
+            if ui.add(theme::primary(&self.theme,"Guardar configuración general")).clicked() || super::input_ownership::take_action(ui.ctx(),"guild-general"){self.guild_write(&settings.guild_id,"general","",json!({"name":editor.name.trim(),"description":editor.description,"verification_level":editor.verification,"explicit_content_filter":editor.filter,"default_message_notifications":editor.notifications}));}
         });
     }
     fn guild_roles_editor(
@@ -660,7 +662,7 @@ impl NotDiscordUi {
                     if value!=old{editor.overwrite_allow&=!bit;editor.overwrite_deny&=!bit;if value==1{editor.overwrite_allow|=bit;}else if value== -1{editor.overwrite_deny|=bit;}}
                 }
                 ui.horizontal(|ui|{
-                    if ui.button("Guardar permisos del canal").clicked(){self.guild_write(&settings.guild_id,"overwrite",&editor.overwrite_role,json!({"channel_id":editor.channel,"type":0,"allow":editor.overwrite_allow.to_string(),"deny":editor.overwrite_deny.to_string()}));}
+                    if ui.add(theme::primary(&self.theme,"Guardar permisos del canal")).clicked(){self.guild_write(&settings.guild_id,"overwrite",&editor.overwrite_role,json!({"channel_id":editor.channel,"type":0,"allow":editor.overwrite_allow.to_string(),"deny":editor.overwrite_deny.to_string()}));}
                     if ui.button("Eliminar sobrescritura…").clicked(){self.confirm("Heredar permisos del servidor","¿Eliminar la sobrescritura de este rol en el canal?",write_action(&settings.guild_id,"overwrite-delete",&editor.overwrite_role,json!({"channel_id":editor.channel})));}
                 });
             });
@@ -755,7 +757,7 @@ impl NotDiscordUi {
             ui.add(bordered(
                 egui::TextEdit::singleline(&mut editor.nickname).char_limit(32),
             ).submit_action("guild-nickname"));
-            if ui.button("Guardar apodo").clicked() || super::input_ownership::take_action(ui.ctx(),"guild-nickname") {
+            if ui.add(theme::primary(&self.theme,"Guardar apodo")).clicked() || super::input_ownership::take_action(ui.ctx(),"guild-nickname") {
                 self.guild_write(
                     &settings.guild_id,
                     "nickname",

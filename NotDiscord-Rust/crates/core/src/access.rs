@@ -240,6 +240,25 @@ impl GuildAccess {
         rules.sort();
         member_list_hash(rules.join(",").as_bytes()).to_string()
     }
+    pub fn can_use_external_stickers(&self, channel: &Value, parent: Option<&Value>) -> bool {
+        let effective = if matches!(i(channel, "type"), 10 | 11 | 12) {
+            parent.unwrap_or(&Value::Null)
+        } else {
+            channel
+        };
+        let confirmed = self.base_permissions == u64::MAX
+            || effective["permission_overwrites"].as_array().is_some_and(|overwrites| {
+                overwrites.len() <= 1000 && overwrites.iter().all(|overwrite| {
+                    matches!(overwrite["type"].as_u64(), Some(0 | 1))
+                        && overwrite["id"].as_str().is_some_and(crate::parsing::valid_id)
+                        && ["allow", "deny"].iter().all(|key| {
+                            overwrite[*key].as_str().is_some_and(|bits| bits.parse::<u64>().is_ok())
+                        })
+                })
+            });
+        confirmed && self.evaluate(channel, parent).can_send
+            && self.channel_permissions(effective) & (1u64 << 37) != 0
+    }
     pub fn decorate(&self, channel: &Value, parent: Option<&Value>) -> NavItem {
         let mut n = crate::parsing::channel(channel);
         let bits = self.channel_permissions(if matches!(i(channel, "type"), 10 | 11 | 12) {
@@ -308,6 +327,20 @@ mod tests {
         let p = a.evaluate(&json!({"type":0}), None);
         assert!(p.can_view && p.can_read_history);
         assert!(!p.can_send && !p.can_react && !p.can_attach)
+    }
+    #[test]
+    fn external_stickers_follow_the_channel_overwrite_and_thread_parent() {
+        let bits = (1 << 10) | (1 << 11) | (1u64 << 37) | (1u64 << 38);
+        let acl = GuildAccess::from_values(&base(bits), &json!({}), "1");
+        let denied = json!({"type":0,"permission_overwrites":[{"id":"1","type":1,"deny":(1u64 << 37).to_string(),"allow":"0"}]});
+        let open = json!({"type":0,"permission_overwrites":[]});
+        let thread = json!({"type":11});
+        assert!(acl.can_use_external_stickers(&open, None));
+        assert!(acl.can_use_external_stickers(&thread, Some(&open)));
+        assert!(!acl.can_use_external_stickers(&denied, None));
+        assert!(!acl.can_use_external_stickers(&thread, Some(&denied)));
+        assert!(!acl.can_use_external_stickers(&thread, None));
+        assert!(!acl.can_use_external_stickers(&json!({"type":0}), None));
     }
     #[test]
     fn thread_private_and_parent() {

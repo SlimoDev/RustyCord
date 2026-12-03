@@ -223,7 +223,7 @@ impl NotDiscordUi {
                         ui.horizontal(|ui| {
                             ui.small(format!("{} / 128", editor.status.chars().count()));
                             if ui
-                                .add_enabled(!state.demo, egui::Button::new("Guardar estado"))
+                                .add_enabled(!state.demo, theme::primary(&self.theme, "Guardar estado"))
                                 .clicked() || !state.demo && super::input_ownership::take_action(ui.ctx(),"profile-status")
                             {
                                 let token = uuid::Uuid::new_v4().to_string();
@@ -276,7 +276,7 @@ impl NotDiscordUi {
                             if ui
                                 .add_enabled(
                                     !state.demo && length <= 190,
-                                    egui::Button::new("Guardar biografía"),
+                                    theme::primary(&self.theme, "Guardar biografía"),
                                 )
                                 .clicked()
                             {

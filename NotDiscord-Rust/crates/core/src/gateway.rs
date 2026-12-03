@@ -686,6 +686,7 @@ fn retained_dispatch(kind: &str) -> bool {
             | "THREAD_MEMBERS_UPDATE"
             | "GUILD_CREATE"
             | "GUILD_UPDATE"
+            | "GUILD_STICKERS_UPDATE"
             | "GUILD_DELETE"
             | "CHANNEL_RECIPIENT_ADD"
             | "CHANNEL_RECIPIENT_REMOVE"

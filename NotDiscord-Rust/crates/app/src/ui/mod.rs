@@ -12,6 +12,7 @@ mod markdown_cache;
 mod text_budget;
 pub(crate) mod timestamps;
 mod text_viewer;
+mod stickers;
 mod txt_import;
 mod sound_settings;
 mod media_limit;
@@ -367,6 +368,7 @@ pub struct NotDiscordUi {
     call_picker_choice: Option<String>,
     call_picker_preview_paused: bool,
     picker: Option<Picker>,
+    sticker_picker: Option<stickers::Picker>,
     time_picker: Option<timestamps::Picker>,
     picker_history: PickerHistory,
     remote_gif_favorites: Vec<Value>,
@@ -562,6 +564,7 @@ impl NotDiscordUi {
             call_picker_choice: None,
             call_picker_preview_paused: false,
             picker: None,
+            sticker_picker: None,
             time_picker: None,
             picker_history: PickerHistory::default(),
             remote_gif_favorites: Vec::new(),
@@ -821,7 +824,7 @@ impl NotDiscordUi {
             .latest_snapshot
             .as_ref()
             .and_then(|slot| slot.lock().ok()?.take());
-        for _ in 0..128 {
+        for index in 0..128 {
             let update = if let Some(snapshot) = latest.take() {
                 UiUpdate::Snapshot(snapshot)
             } else {
@@ -830,6 +833,11 @@ impl NotDiscordUi {
                 };
                 update
             };
+            if index == 127 {
+                // Ordered results may share one wake with more than one batch.
+                // Keep servicing them even if there is no visible window.
+                ctx.request_repaint_of(egui::ViewportId::ROOT);
+            }
             match update {
                 UiUpdate::LatestSnapshot(slot) => {
                     self.latest_snapshot = Some(slot);
@@ -1026,6 +1034,7 @@ impl NotDiscordUi {
                     self.latest_scroll_version = snapshot.latest_messages_version;
                     self_presence::project_snapshot(ctx, &mut snapshot);
                     self.state = snapshot;
+                    self.sync_sticker_picker();
                     self.sync_call_source_picker();
                     if latest_scroll && self.state.view == "chat" {
                         self.prepare_latest_scroll();
@@ -1085,6 +1094,7 @@ impl NotDiscordUi {
         }
     }
     fn data_update(&mut self, kind: &str, data: Value) {
+        if kind == "sticker-picker" { self.receive_sticker_picker(data); return; }
         if kind == "presence-result" { self.presence_result(&data); return; }
         if kind == "presence-discrepancy" { self.presence_discrepancy(&data); return; }
         if kind == "edit-result" { self.edit_result(&data); return; }
@@ -1635,12 +1645,65 @@ fn update_would_interrupt_call(state: &AppSnapshot) -> bool {
 
 impl eframe::App for NotDiscordUi {
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        self.update_desktop(ctx, frame, false);
+    }
+}
+
+impl NotDiscordUi {
+    pub fn close_to_tray(&self) -> bool {
+        self.settings_backup.as_ref().unwrap_or(&self.prefs).close_to_tray
+    }
+
+    pub fn tray_hint_seen(&self) -> bool {
+        self.prefs.tray_hint_seen
+    }
+
+    pub fn record_tray_hint(&mut self) {
+        self.prefs.tray_hint_seen = true;
+        // The editor may be previewing unsaved changes. Keep the marker in the
+        // persisted preferences without implicitly committing that preview.
+        let accepted = if let Some(backup) = &mut self.settings_backup {
+            backup.tray_hint_seen = true;
+            backup
+        } else {
+            &mut self.prefs
+        };
+        let _ = accepted.save(&self.data_dir);
+    }
+
+    pub fn media_active(&self) -> bool {
+        update_would_interrupt_call(&self.state)
+    }
+
+    pub fn has_message_drafts(&self) -> bool {
+        self.drafts.values().any(|draft| {
+            !draft.text.is_empty() || draft.reply.is_some() || !draft.paths.is_empty()
+        }) || !self.sent_drafts.is_empty()
+    }
+
+    pub fn prepare_user_exit(&mut self) -> Result<(), String> {
+        self.cancel_color_editor();
+        let preview = self.settings_backup.as_ref().map(|accepted| {
+            std::mem::replace(&mut self.prefs, accepted.clone())
+        });
+        let result = self.prepare_orderly_close();
+        if result.is_err() && let Some(preview) = preview {
+            self.prefs = preview;
+        }
+        result
+    }
+
+    pub fn updater(&mut self) -> &mut crate::updates::UpdateManager {
+        &mut self.updater
+    }
+
+    pub fn update_desktop(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame, hidden: bool) {
         // Reap completed text loads even after their window closes/minimizes;
         // cancellation alone cannot release an active worker's resource lease.
         self.poll_text_jobs();
         self.updater.poll(ctx,self.preview.is_none());
         crate::platform::remember_root_window(ctx, frame);
-        let minimized = ctx.input(|input| input.viewport().minimized.unwrap_or(false));
+        let minimized = hidden || ctx.input(|input| input.viewport().minimized.unwrap_or(false));
         let suspension_changed = self.pictures.visuals_suspended() != minimized;
         if suspension_changed{notdiscord_core::diagnostics::record(notdiscord_core::diagnostics::Component::App,notdiscord_core::diagnostics::Code::VisibilityChanged,notdiscord_core::diagnostics::Phase::Present,u64::from(minimized));}
         self.pictures.set_visual_suspended(minimized);
@@ -1654,6 +1717,7 @@ impl eframe::App for NotDiscordUi {
             self.search_focused = false;
             self.mention_closed = true;
             self.close_content_picker();
+            self.close_sticker_picker();
             ctx.memory_mut(|memory| {
                 if let Some(focused) = memory.focused() { memory.surrender_focus(focused); }
             });
@@ -1692,16 +1756,6 @@ impl eframe::App for NotDiscordUi {
             }
         }
         self.process_updates(ctx);
-        if self.updater.take_shutdown_request() {
-            if update_would_interrupt_call(&self.state) {
-                self.updater.cancel_prepared("Termina la llamada antes de instalar la actualización.");
-            } else {
-                match self.prepare_orderly_close() {
-                    Ok(())=>ctx.send_viewport_cmd(egui::ViewportCommand::Close),
-                    Err(error)=>self.updater.cancel_prepared(error),
-                }
-            }
-        }
         if !matches!(self.dialog, Some(Dialog::GameProfile(_))) {
             self.game_mentions.close_profile();
         }

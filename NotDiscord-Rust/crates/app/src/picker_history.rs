@@ -9,6 +9,11 @@ fn utf16_len(value: &str) -> usize {
     value.encode_utf16().count()
 }
 const MAX_HISTORY_BYTES:u64=1024*1024;
+fn clean_sticker_recents<'a>(entries: impl Iterator<Item = &'a str>) -> Vec<String> {
+    let mut seen = HashSet::new();
+    entries.filter(|id| notdiscord_core::parsing::valid_id(id) && seen.insert(*id))
+        .take(notdiscord_core::stickers::MAX_RECENTS).map(str::to_owned).collect()
+}
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]
 #[serde(default, rename_all = "PascalCase")]
 pub struct PickerValue {
@@ -38,6 +43,8 @@ pub struct PickerValues {
     pub gif_favorites: Vec<PickerValue>,
     pub gif_recent: Vec<PickerValue>,
     pub gif_remote_removals: Vec<RemoteRemoval>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub sticker_recent: Vec<String>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize, Default, PartialEq, Eq)]
 #[serde(rename_all = "PascalCase")]
@@ -77,6 +84,9 @@ impl PickerHistory {
             gif_favorites: entries("GifFavorites"),
             gif_recent: entries("GifRecent"),
             gif_remote_removals: removals,
+            sticker_recent: clean_sticker_recents(
+                notdiscord_core::parsing::items(&raw["StickerRecent"]).iter().filter_map(serde_json::Value::as_str),
+            ),
         };
         Self::clean(&mut data.emoji_recent, 10, false);
         Self::clean(&mut data.gif_favorites, 100, true);
@@ -88,6 +98,13 @@ impl PickerHistory {
         Self { path, data, load_error }
     }
     pub fn load_error(&self)->Option<&str>{self.load_error.as_deref()}
+    pub fn recent_sticker(&mut self, id: &str) -> Result<(), String> {
+        let recents = clean_sticker_recents(std::iter::once(id).chain(self.data.sticker_recent.iter().map(String::as_str)));
+        if recents == self.data.sticker_recent { return Ok(()); }
+        let mut updated = self.data.clone();
+        updated.sticker_recent = recents;
+        self.commit(updated)
+    }
     pub fn valid(value: &PickerValue, gif: bool) -> bool {
         let length = utf16_len(&value.value);
         length > 0

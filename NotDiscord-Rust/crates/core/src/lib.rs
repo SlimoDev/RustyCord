@@ -20,6 +20,7 @@ mod rate_limits;
 pub mod safety;
 pub mod search;
 pub mod settings_proto;
+pub mod stickers;
 pub mod video;
 pub mod uploads;
 

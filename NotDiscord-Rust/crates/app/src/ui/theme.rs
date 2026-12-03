@@ -163,6 +163,8 @@ pub struct Preferences {
     pub zoom: f32,
     pub chat_size: f32,
     pub compact: bool,
+    pub close_to_tray: bool,
+    pub tray_hint_seen: bool,
     pub color_name_emojis: bool,
     pub show_server_tags: bool,
     pub highlight_profiles: bool,
@@ -172,6 +174,8 @@ pub struct Preferences {
     pub image_download_limit_mib: u32,
     pub windows_notifications: bool,
     pub send_typing: bool,
+    // Preserve the collapsed sidebar in pre-toggle preference files.
+    #[serde(default)]
     pub show_dm_profile: bool,
     pub show_group_members: bool,
     pub show_server_members: bool,
@@ -180,14 +184,16 @@ pub struct Preferences {
 impl Default for Preferences {
     fn default() -> Self {
         Self {
-            background: "#313338".into(),
-            separator: "#25262B".into(),
+            background: "#232733".into(),
+            separator: "#393F50".into(),
             accent_color: "#5865F2".into(),
             opacity: 1.,
             blur: 0.,
             zoom: 1.,
             chat_size: 16.,
             compact: false,
+            close_to_tray: false,
+            tray_hint_seen: false,
             color_name_emojis: true,
             show_server_tags: true,
             highlight_profiles: true,
@@ -197,7 +203,7 @@ impl Default for Preferences {
             image_download_limit_mib: super::media_limit::DEFAULT_MIB,
             windows_notifications: true,
             send_typing: true,
-            show_dm_profile: false,
+            show_dm_profile: true,
             show_group_members: true,
             show_server_members: true,
             detect_games: true,
@@ -221,6 +227,16 @@ impl Preferences {
     }
     pub fn load(directory: &Path) -> Self {
         let mut preferences: Self = crate::storage::read_json(&directory.join("ui-settings.json"), 16384);
+        // Only the previous stock color triplet migrates. Custom colors,
+        // panel visibility, opacity and scale survive the design update.
+        if preferences.background.eq_ignore_ascii_case("#313338")
+            && preferences.separator.eq_ignore_ascii_case("#25262B")
+            && preferences.accent_color.eq_ignore_ascii_case("#5865F2")
+        {
+            let defaults = Self::default();
+            preferences.background = defaults.background;
+            preferences.separator = defaults.separator;
+        }
         preferences.normalize();
         preferences
     }
@@ -258,6 +274,8 @@ pub struct Theme {
     pub base: Color32,
     pub panel: Color32,
     pub rail: Color32,
+    pub chrome: Color32,
+    pub header: Color32,
     pub surface: Color32,
     pub hover: Color32,
     pub selected: Color32,
@@ -268,6 +286,68 @@ pub struct Theme {
     pub accent_surface: Color32,
     pub input: Color32,
 }
+pub(super) fn primary(theme: &Theme, text: &str) -> egui::Button<'static> {
+    egui::Button::new(egui::RichText::new(text.to_owned()).strong().color(Color32::WHITE))
+        .fill(theme.accent_surface)
+        .min_size(egui::vec2(0., 36.))
+}
+
+pub(super) fn gradient(ui: &egui::Ui, rect: egui::Rect, first: Color32, last: Color32) {
+    if !ui.is_rect_visible(rect) { return; }
+    let mut mesh = egui::Mesh::default();
+    mesh.colored_vertex(rect.left_top(), first);
+    mesh.colored_vertex(rect.right_top(), last);
+    mesh.colored_vertex(rect.right_bottom(), last);
+    mesh.colored_vertex(rect.left_bottom(), first);
+    mesh.add_triangle(0, 1, 2);
+    mesh.add_triangle(2, 3, 0);
+    ui.painter().add(egui::Shape::mesh(mesh));
+}
+
+pub(super) fn tab(ui: &mut egui::Ui, theme: &Theme, title: &str, selected: bool) -> egui::Response {
+    let response = ui.add(egui::Button::new(egui::RichText::new(title).strong())
+        .fill(if selected { theme.selected } else { theme.header })
+        .min_size(egui::vec2(0., 36.)));
+    if selected {
+        let r = response.rect.shrink2(egui::vec2(8., 2.));
+        ui.painter().hline(r.x_range(), r.bottom(), egui::Stroke::new(2_f32, theme.accent));
+    }
+    response.widget_info(|| egui::WidgetInfo::selected(
+        egui::WidgetType::SelectableLabel, ui.is_enabled(), selected, title));
+    response
+}
+
+/// One hit target and accessible checkbox for both the explanation and the switch.
+pub(super) fn toggle_row(ui: &mut egui::Ui, theme: &Theme, title: &str, hint: &str, value: &mut bool) {
+    let width = ui.available_width();
+    let text_width = (width - 76.).max(10.);
+    let title_galley = ui.painter().layout(title.to_owned(), author_font_id(14.), theme.ink, text_width);
+    let hint_galley = ui.painter().layout(hint.to_owned(), egui::FontId::proportional(12.), theme.muted, text_width);
+    let height = title_galley.size().y + hint_galley.size().y + 20.;
+    let (rect, mut r) = ui.allocate_exact_size(egui::vec2(width, height.max(52.)), egui::Sense::click());
+    if r.clicked() {
+        *value = !*value;
+        r.mark_changed();
+    }
+    r.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Checkbox, ui.is_enabled(), *value, title));
+    if !ui.is_rect_visible(rect) { return; }
+    let paint = ui.painter();
+    if r.hovered() { paint.rect_filled(rect, 8., theme.surface); }
+    if r.has_focus() {
+        paint.rect_stroke(rect, 8., egui::Stroke::new(2_f32, theme.accent), egui::StrokeKind::Inside);
+    }
+    let top = rect.left_top() + egui::vec2(8., 8.);
+    let next = top + egui::vec2(0., title_galley.size().y + 4.);
+    paint.galley(top, title_galley, theme.ink);
+    paint.galley(next, hint_galley, theme.muted);
+    let center = rect.right_center() - egui::vec2(30., 0.);
+    let track = egui::Rect::from_center_size(center, egui::vec2(44., 24.));
+    paint.rect_filled(track, 12., if *value { theme.accent_surface } else { theme.input });
+    paint.rect_stroke(track, 12., egui::Stroke::new(1_f32, if *value { theme.accent } else { theme.muted }), egui::StrokeKind::Inside);
+    paint.circle_filled(center + egui::vec2(if *value {10.} else {-10.}, 0.), 8., if *value {Color32::WHITE} else {theme.muted});
+    paint.hline(rect.x_range(), rect.bottom(), egui::Stroke::new(1_f32, theme.line));
+}
+
 pub fn parse_color(s: &str) -> Option<Color32> {
     let h = s.strip_prefix('#')?;
     if h.len() != 6 || !h.is_ascii() {
@@ -358,7 +438,7 @@ fn readable(c: Color32, surfaces: &[Color32], min: f64, toward: Color32) -> Colo
 }
 impl Theme {
     pub fn from_preferences(p: &Preferences) -> Self {
-        let base = parse_color(&p.background).unwrap_or(Color32::from_rgb(49, 51, 56));
+        let base = parse_color(&p.background).unwrap_or(Color32::from_rgb(35, 39, 51));
         let light = luminance(base) > 0.35;
         let toward = if light {
             Color32::BLACK
@@ -373,13 +453,15 @@ impl Theme {
         let accent = parse_color(&p.accent_color).unwrap_or(Color32::from_rgb(88, 101, 242));
         let mut all = [
             base,
-            mix(base, Color32::BLACK, if light { 0.04 } else { 0.10 }),
-            mix(base, Color32::BLACK, if light { 0.09 } else { 0.34 }),
-            mix(base, toward, 0.055),
-            mix(base, toward, 0.11),
-            mix(base, toward, 0.15),
+            mix(base, Color32::BLACK, if light { 0.04 } else { 0.18 }),
+            mix(base, Color32::BLACK, if light { 0.09 } else { 0.40 }),
+            mix(base, toward, 0.075),
+            mix(base, toward, 0.12),
+            mix(mix(base, toward, 0.07), accent, 0.21),
             mix(base, near, 0.20),
             mix(base, near, 0.10),
+            mix(base, Color32::BLACK, if light { 0.12 } else { 0.48 }),
+            mix(base, Color32::BLACK, if light { 0.02 } else { 0.09 }),
         ];
         for surface in &mut all {
             let a = luminance(*surface);
@@ -392,6 +474,8 @@ impl Theme {
             base: surface_alpha(all[0], p.opacity),
             panel: surface_alpha(all[1], p.opacity),
             rail: surface_alpha(all[2], p.opacity),
+            chrome: surface_alpha(all[8], p.opacity),
+            header: surface_alpha(all[9], p.opacity),
             surface: surface_alpha(all[3], p.opacity),
             hover: surface_alpha(all[4], p.opacity),
             selected: surface_alpha(all[5], p.opacity),
@@ -416,7 +500,7 @@ impl Theme {
                 if light {
                     Color32::from_rgb(80, 83, 91)
                 } else {
-                    Color32::from_rgb(172, 177, 185)
+                    Color32::from_rgb(190, 199, 219)
                 },
                 &all,
                 4.5,
@@ -454,7 +538,16 @@ impl Theme {
         style.visuals.widgets.noninteractive.bg_stroke = egui::Stroke::new(1.0_f32, self.line);
         style.visuals.widgets.inactive.bg_stroke = egui::Stroke::NONE;
         style.visuals.widgets.hovered.bg_stroke = egui::Stroke::NONE;
-        style.visuals.widgets.active.bg_stroke = egui::Stroke::NONE;
+        style.visuals.widgets.active.bg_stroke = egui::Stroke::new(1.5_f32, self.accent);
+        style.visuals.window_corner_radius = egui::CornerRadius::same(16);
+        style.visuals.menu_corner_radius = egui::CornerRadius::same(10);
+        for widget in [
+            &mut style.visuals.widgets.inactive, &mut style.visuals.widgets.hovered,
+            &mut style.visuals.widgets.active, &mut style.visuals.widgets.open,
+        ] {
+            widget.corner_radius = egui::CornerRadius::same(8);
+            widget.expansion = 0.;
+        }
         style.visuals.widgets.open.bg_stroke = egui::Stroke::NONE;
         style.visuals.widgets.hovered.fg_stroke.color = self.ink;
         style.visuals.widgets.active.fg_stroke.color = self.ink;
@@ -466,8 +559,13 @@ impl Theme {
         style.visuals.hyperlink_color = self.accent;
         style.visuals.interact_cursor = Some(egui::CursorIcon::PointingHand);
         style.animation_time = if p.reduce_motion { 0. } else { egui::Style::default().animation_time };
-        style.spacing.item_spacing = egui::vec2(7., if p.compact { 3. } else { 5. });
-        style.spacing.button_padding = egui::vec2(9., 7.);
+        style.spacing.item_spacing = egui::vec2(8., 4.);
+        style.spacing.button_padding = egui::vec2(8., if p.compact { 6. } else { 8. });
+        style.spacing.window_margin = egui::Margin::same(16);
+        style.spacing.menu_margin = egui::Margin::same(8);
+        style.spacing.interact_size.y = 24.;
+        style.text_styles.insert(egui::TextStyle::Small, egui::FontId::proportional(12.));
+        style.text_styles.insert(egui::TextStyle::Heading, egui::FontId::proportional(18.));
         // Solid bars reserve their gutter, so hovering never covers content or
         // changes either the track width or the handle width. Equal floating
         // widths also preserve that contract in a locally floated ScrollArea.
@@ -500,6 +598,26 @@ impl Theme {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn migration_changes_only_the_old_stock_triplet() {
+        let dir = std::env::temp_dir().join(format!("notdiscord-colors-{}", uuid::Uuid::new_v4()));
+        let mut previous = Preferences {
+            background: "#313338".into(), separator: "#25262b".into(),
+            zoom: 1.25, compact: true, show_dm_profile: false, ..Default::default()
+        };
+        previous.save(&dir).unwrap();
+        let migrated = Preferences::load(&dir);
+        assert_eq!(migrated.background, Preferences::default().background);
+        assert!(migrated.compact && !migrated.show_dm_profile && !migrated.close_to_tray);
+        assert_eq!(migrated.zoom, 1.25);
+        previous.accent_color = "#c354a1".into();
+        previous.save(&dir).unwrap();
+        let custom = Preferences::load(&dir);
+        assert_eq!((&custom.background, &custom.separator, &custom.accent_color),
+            (&previous.background, &previous.separator, &previous.accent_color));
+        std::fs::remove_file(dir.join("ui-settings.json")).unwrap();
+        std::fs::remove_dir(&dir).unwrap();
+    }
     #[test]
     fn image_limit_migrates_old_settings_normalizes_and_round_trips() {
         let old: Preferences = serde_json::from_value(serde_json::json!({"Compact":true})).unwrap();
@@ -595,13 +713,17 @@ mod tests {
         );
     }
     #[test]
-    fn baseline_surface_formula_is_preserved() {
+    fn design_has_distinct_layers_and_accent_selection() {
         let t = Theme::from_preferences(&Preferences::default());
-        assert_eq!(t.base, Color32::from_rgb(49, 51, 56));
-        assert_eq!(t.panel, Color32::from_rgb(44, 46, 50));
-        assert_eq!(t.rail, Color32::from_rgb(32, 34, 37));
-        assert_eq!(t.surface, Color32::from_rgb(60, 62, 67));
-        assert_eq!(t.selected, Color32::from_rgb(80, 82, 86));
+        assert_eq!(t.base, Color32::from_rgb(35, 39, 51));
+        assert!(luminance(t.chrome) < luminance(t.rail));
+        assert!(luminance(t.rail) < luminance(t.panel));
+        assert!(luminance(t.panel) < luminance(t.header));
+        assert!(luminance(t.header) < luminance(t.base));
+        assert!(luminance(t.base) < luminance(t.surface));
+        assert_ne!(t.selected, t.hover);
+        let custom = Preferences { accent_color: "#339090".into(), ..Default::default() };
+        assert_ne!(t.selected, Theme::from_preferences(&custom).selected);
     }
     #[test]
     fn text_keeps_baseline_contrast_for_dark_light_and_extreme_colors() {
@@ -613,7 +735,7 @@ mod tests {
             let t = Theme::from_preferences(&p);
             for ink in [t.ink, t.muted, t.accent] {
                 for surface in [
-                    t.base, t.panel, t.rail, t.surface, t.hover, t.selected, t.input,
+                    t.chrome, t.header, t.base, t.panel, t.rail, t.surface, t.hover, t.selected, t.input,
                 ] {
                     let a = luminance(ink);
                     let b = luminance(surface);

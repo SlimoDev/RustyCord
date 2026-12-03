@@ -1,3 +1,5 @@
+// NotDiscord change, 2026-12-03: coalesce redraws requested for hidden HWNDs.
+
 use crate::dpi::{PhysicalPosition, PhysicalSize, Size};
 use crate::icon::Icon;
 use crate::keyboard::ModifiersState;
@@ -52,6 +54,7 @@ pub(crate) struct WindowState {
 
     // Flag whether redraw was requested.
     pub redraw_requested: bool,
+    pub hidden_redraw_requested: bool,
 
     pub dragging: bool,
 
@@ -173,6 +176,7 @@ impl WindowState {
             is_active: false,
             is_focused: false,
             redraw_requested: false,
+            hidden_redraw_requested: false,
 
             dragging: false,
 

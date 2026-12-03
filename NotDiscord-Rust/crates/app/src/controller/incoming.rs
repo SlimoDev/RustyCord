@@ -427,6 +427,9 @@ impl Controller {
             }
             "GUILD_CREATE"|"GUILD_UPDATE"|"GUILD_DELETE" => {
                 let guild = s(&value, "id");
+                if kind == "GUILD_DELETE" || value.get("stickers").is_some() || value.get("premium_tier").is_some() {
+                    self.invalidate_sticker_catalogue(Some(&guild));
+                }
                 self.invalidate_guild_editor(&guild);
                 if kind=="GUILD_DELETE" {
                     self.emoji_cache.remove(&guild);
@@ -536,6 +539,7 @@ impl Controller {
                     if guild==self.state.selected_guild_id {self.data("guild-emojis",serde_json::to_value(list).unwrap());self.publish();}
                 }
             }
+            "GUILD_STICKERS_UPDATE" => self.invalidate_sticker_catalogue(Some(&s(&value, "guild_id"))),
             "USER_UPDATE" => {
                 let p = parsing::person(&value);
                 self.remember(p.clone());
@@ -545,6 +549,7 @@ impl Controller {
                     if let Some(entitlement)=value.get("premium_type") {
                         let premium=entitlement.as_i64().filter(|premium|(0..=3).contains(premium)).and_then(|premium|i32::try_from(premium).ok());
                         self.premium=premium.unwrap_or(0);self.state.upload_limit.premium_type=premium;self.refresh_emoji_access();
+                        self.invalidate_sticker_catalogue(None);
                     }
                 }
                 self.decorate_dms();
@@ -702,6 +707,7 @@ impl Controller {
             }
             "GUILD_MEMBER_REMOVE" => {
                 let guild=s(&value,"guild_id");let user=s(&value["user"],"id");
+                if user == self.me() { self.invalidate_sticker_catalogue(Some(&guild)); }
                 self.state.guild_voice_members.retain(|member|member.guild_id!=guild||member.user.id!=user);
                 if guild==self.state.selected_guild_id{
                     self.state.guild_nicknames.remove(&user);

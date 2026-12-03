@@ -1,4 +1,5 @@
 use super::*;
+use super::shell::{Icon, icon_button_styled};
 use eframe::egui::{self, Color32, RichText};
 use serde_json::json;
 fn participant_speaking(state:&AppSnapshot,participant:&CallParticipant,channel:&str,attempt:u64,incoming:bool)->bool {
@@ -86,9 +87,10 @@ impl NotDiscordUi {
         let ink = call_ink(background);
         let budget = max_height.max(28.);
         let compact = budget < 230.;
-        egui::Frame::new().fill(background).corner_radius(8).inner_margin(egui::Margin::same(14)).show(ui,|ui| {
+        egui::Frame::new().fill(background).corner_radius(12).inner_margin(egui::Margin::same(14)).show(ui,|ui| {
             ui.set_width(ui.available_width());
             let width=ui.available_width();
+            ui.spacing_mut().button_padding.y = 5.;
             let gap=ui.spacing().item_spacing.y;
             let control_height=call_controls_height(ui,width);
             let expanded=ui.ctx().data(|data|data.get_temp::<CallExpansion>(egui::Id::new("call-expanded-video")))
@@ -288,96 +290,15 @@ impl NotDiscordUi {
     ) {
         let width = ui.available_width();
         let button_height = call_button_height(ui);
-        let permissions = ui.ctx().data(|data| data.get_temp::<Value>(egui::Id::new("voice-permissions"))).unwrap_or(Value::Null);
-        let may_speak = permissions["speak"].as_bool().unwrap_or(true);
-        let may_video = permissions["video"].as_bool().unwrap_or(true);
-        let controls = [
-            (
-                if state.self_mute {
-                    "Activar micrófono"
-                } else {
-                    "Silenciar micrófono"
-                },
-                if state.self_mute {
-                    "Activar mic."
-                } else {
-                    "Silenciar"
-                },
-                state.voice_connected && !testing && (state.self_mute || may_speak),
-                "toggle-mute",
-            ),
-            (
-                if state.self_deaf {
-                    "Reactivar audio"
-                } else {
-                    "Ensordecer"
-                },
-                if state.self_deaf {
-                    "Activar audio"
-                } else {
-                    "Ensordecer"
-                },
-                state.voice_connected && !testing,
-                "toggle-deafen",
-            ),
-            (
-                if state.screen_paused {
-                    "Cancelar pantalla en pausa"
-                } else if state.screen_sharing || state.screen_preparing {
-                    "Dejar de compartir"
-                } else {
-                    "Compartir pantalla"
-                },
-                if state.screen_sharing || state.screen_preparing {
-                    "Cerrar pantalla"
-                } else {
-                    "Pantalla"
-                },
-                !testing
-                    && (state.screen_sharing || state.screen_preparing || state.voice_connected && may_video),
-                "share",
-            ),
-            (
-                if state.camera_enabled {
-                    "Apagar cámara"
-                } else if state.camera_preparing {
-                    "Cancelar cámara en preparación"
-                } else {
-                    "Encender cámara"
-                },
-                if state.camera_enabled || state.camera_preparing {
-                    "Cerrar cámara"
-                } else {
-                    "Cámara"
-                },
-                state.camera_enabled || state.camera_preparing || state.voice_connected && may_video,
-                "toggle-camera",
-            ),
-            ("Salir de la llamada", "Salir", true, "disconnect-voice"),
-        ];
+        let controls = call_controls(ui, state, testing);
         if one_row {
             theme::horizontal_scroll(ui)
                 .id_salt("call-controls-horizontal")
                 .auto_shrink([false, true])
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
-                        for (label, short, enabled, action) in controls {
-                            let text = RichText::new(short);
-                            let text = if action == "disconnect-voice" {
-                                text.color(Color32::from_rgb(242, 63, 67))
-                            } else {
-                                text
-                            };
-                            if ui
-                                .add_enabled(
-                                    enabled,
-                                    egui::Button::new(text).min_size(egui::vec2(0., button_height)),
-                                )
-                                .on_hover_text(label)
-                                .clicked()
-                            {
-                                self.simple(action);
-                            }
+                        for control in controls {
+                            control.text_button(self, ui, egui::vec2(0., button_height), false);
                         }
                     });
                 });
@@ -396,26 +317,8 @@ impl NotDiscordUi {
                 .max_col_width(cell)
                 .spacing(ui.spacing().item_spacing)
                 .show(ui, |ui| {
-                    for (index, (label, short, enabled, action)) in controls.into_iter().enumerate()
-                    {
-                        let text = RichText::new(if width < 720. { short } else { label });
-                        let text = if action == "disconnect-voice" {
-                            text.color(Color32::from_rgb(242, 63, 67))
-                        } else {
-                            text
-                        };
-                        if ui
-                            .add_enabled(
-                                enabled,
-                                egui::Button::new(text)
-                                    .truncate()
-                                    .min_size(egui::vec2(cell, button_height)),
-                            )
-                            .on_hover_text(label)
-                            .clicked()
-                        {
-                            self.simple(action);
-                        }
+                    for (index, control) in controls.into_iter().enumerate() {
+                        control.text_button(self, ui, egui::vec2(cell, button_height), width >= 720.);
                         if (index + 1) % columns == 0 {
                             ui.end_row();
                         }
@@ -1759,6 +1662,106 @@ fn call_tile_text_height(ui:&egui::Ui,width:f32,text:&str,style:&egui::TextStyle
     let font=style.resolve(ui.style());
     ui.fonts_mut(|fonts|fonts.layout(text.into(),font,Color32::WHITE,width.max(1.)).size().y)
 }
+#[derive(Clone, Copy)]
+pub(super) struct CallControl {
+    pub label: &'static str,
+    short: &'static str,
+    pub enabled: bool,
+    pub action: &'static str,
+    icon: Icon,
+    pub active: bool,
+}
+impl CallControl {
+    fn fill(self, theme: &Theme) -> Color32 {
+        match self.icon {
+            Icon::HangUp => Color32::from_rgb(161, 52, 76),
+            Icon::Screen | Icon::Video if self.active => Color32::from_rgb(34, 81, 66),
+            _ => theme.surface,
+        }
+    }
+
+    pub(super) fn icon_button(self, app: &mut NotDiscordUi, ui: &mut egui::Ui, size: f32) {
+        let fill = match self.icon {
+            Icon::HangUp => Some(self.fill(&app.theme)),
+            Icon::Video if self.active => Some(self.fill(&app.theme)),
+            _ => None,
+        };
+        if icon_button_styled(ui, self.icon, size, !self.enabled, false, fill, self.label).clicked() {
+            app.simple(self.action);
+        }
+    }
+
+    fn text_button(self, app: &mut NotDiscordUi, ui: &mut egui::Ui, size: egui::Vec2, long: bool) {
+        let label = if long { self.label } else { self.short };
+        let mut text = RichText::new(label).strong();
+        if matches!(self.icon, Icon::HangUp)
+            || self.active && matches!(self.icon, Icon::Screen | Icon::Video)
+        {
+            text = text.color(Color32::WHITE);
+        }
+        let response = ui.add_enabled(
+            self.enabled,
+            egui::Button::new(text).truncate().min_size(size).fill(self.fill(&app.theme)),
+        );
+        response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, self.enabled && ui.is_enabled(), self.label));
+        if response.on_hover_text(self.label).clicked() {
+            app.simple(self.action);
+        }
+    }
+}
+
+pub(super) fn call_controls(ui: &egui::Ui, state: &AppSnapshot, testing: bool) -> [CallControl; 5] {
+    let permissions = ui.ctx().data(|data| data.get_temp::<Value>(egui::Id::new("voice-permissions"))).unwrap_or(Value::Null);
+    let may_speak = permissions["speak"].as_bool().unwrap_or(true);
+    let may_video = permissions["video"].as_bool().unwrap_or(true);
+    let sharing = state.screen_sharing || state.screen_preparing || state.screen_paused;
+    let camera = state.camera_enabled || state.camera_preparing;
+    [
+        CallControl {
+            label: if state.self_mute { "Activar micrófono" } else { "Silenciar micrófono" },
+            short: if state.self_mute { "Activar mic." } else { "Silenciar" },
+            enabled: state.voice_connected && !testing && (state.self_mute || may_speak),
+            action: "toggle-mute",
+            icon: Icon::Mic,
+            active: state.self_mute,
+        },
+        CallControl {
+            label: if state.self_deaf { "Reactivar audio" } else { "Ensordecer" },
+            short: if state.self_deaf { "Activar audio" } else { "Ensordecer" },
+            enabled: state.voice_connected && !testing,
+            action: "toggle-deafen",
+            icon: Icon::Headphones,
+            active: state.self_deaf,
+        },
+        CallControl {
+            label: if state.screen_paused { "Cancelar pantalla en pausa" }
+                else if sharing { "Dejar de compartir" } else { "Compartir pantalla" },
+            short: if sharing { "Cerrar pantalla" } else { "Pantalla" },
+            enabled: !testing && (sharing || state.voice_connected && may_video),
+            action: "share",
+            icon: Icon::Screen,
+            active: sharing,
+        },
+        CallControl {
+            label: if state.camera_enabled { "Apagar cámara" }
+                else if state.camera_preparing { "Cancelar cámara en preparación" } else { "Encender cámara" },
+            short: if camera { "Cerrar cámara" } else { "Cámara" },
+            enabled: camera || state.voice_connected && may_video,
+            action: "toggle-camera",
+            icon: Icon::Video,
+            active: camera,
+        },
+        CallControl {
+            label: "Salir de la llamada",
+            short: "Salir",
+            enabled: true,
+            action: "disconnect-voice",
+            icon: Icon::HangUp,
+            active: false,
+        },
+    ]
+}
+
 fn call_controls_height(ui:&egui::Ui,width:f32)->f32 {
     let columns=((width+ui.spacing().item_spacing.x)/96.).floor().clamp(1.,5.) as usize;
     let rows=5_usize.div_ceil(columns);
@@ -1869,7 +1872,7 @@ fn call_button_height(ui: &egui::Ui) -> f32 {
                 + 2. * ui.spacing().button_padding.y
                 + 1.,
         )
-        .max(24.)
+        .max(32.)
 }
 fn call_background(base: Color32) -> Color32 {
     let [r, g, b, a] = base.to_srgba_unmultiplied();

@@ -270,7 +270,7 @@ pub(super) fn centered_dialog<'a>(
     size: Vec2,
 ) -> DialogWindow<'a> {
     let rect = centered_rect(ctx.content_rect(), size);
-    let inner = (rect.size() - egui::vec2(16., 40.)).max(Vec2::splat(1.));
+    let inner = (rect.size() - egui::vec2(32., 68.)).max(Vec2::splat(1.));
     let mut frame = egui::Frame::window(&ctx.style());
     // The shared content scroll area already owns its right-hand gutter.
     // Avoid another right padding outside that scrollbar.
@@ -1442,7 +1442,7 @@ impl NotDiscordUi {
                         if let Some(error) = &policy_error {ui.add(egui::Label::new(error).wrap());}
                         if let Some(error) = &field_error {ui.add(egui::Label::new(error).wrap());}
                         if action.kind=="member-moderation" && !self.dialog_error.is_empty() {ui.colored_label(self.theme.accent,&self.dialog_error);}
-                        if (ui.add_enabled(policy_error.is_none()&&field_error.is_none(),egui::Button::new("Continuar")).clicked() || enter)
+                        if (ui.add_enabled(policy_error.is_none()&&field_error.is_none(),theme::primary(&self.theme, "Continuar")).clicked() || enter)
                             && policy_error.is_none() && field_error.is_none() {
                             if action.kind == "member-moderation" {
                                 match self.member_moderation_submission(&action,state) {
@@ -1868,7 +1868,7 @@ impl NotDiscordUi {
                     }
                 });
                 ui.separator();
-                if ui.button("Buscar con estos filtros").clicked() || submit {
+                if ui.add(theme::primary(&self.theme, "Buscar con estos filtros")).clicked() || submit {
                     self.send(
                         "search",
                         "",
@@ -2465,7 +2465,7 @@ impl NotDiscordUi {
                         let query = picker.query.trim();
                         let enter = response.lost_focus()
                             && ui.input(|input| input.key_pressed(egui::Key::Enter));
-                        if (ui.add_enabled(!query.is_empty(), egui::Button::new("Buscar")).clicked() || enter)
+                        if (ui.add_enabled(!query.is_empty(), theme::primary(&self.theme,"Buscar")).clicked() || enter)
                             && !query.is_empty()
                         {
                             action = Some(GifPickerAction::Search(query.into()));
@@ -2478,7 +2478,7 @@ impl NotDiscordUi {
                             (GifMode::Recent, "Recientes"),
                             (GifMode::Favorites, "Guardados"),
                         ] {
-                            if ui.selectable_label(view.mode == mode, label).clicked() {
+                            if theme::tab(ui, &self.theme, label, view.mode == mode).clicked() {
                                 action = Some(GifPickerAction::Navigate(mode));
                             }
                         }
@@ -2785,26 +2785,23 @@ impl NotDiscordUi {
         }
         let mut open = !ctx.input(|input| input.key_pressed(egui::Key::Escape));
         let mut choice = None;
-        egui::Window::new("Emojis")
-            .id(egui::Id::new("content-picker"))
-            .order(egui::Order::Foreground)
+        centered_dialog(ctx, "Elegir emoji", "content-picker", egui::vec2(640., 584.))
             .open(&mut open)
-            .default_size([610., 580.])
-            .min_size([540., 420.])
-            .collapsible(false)
             .show(ctx, |ui| {
-                ui.heading("Elige un emoji");
+                ui.spacing_mut().item_spacing = egui::vec2(8., 8.);
                 ui.horizontal(|ui| {
-                    let response = ui.add(bordered(egui::TextEdit::singleline(&mut picker.query)));
+                    let width = (ui.available_width() - 88.).max(72.);
+                    let response = ui.add(bordered(egui::TextEdit::singleline(&mut picker.query)
+                        .hint_text("Buscar emoji").char_limit(150).desired_width(width)));
                     if response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                         picker.category = "search".into();
                     }
-                    if ui.button("Buscar").clicked() {
+                    if ui.add(theme::primary(&self.theme, "Buscar")).clicked() {
                         picker.category = "search".into();
                     }
                 });
                 {
-                    if !self.picker_history.emoji_recent.is_empty() {
+                    if picker.query.is_empty() && !self.picker_history.emoji_recent.is_empty() {
                         ui.label(
                             RichText::new("USADOS RECIENTEMENTE")
                                 .size(12.)
@@ -2833,7 +2830,7 @@ impl NotDiscordUi {
                         ui.separator();
                     }
                     let previous = picker.guild.clone();
-                    egui::ComboBox::from_label("Emojis")
+                    egui::ComboBox::from_label("Origen").truncate().width((ui.available_width()-108.).clamp(120.,240.))
                         .selected_text(if picker.guild.is_empty() {
                             "Windows · Unicode"
                         } else {
@@ -2876,14 +2873,15 @@ impl NotDiscordUi {
                         }
                         categories.sort_unstable();
                         egui::ComboBox::from_label("Categoría")
-                            .selected_text(&picker.category)
+                            .width((ui.available_width()-108.).clamp(120.,240.)).truncate()
+                            .selected_text(category_label(&picker.category))
                             .show_ui(ui, |ui| {
                                 ui.selectable_value(&mut picker.category, "all".into(), "Todos");
                                 for category in categories {
                                     ui.selectable_value(
                                         &mut picker.category,
                                         category.into(),
-                                        category,
+                                        category_label(category),
                                     );
                                 }
                             });
@@ -2901,13 +2899,17 @@ impl NotDiscordUi {
                             })
                             .collect::<Vec<_>>());
                         let count = filtered.as_ref().map_or(emojis.len(), Vec::len);
+                        let columns = (((ui.available_width()-16.) / 44.).floor() as usize).clamp(1, 16);
+                        if count == 0 {
+                            ui.label("No hay emojis que coincidan. Prueba otra categoría o palabra.");
+                        }
                         theme::vertical_scroll(ui)
                             .id_salt("unicode-items")
                             .max_height(360.)
-                            .show_rows(ui, 39., count.div_ceil(11), |ui, range| {
+                            .show_rows(ui, 36., count.div_ceil(columns), |ui, range| {
                                 for row in range {
                                     ui.horizontal(|ui| {
-                                        for index in row * 11..((row + 1) * 11).min(count) {
+                                        for index in row * columns..((row + 1) * columns).min(count) {
                                             let e = filtered.as_ref().map_or(&emojis[index], |items| items[index]);
                                             let response = self.emoji_button(ui, &e.0, 26.);
                                             #[cfg(test)]
@@ -3060,7 +3062,7 @@ impl NotDiscordUi {
                 ui.label(format!("{name} · adjunto sin enviar"));
             } else {
             if ui
-                .add_enabled(!busy, egui::Button::new("Guardar original…"))
+                .add_enabled(!busy, theme::primary(&self.theme, "Guardar original…"))
                 .clicked()
             {
                 self.save_media(&viewer.url, "imagen");
@@ -3315,6 +3317,22 @@ impl NotDiscordUi {
             drop(feedback);
             ctx.request_repaint();
         });
+    }
+}
+
+fn category_label(key: &str) -> &str {
+    match key {
+        "all" | "search" => "Todas",
+        "Activities" => "Actividades",
+        "Animals & Nature" => "Animales y naturaleza",
+        "Flags" => "Banderas",
+        "Food & Drink" => "Comida y bebida",
+        "Objects" => "Objetos",
+        "People & Body" => "Personas y cuerpo",
+        "Smileys & Emotion" => "Caras y emociones",
+        "Symbols" => "Símbolos",
+        "Travel & Places" => "Viajes y lugares",
+        other => other,
     }
 }
 

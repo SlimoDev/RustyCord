@@ -96,6 +96,7 @@ impl Controller {
     pub(super) fn observe_own_send(&mut self, value: &Value) {
         let message = parsing::message(value);
         if message.nonce.is_empty() || message.author.id != self.me() { return; }
+        self.observe_sticker_send(&message);
         if self.sends.entries.get(&message.nonce).is_some_and(|entry| entry.channel == message.channel_id) {
             self.confirm(&message.nonce);
         }
@@ -130,7 +131,7 @@ impl Controller {
         }
         Ok(())
     }
-    fn store_sent(&mut self, message: ChatMessage) {
+    pub(super) fn store_sent(&mut self, message: ChatMessage) {
         self.observe_message_delivery(&message.channel_id, &message.id, true);
         self.observe_message_preview(&message);
         self.cache.upsert(message);

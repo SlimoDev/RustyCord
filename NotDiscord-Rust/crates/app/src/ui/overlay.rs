@@ -3,7 +3,7 @@
 use super::*;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Surface { Search, Dialog, ColorEditor, Picker, Viewer, Timestamp, TextViewer, Diagnostics }
+pub(super) enum Surface { Search, Dialog, ColorEditor, Picker, StickerPicker, Viewer, Timestamp, TextViewer, Diagnostics }
 
 /// The small foreground contract shared by dismissal, keyboard ownership and
 /// the backdrop. Form rollback remains with its existing owner.
@@ -70,6 +70,7 @@ mod tests {
             (Surface::Dialog,"confirmation-dialog",false,false),
             (Surface::ColorEditor,"color-editor",false,true),
             (Surface::Picker,"content-picker",false,true),
+            (Surface::StickerPicker,super::super::stickers::ID,false,true),
             (Surface::Viewer,"media-viewer",true,true),
             (Surface::Timestamp,"timestamp-picker",false,true),
             (Surface::TextViewer,"text-viewer",true,true),
@@ -132,6 +133,7 @@ impl NotDiscordUi {
         }
         if self.color_editor.is_some() {push(Surface::ColorEditor,"color-editor");}
         if self.picker.is_some() {push(Surface::Picker,"content-picker");}
+        if self.sticker_picker.is_some() {push(Surface::StickerPicker,super::stickers::ID);}
         if self.viewer.is_some() {push(Surface::Viewer,"media-viewer");}
         if self.time_picker.is_some() {push(Surface::Timestamp,"timestamp-picker");}
         if self.text_viewer.is_some() {push(Surface::TextViewer,"text-viewer");}
@@ -141,6 +143,7 @@ impl NotDiscordUi {
     pub(super) fn draw_overlay_surfaces(&mut self,ctx:&egui::Context,state:&AppSnapshot) {
         self.draw_dialog(ctx,state); // search, dialog, and its color child
         self.draw_picker(ctx,state);
+        self.draw_sticker_picker(ctx,state);
         self.draw_viewer(ctx);
         self.draw_timestamp_picker(ctx,state);
         self.draw_text_viewer(ctx,state);
@@ -223,6 +226,7 @@ impl NotDiscordUi {
                     egui::Id::new("settings-dialog")), egui::emath::TSTransform::IDENTITY);
             }
             Surface::Picker => self.close_content_picker(),
+            Surface::StickerPicker => self.close_sticker_picker(),
             Surface::Viewer => {
                 if let Some(viewer) = self.viewer.take() {
                     self.pictures.stop();

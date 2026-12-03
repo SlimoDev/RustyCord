@@ -3,6 +3,8 @@ use super::mentions::completion;
 use eframe::egui::{self, Align, Vec2};
 #[path = "chat/rich.rs"]
 mod rich;
+#[path = "chat/composer_icons.rs"]
+mod composer_icons;
 #[path = "chat/reaction_tooltip.rs"]
 mod reaction_tooltip;
 #[path = "chat/interaction.rs"]
@@ -673,18 +675,12 @@ impl NotDiscordUi {
                         } else {
                             Color32::TRANSPARENT
                         })
-                        .corner_radius(4)
+                        .corner_radius(8)
                         .inner_margin(egui::Margin {
-                            left: 10,
-                            right: 10,
-                            top: if self.prefs.compact {
-                                3
-                            } else if continuation {
-                                1
-                            } else {
-                                13
-                            },
-                            bottom: if continuation { 1 } else { 5 },
+                            left: 8,
+                            right: 8,
+                            top: if continuation { 2 } else if self.prefs.compact { 4 } else { 12 },
+                            bottom: if continuation { 2 } else { 4 },
                         })
                         .show(ui, |ui| {
                             ui.horizontal_top(|ui| {
@@ -723,7 +719,7 @@ impl NotDiscordUi {
                                 }
                                 ui.vertical(|ui| {
                                     ui.spacing_mut().item_spacing.x = spacing;
-                                    ui.spacing_mut().item_spacing.y = 1.;
+                                    ui.spacing_mut().item_spacing.y = if self.prefs.compact { 2. } else { 4. };
                                     ui.set_width((ui.available_width() - 4.).max(1.));
                                     ui.set_max_width(ui.available_width());
                                     if !continuation {
@@ -2142,8 +2138,9 @@ impl NotDiscordUi {
             super::mentions::everyone_allowed(state));
         egui::Frame::new()
             .fill(self.theme.surface)
-            .corner_radius(8)
-            .inner_margin(egui::Margin::same(8))
+            .corner_radius(12)
+            .stroke(egui::Stroke::new(1_f32, if ui.memory(|m| m.has_focus(editor_id)) { self.theme.accent } else { self.theme.line }))
+            .inner_margin(egui::Margin::same(7))
             .show(ui, |ui| {
                 ui.set_max_width(ui.available_width());
                 if let Some(reply) = draft.reply.clone() {
@@ -2288,14 +2285,12 @@ impl NotDiscordUi {
                 let mut edit_outcome = None;
                 let response = ui
                     .horizontal_top(|ui| {
+                        use composer_icons::{button, Tool};
                         let controls = composer_control_sizes(ui.ctx(), ui.style());
-                        let gaps = ui.spacing().item_spacing.x * 4.;
+                        ui.spacing_mut().item_spacing.x = COMPOSER_SPACING;
+                        let gaps = COMPOSER_SPACING * controls.len() as f32;
                         let width = (ui.available_width() - controls.iter().map(|size|size.x).sum::<f32>() - gaps).max(30.);
-                        if ui
-                            .add_enabled(
-                                allowed && state.channel_access.can_attach,
-                                egui::Button::new("+").min_size(controls[0]),
-                            )
+                        if button(ui, &self.theme, Tool::Attach, controls[0], allowed && state.channel_access.can_attach)
                             .on_hover_text(format!("Adjuntar archivos\n{}\n{} caracteres por mensaje\nDiscord valida el límite definitivo; no se reintenta un rechazo de tamaño.",state.upload_limit.label(),state.upload_limit.message_char_limit()))
                             .on_hover_cursor(egui::CursorIcon::PointingHand)
                             .clicked()
@@ -2338,47 +2333,29 @@ impl NotDiscordUi {
                                         .desired_width(width)
                                         .desired_rows(1)
                                         .layouter(&mut layouter)
-                                        .hint_text(RichText::new(if allowed {
-                                            "Escribe un mensaje…"
-                                        } else {
-                                            &state.channel_access.reason
-                                        }).color(self.theme.muted)),
+                                        .hint_text(RichText::new(composer_hint(state, allowed, width)).color(self.theme.muted)),
                                 );
                                 edit_outcome = Some(buffer.finish());
                                 response
                             })
                             .inner;
-                        if ui
-                            .add_enabled(
-                                allowed,
-                                egui::Button::new("GIF").min_size(controls[1]),
-                            )
-                            .on_hover_cursor(egui::CursorIcon::PointingHand)
-                            .clicked()
-                        {
+                        if button(ui, &self.theme, Tool::Gif, controls[1], allowed)
+                            .on_hover_text("Buscar GIF").clicked() {
                             self.open_picker(true, state);
                         }
-                        if ui
-                            .add_enabled(
-                                allowed,
-                                egui::Button::new("☺").min_size(controls[2]),
-                            )
-                            .on_hover_text("Emojis")
-                            .on_hover_cursor(egui::CursorIcon::PointingHand)
-                            .clicked()
-                        {
+                        if button(ui, &self.theme, Tool::Sticker, controls[2], allowed && self.can_open_sticker_picker(state))
+                            .on_hover_text("Elegir sticker")
+                            .on_disabled_hover_text("No puedes enviar stickers en este chat o con los permisos actuales.")
+                            .clicked() {
+                            self.open_sticker_picker(state);
+                        }
+                        if button(ui, &self.theme, Tool::Emoji, controls[3], allowed)
+                            .on_hover_text("Emojis").clicked() {
                             self.open_picker(false, state);
                         }
-                        if ui
-                            .add_enabled(
-                                allowed
-                                    && (!draft.text.trim().is_empty() || !draft.paths.is_empty()),
-                                egui::Button::new("➤").min_size(controls[3]),
-                            )
-                            .on_hover_text("Enviar mensaje")
-                            .on_hover_cursor(egui::CursorIcon::PointingHand)
-                            .clicked()
-                        {
+                        if button(ui, &self.theme, Tool::Send, controls[4],
+                            allowed && (!draft.text.trim().is_empty() || !draft.paths.is_empty()))
+                            .on_hover_text("Enviar mensaje").clicked() {
                             send = true;
                         }
                         response
@@ -2781,7 +2758,7 @@ impl NotDiscordUi {
         });
     }
 }
-const CHAT_COMPOSER_GAP: f32 = 10.;
+const CHAT_COMPOSER_GAP: f32 = 12.;
 pub(super) const SEND_FAILED: Color32 = Color32::from_rgb(242, 63, 67);
 const SEND_CHECK_COOLDOWN: Duration = Duration::from_secs(30);
 
@@ -3766,23 +3743,33 @@ fn prepared_file_size(ctx: &egui::Context, path: &std::path::Path) -> String {
         None => "Tamaño no disponible".into(),
     }
 }
-fn composer_control_sizes(ctx: &egui::Context, style: &egui::Style) -> [Vec2; 4] {
-    let font = egui::TextStyle::Button.resolve(style);
-    let padding = style.spacing.button_padding;
-    let labels = [("+", 28.), ("GIF", 36.), ("☺", 28.), ("➤", 32.)];
-    ctx.fonts_mut(|fonts| std::array::from_fn(|index| {
-        let (label, minimum) = labels[index];
-        let text = fonts.layout_no_wrap(label.into(), font.clone(), Color32::WHITE).size();
-        egui::vec2((text.x + padding.x * 2.).ceil().max(minimum),
-            (text.y + padding.y * 2.).ceil().max(style.spacing.interact_size.y).max(30.))
-    }))
+fn composer_hint(state: &AppSnapshot, allowed: bool, width: f32) -> std::borrow::Cow<'_, str> {
+    use std::borrow::Cow;
+    use unicode_segmentation::UnicodeSegmentation;
+    if !allowed { return Cow::Borrowed(&state.channel_access.reason); }
+    if width < 100. { return Cow::Borrowed("Mensaje…"); }
+    let channel = state.channel_name.trim();
+    if width < 260. || channel.is_empty() { return Cow::Borrowed("Escribe un mensaje…"); }
+    let limit = ((width - 108.) / 15.).clamp(6., 28.) as usize;
+    let name = channel.graphemes(true).take(limit)
+        .filter(|g| !super::is_color_emoji(g) && !g.contains(['\r', '\n']))
+        .collect::<String>();
+    if name.trim().is_empty() { return Cow::Borrowed("Escribe un mensaje…"); }
+    let prefix = if state.selected_channel_kind == "dm" { "Escribe a" } else { "Escribe en" };
+    Cow::Owned(format!("{prefix} {}…", name.trim()))
+}
+
+const COMPOSER_SPACING: f32 = 4.;
+fn composer_control_sizes(_ctx: &egui::Context, style: &egui::Style) -> [Vec2; 5] {
+    let side = if style.spacing.button_padding.y < 8. {32.} else {36.};
+    [side, side + 4., side, side, side + 4.].map(|w| egui::vec2(w,side))
 }
 /// Includes the central panel and composer frame padding. The member pane may
 /// appear only when the actual remaining area can keep this entire row usable.
 pub(super) fn minimum_chat_pane_width(ctx: &egui::Context) -> f32 {
     let style = ctx.style();
     composer_control_sizes(ctx, &style).iter().map(|size|size.x).sum::<f32>()
-        + style.spacing.item_spacing.x * 4. + 100. + 16. + 32.
+        + COMPOSER_SPACING * 5. + 100. + 16. + 32.
 }
 fn composer_text_height(ui: &egui::Ui, text: &str, mentions: &[Mention], font_size: f32, broadcast: bool) -> f32 {
     let controls = composer_control_sizes(ui.ctx(), ui.style());
@@ -3790,7 +3777,7 @@ fn composer_text_height(ui: &egui::Ui, text: &str, mentions: &[Mention], font_si
     // Predict with the same measured action strip and text margins as the
     // rendered editor. Reserve its scrollbar so wrapping never steals controls.
     let width = (ui.available_width() - 16. - controls.iter().map(|size|size.x).sum::<f32>()
-        - ui.spacing().item_spacing.x * 4. - 8.
+        - COMPOSER_SPACING * controls.len() as f32 - 8.
         - scroll.bar_width - scroll.bar_inner_margin - scroll.bar_outer_margin).max(24.);
     let mut job = super::mentions::editor_job_cached(ui.ctx(), text, mentions, font_size, Color32::WHITE, broadcast, width);
     job.wrap.break_anywhere = true;

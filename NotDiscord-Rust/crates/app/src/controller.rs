@@ -20,6 +20,7 @@ mod guild_settings;
 mod member_moderation;
 mod group_members;
 mod gifs;
+pub(crate) mod stickers;
 #[cfg(test)]
 mod network_safety_tests;
 mod request_policy;
@@ -37,6 +38,7 @@ use crate::{
     storage::{self, Features, MediaPreferences, MessageCache, Navigation, PickerHistory},
     ui::UiUpdate,
 };
+use eframe::egui::ViewportId;
 use notdiscord_core::{
     access::GuildAccess,
     api::{Api, Method},
@@ -182,6 +184,7 @@ pub struct Controller {
     call_people: HashMap<String, CallParticipant>,
     pending_video: bool,
     gif_state: gifs::GifState,
+    stickers: stickers::State,
     recovery: connection::Recovery,
     power:crate::platform::power::PowerMonitor,
     power_reported:bool,
@@ -374,6 +377,7 @@ impl Controller {
             call_people: HashMap::new(),
             pending_video: false,
             gif_state: gifs::GifState::default(),
+            stickers: stickers::State::default(),
             recovery: Default::default(),
             power:crate::platform::power::PowerMonitor::new(),
             power_reported:false,
@@ -492,6 +496,12 @@ impl Controller {
             self.friend_pending.remove(&action.extra);
         }
         if action.kind == "__sent" {self.send_task_failed(action);}
+        match action.kind.as_str() {
+            "__sticker-catalogue" => self.complete_sticker_catalogue(action, None),
+            "__sticker-sent" => self.complete_sticker_send(action, None),
+            "__sticker-check" => self.complete_sticker_check(action, None),
+            _ => {}
+        }
         if action.kind == "__send-reconcile" {self.reconcile_failed(action);}
         if action.kind == "__attachment-refresh" {self.attachment_refresh_failed(action);}
         if action.kind.starts_with("__voice-") {
@@ -565,7 +575,7 @@ impl Controller {
             *slot = Some(snapshot);
             self.snapshot_dirty.store(false, Ordering::Relaxed);
             *self.snapshot_at.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
-            self.ctx.request_repaint();
+            self.ctx.request_repaint_of(ViewportId::ROOT);
         }
     }
     fn next_request(&mut self, name: &str) -> u64 {
@@ -599,7 +609,7 @@ impl Controller {
     }
     fn data(&self, name: &str, value: Value) {
         let _ = self.updates.send(UiUpdate::Data(name.into(), value));
-        self.ctx.request_repaint();
+        self.ctx.request_repaint_of(ViewportId::ROOT);
     }
     fn edit_submission(action: &UiAction) -> Option<Value> {
         let extra: Value=serde_json::from_str(&action.extra).ok()?;
@@ -638,6 +648,7 @@ impl Controller {
     }
     fn completion_error(&mut self, action: &UiAction, error: String) {
         if action.kind == "__call-discovered" { return; }
+        if matches!(action.kind.as_str(), "__sticker-catalogue" | "__sticker-sent" | "__sticker-check") { return; }
         if action.kind=="__mutation" {self.edit_result(action,&error);}
         if action.kind=="__group-member-removed" {self.finish_group_member_removal(action);}
         if action.kind=="__private-ring" {self.private_ring_failed(action);}
@@ -676,7 +687,7 @@ impl Controller {
             let _ = self.updates.send(UiUpdate::Error(format!(
                 "No se pudo sincronizar la lectura: {error}"
             )));
-            self.ctx.request_repaint();
+            self.ctx.request_repaint_of(ViewportId::ROOT);
         } else {
             self.error(error);
         }
@@ -840,6 +851,7 @@ impl Controller {
         }
     }
     fn reset_session_view(&mut self) {
+        self.stickers = Default::default();
         self.ram_history_reload = None;
         self.observed_calls = Default::default();
         self.last_private_channel.clear();
@@ -866,7 +878,7 @@ impl Controller {
             let account = identity.lock().unwrap_or_else(|e| e.into_inner()).clone();
             if let Err(error) = store.record(&key, account.as_deref(), state) {
                 let _ = updates.send(UiUpdate::Error(error));
-                ctx.request_repaint();
+                ctx.request_repaint_of(ViewportId::ROOT);
             }
         })
     }
@@ -1519,6 +1531,9 @@ impl Controller {
         .to_owned();
         match action.kind.as_str() {
             "status" | "presence-check" => return self.presence_action(action),
+            "sticker-catalogue" | "sticker-close" | "sticker-send" | "sticker-check" => {
+                return self.sticker_action(action);
+            }
             "dismiss-voice-error" => {
                 self.state.voice_error.clear();
                 self.publish();
@@ -2333,6 +2348,9 @@ impl Controller {
                 }
             }
             "__gifs" => self.complete_gif_catalog(&action,&value)?,
+            "__sticker-catalogue" => self.complete_sticker_catalogue(&action, Some(value)),
+            "__sticker-sent" => self.complete_sticker_send(&action, Some(&value)),
+            "__sticker-check" => self.complete_sticker_check(&action, Some(&value)),
             "__gif-remote-remove" => self.complete_remote_gif(&action,&value)?,
             "__media" => {
                 if action.extra.parse::<u64>().ok() == Some(self.voice_lifecycle.media_epoch) {

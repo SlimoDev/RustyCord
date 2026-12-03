@@ -424,7 +424,22 @@ impl Api {
     /// One read for an explicit recovery check. Shared rate deadlines still
     /// apply before it leaves, but a 429 is reported, never retried unseen.
     pub async fn get_once(&self, path: &str) -> Result<Value, ServiceError> {
-        self.request_attempts(Method::GET, path, None, None, 1).await
+        self.get_once_bounded(path, 16 * 1024 * 1024).await
+    }
+    pub async fn get_once_bounded(&self, path: &str, limit: usize) -> Result<Value, ServiceError> {
+        self.request_attempts(Method::GET, path, None, None, 1, limit).await
+    }
+    pub async fn send_sticker(
+        &self, channel: &str, sticker: &str, nonce: &str,
+    ) -> Result<Value, ServiceError> {
+        if !crate::parsing::valid_id(channel) {
+            return Err(ServiceError::new("El canal del sticker no es válido."));
+        }
+        let body = crate::stickers::send_body(sticker, nonce)
+            .ok_or_else(|| ServiceError::new("El sticker no es válido."))?;
+        self.request_attempts(
+            Method::POST, &format!("channels/{channel}/messages"), Some(body), None, 1, 256 * 1024,
+        ).await
     }
     pub async fn send(
         &self,
@@ -472,7 +487,7 @@ impl Api {
         body: Option<Value>,
         audit_reason: Option<HeaderValue>,
     ) -> Result<Value, ServiceError> {
-        self.request_attempts(method, path, body, audit_reason, 3).await
+        self.request_attempts(method, path, body, audit_reason, 3, 16 * 1024 * 1024).await
     }
     async fn request_attempts(
         &self,
@@ -481,6 +496,7 @@ impl Api {
         body: Option<Value>,
         audit_reason: Option<HeaderValue>,
         attempts: u32,
+        response_limit: usize,
     ) -> Result<Value, ServiceError> {
         let ticket = self.capture_transport()?;
         let endpoint = self.endpoint(path)?;
@@ -507,7 +523,7 @@ impl Api {
             }
             let response = self.emit(ticket, request, operation.as_mut(), safe_read).await?;
             let result = self
-                .receive(response, &route, 16 * 1024 * 1024, safe_read)
+                .receive(response, &route, response_limit, safe_read)
                 .await;
             // Only a definite 429 on a read can retry automatically. The exact
             // deadline stays shared even when this call returns (e.g. 300s).

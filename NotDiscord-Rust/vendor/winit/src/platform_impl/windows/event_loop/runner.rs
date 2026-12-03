@@ -1,3 +1,5 @@
+// NotDiscord change, 2026-12-03: buffer hidden redraws during nested dispatch.
+
 use std::any::Any;
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
@@ -206,16 +208,17 @@ impl<T> EventLoopRunner<T> {
     }
 
     pub(crate) fn send_event(&self, event: Event<T>) {
-        if let Event::WindowEvent { event: WindowEvent::RedrawRequested, .. } = event {
+        if self.should_buffer() {
+            // A posted redraw for a hidden window can be dispatched during
+            // Win32's nested modal message loop. Preserve the existing event
+            // handler's exclusivity and process it when that handler returns.
+            self.event_buffer.borrow_mut().push_back(BufferedEvent::from_event(event));
+        } else if let Event::WindowEvent { event: WindowEvent::RedrawRequested, .. } = event {
             self.call_event_handler(event);
             // As a rule, to ensure that `pump_events` can't block an external event loop
             // for too long, we always guarantee that `pump_events` will return control to
             // the external loop asap after a `RedrawRequested` event is dispatched.
             self.interrupt_msg_dispatch.set(true);
-        } else if self.should_buffer() {
-            // If the runner is already borrowed, we're in the middle of an event loop invocation.
-            // Add the event to a buffer to be processed later.
-            self.event_buffer.borrow_mut().push_back(BufferedEvent::from_event(event))
         } else {
             self.call_event_handler(event);
             self.dispatch_buffered_events();

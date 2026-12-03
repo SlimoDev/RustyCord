@@ -16,3 +16,4 @@ pub mod instance;
 pub mod sounds;
 pub mod ui;
 pub mod updates;
+pub mod tray;

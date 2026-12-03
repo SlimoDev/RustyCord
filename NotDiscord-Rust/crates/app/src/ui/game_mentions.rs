@@ -211,31 +211,44 @@ impl NotDiscordUi{
         let status = &mut self.game_mentions;
         let loading = status.wanted.iter().any(|s| s==id)
             || status.pending.values().any(|p| p.stamp["ids"].as_array().into_iter().flatten().any(|v| v.as_str()==Some(id)));
-        super::dialogs::centered_dialog(ctx, "Perfil del juego", "game-profile", egui::vec2(528., 400.))
+        super::dialogs::centered_dialog(ctx, "Perfil del juego", "game-profile", egui::vec2(760., 456.))
             .open(open).show(ctx, |ui| {
                 ui.spacing_mut().item_spacing = egui::vec2(8., 12.);
                 if let Some(game) = view.game.as_ref() {
-                    ui.horizontal(|ui| {
-                        if let Some(url) = &game.icon_url {
-                            let (rect, _) = ui.allocate_exact_size(egui::vec2(44.,44.), egui::Sense::hover());
-                            if ui.is_rect_visible(rect) && let Some(t) = self.pictures.texture_sized(url, 64) {
-                                egui::Image::new(&t).paint_at(ui, rect);
-                            }
-                        }
-                        ui.add(egui::Label::new(egui::RichText::new(&game.name).size(20.).strong()).wrap());
-                    });
                     let p = game.profile.as_deref();
-                    ui.horizontal(|ui| {
-                        ui.selectable_value(&mut view.communities, false, "Resumen");
-                        ui.selectable_value(&mut view.communities, true, "Comunidades");
+                    ui.horizontal_wrapped(|ui| {
+                        if theme::tab(ui, &self.theme, "Resumen", !view.communities).clicked() { view.communities = false; }
+                        if theme::tab(ui, &self.theme, "Comunidades", view.communities).clicked() { view.communities = true; }
                     });
-                    ui.separator();
+                    let banner = p.and_then(|g| g.banner.as_ref())
+                        .filter(|_| !self.prefs.lightweight_appearance);
+                    let image = banner.or(game.icon_url.as_ref());
+                    let wide = ui.available_width() >= 560.;
+                    let cover = if banner.is_some() && wide { egui::vec2(300., 148.) }
+                        else if image.is_some() { egui::vec2(72., 72.) }
+                        else { egui::Vec2::ZERO };
+                    let indent = if image.is_some() { cover.x + 16. } else { 0. };
+                    let title = ui.painter().layout(game.name.clone(),
+                        theme::author_font_id(if wide { 24. } else { 18. }),
+                        self.theme.ink, (ui.available_width()-32.-indent).max(36.));
+                    let (hero, _) = ui.allocate_exact_size(
+                        egui::vec2(ui.available_width(), 32. + title.size().y.max(cover.y).max(56.)), egui::Sense::hover());
+                    theme::gradient(ui, hero, self.theme.selected, self.theme.header);
+                    ui.painter().galley(hero.left_center()+egui::vec2(16.+indent, -title.size().y/2.), title, self.theme.ink);
+                    if let Some(url) = image {
+                        let rect = egui::Rect::from_center_size(hero.left_center()+egui::vec2(16.+cover.x/2.,0.),cover);
+                        if ui.is_rect_visible(rect) && let Some(t) = self.pictures.texture_sized(url, if banner.is_some(){256}else{64}) {
+                            let shape = t.size_vec2();
+                            let fit = (cover.x/shape.x.max(1.)).min(cover.y/shape.y.max(1.));
+                            egui::Image::new(&t).corner_radius(8).paint_at(ui,egui::Rect::from_center_size(rect.center(),shape*fit));
+                        }
+                    }
                     if view.communities {
                         let mut found = false;
                         if let Some(p) = p {
                             for guild in &p.communities {
                                 if let Some(known) = state.guilds.iter().find(|item|item.id == *guild) {
-                                    ui.label(&known.name);
+                                    ui.label(theme::author_text(&known.name, 16.));
                                     found = true;
                                 }
                             }
@@ -243,13 +256,7 @@ impl NotDiscordUi{
                         if !found { ui.label("No hay comunidades identificadas entre tus servidores."); }
                         ui.small("Puedes consultar otras comunidades en Discord.");
                     } else {
-                        if !self.prefs.lightweight_appearance && let Some(url) = p.and_then(|p|p.banner.as_ref())
-                            && let Some(t) = self.pictures.texture_sized(url, 256)
-                        {
-                            let shape = t.size_vec2();
-                            let scale = (ui.available_width()/shape.x.max(1.)).min(144./shape.y.max(1.));
-                            ui.add(egui::Image::new(&t).fit_to_exact_size(shape*scale));
-                        }
+                        ui.label(theme::author_text("Acerca del juego", 18.));
                         if let Some(description) = p.map(|p| &p.description).filter(|s|!s.is_empty()) {
                             ui.add(egui::Label::new(description).selectable(true).wrap());
                         } else if !loading { ui.label("Discord no incluyó una descripción del juego."); }
@@ -257,7 +264,7 @@ impl NotDiscordUi{
                     ui.separator();
                     ui.horizontal_wrapped(|ui| {
                         let url = format!("https://discord.com/games/{id}");
-                        if ui.button("Ver en Discord").clicked() { ctx.open_url(egui::OpenUrl::new_tab(url.clone())); }
+                        if ui.add(theme::primary(&self.theme,"Ver en Discord")).clicked() { ctx.open_url(egui::OpenUrl::new_tab(url.clone())); }
                         if let Some(product) = p.and_then(|p|p.steam_id) && ui.button("Abrir en Steam").clicked() {
                             ctx.open_url(egui::OpenUrl::new_tab(format!("https://store.steampowered.com/app/{product}/")));
                         }
