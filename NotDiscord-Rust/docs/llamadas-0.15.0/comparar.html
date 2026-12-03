@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="es"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>NotDiscord 0.15.0 · Comparación de llamadas</title>
+<style>
+*{box-sizing:border-box}body{background:#111420;color:#e9efff;margin:0;font:16px/1.6 "Segoe UI",system-ui,sans-serif}
+main{max-width:1344px;margin:auto;padding:26px clamp(12px,3vw,32px)}header{color:#9fe7cc;font-weight:600}
+h1{font-size:clamp(26px,3vw,38px);letter-spacing:-.02em;margin:8px 0}p{margin:4px 0 22px;color:#c6d3ea}
+fieldset{border:0;margin:0;padding:0;min-width:0}legend{font-size:14px;font-weight:600;margin-bottom:6px}
+input{position:absolute;width:1px;height:1px;clip-path:inset(50%);overflow:hidden}
+label{display:inline-block;padding:8px 16px;background:#202c43;cursor:pointer;border:1px solid #566781;border-radius:8px;margin:0 4px 6px 0}
+input:checked+label{color:#12203d;background:#c7dcff;font-weight:600}input:focus-visible+label,a:focus-visible{outline:3px solid #ffc882;outline-offset:3px}
+figure{display:none;margin:10px 0 24px}figcaption{color:#ced9ed;margin-bottom:10px}img{display:block;width:100%;height:auto;border-radius:10px;border:1px solid #596579}a{color:#adceff}small{color:#bec8db}
+#prev:checked~.prev,#now:checked~.now,#hist:checked~.hist,#live:checked~.live{display:block}
+</style>
+<main><header>NotDiscord · 3 de diciembre de 2026</header><h1>Llamadas en la versión 0.15.0</h1>
+<p>Alterna entre las dos versiones del mismo chat o revisa el historial. Pulsa la imagen para verla a tamaño original.</p>
+<fieldset><legend>Vista</legend>
+<input id="prev" name="caso" type="radio"><label for="prev">Antes · 0.14.0</label>
+<input id="now" name="caso" type="radio" checked><label for="now">Ahora · 0.15.0</label>
+<input id="hist" name="caso" type="radio"><label for="hist">Historial</label>
+<input id="live" name="caso" type="radio"><label for="live">Llamada activa</label>
+<figure class="prev"><figcaption>El privado reserva una fila para «Actualizar llamada» aunque la llamada esté en otro canal.</figcaption><a href="voz-0.14.png"><img src="voz-0.14.png" width="1280" height="800" alt="El privado reserva una fila para «Actualizar llamada» aunque la llamada esté en otro canal."></a></figure>
+<figure class="now"><figcaption>Los mensajes recuperan esa fila. «Volver a la llamada» aparece abajo, al lado del estado de voz.</figcaption><a href="voz.png"><img src="voz.png" width="1280" height="800" alt="Los mensajes recuperan esa fila. «Volver a la llamada» aparece abajo, al lado del estado de voz."></a></figure>
+<figure class="hist"><figcaption>El teléfono identifica las llamadas. La perdida incluye su duración. La cámara no cambia el historial.</figcaption><a href="historial.png"><img src="historial.png" width="1280" height="800" alt="El teléfono identifica las llamadas. La perdida incluye su duración. La cámara no cambia el historial."></a></figure>
+<figure class="live"><figcaption>El enlace «Unirse» pertenece sólo al registro activo de las 13:42. Los anteriores quedan sin enlace.</figcaption><a href="activa.png"><img src="activa.png" width="1280" height="800" alt="El enlace «Unirse» pertenece sólo al registro activo de las 13:42. Los anteriores quedan sin enlace."></a></figure>
+</fieldset>
+<small>Capturas de la interfaz egui con datos ficticios, dibujadas por software. No se usó una cuenta ni se inició una llamada real.</small></main></html>
