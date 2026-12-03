@@ -1,0 +1,47 @@
+<!doctype html>
+<html lang="es"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>NotDiscord · Comparación de versiones</title>
+<style>
+:root{color-scheme:dark;font:16px/1.45 system-ui;background:#16191f;color:#f2f4fa}
+body{max-width:1280px;margin:auto;padding:26px clamp(14px,4vw,68px)}
+header,nav,aside{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+header{color:#99bbff;justify-content:space-between}h1{margin:16px 0;font-size:clamp(24px,4vw,38px)}
+button,a{font:inherit;color:inherit}button{border:1px solid #656e81;background:transparent;padding:9px 16px;border-radius:8px;cursor:pointer}
+button[aria-pressed=true]{background:#b6ceff;color:#18243b;border-color:#b6ceff;font-weight:650}
+button:hover{border-color:#b6ceff} :focus-visible{outline:3px solid #ffcb71;outline-offset:3px}
+aside{border-top:1px solid #394151;margin-top:20px;padding-top:18px}aside a{margin-left:auto}
+p,footer{color:#c3c9d4}img{display:block;max-width:100%;height:auto;margin:0 auto;border-radius:8px}
+main{background:#0f1218;border:1px solid #454b5a;border-radius:10px;overflow:hidden}footer{margin:20px 0;font-size:.9rem}
+</style>
+<header><strong>NotDiscord · Windows</strong><span>0.15.0 → 0.16.0</span></header>
+<h1>Qué cambió en la interfaz</h1>
+<nav aria-label="Pantallas"></nav>
+<aside aria-label="Versión"><button id="old">0.15.0</button><button id="newer">0.16.0</button><a id="full" href="after/gif.png">Abrir a tamaño original</a></aside>
+<p id="desc" aria-live="polite"></p><main><img id="scene" src="after/gif.png" alt="Nuevo selector de GIF"></main>
+<footer>Capturas generadas con el código de ambas versiones y datos de prueba. Las miniaturas, nombres y el aviso de 0.17.0 son ejemplos. Se usó dibujo por CPU y escala del 100 %. La tipografía y los bordes pueden variar en el escritorio.</footer>
+<script>
+const scenes=[
+["gif","Selector de GIF","Antes, la vista Populares presentaba las miniaturas en tres columnas.","Ahora, en esta búsqueda, puedes ver una reacción antes de insertarla. La estrella y el botón de reproducción tienen acciones independientes."],
+["chat","Chat","Nombres monocromos, sticker como texto y dos controles de actualización.","El modo completo muestra las etiquetas y el color al pasar el cursor. Hay un solo botón para instalar una versión."],
+["estrecha","Chat estrecho","Compara el espacio del historial y la posición de los controles.","El menú abre la lista de chats. La zona de mensajes conserva espacio propio y los controles de voz quedan abajo."],
+["gif-mini","GIF en ventana pequeña","","La galería reduce las columnas al estrecharse la ventana."],
+["ajustes","Ajustes","","Las preferencias de adornos admiten vista previa, guardado y cancelación."],
+["juego","Juego","","Vista de ejemplo al pulsar una mención. La información y las comunidades dependen de los datos disponibles."]
+];
+let current=0,after=true;
+const nav=document.querySelector('nav'),old=document.getElementById('old'),newer=document.getElementById('newer');
+function draw(){
+const [key,label,prior,next]=scenes[current];
+if(!prior) after=true;
+old.hidden=!prior;
+[...nav.children].forEach((b,i)=>b.setAttribute("aria-pressed",i===current));
+old.setAttribute("aria-pressed",!after);newer.setAttribute("aria-pressed",after);
+const src=(after?"after/":"before/")+key+".png";
+document.getElementById("full").href=src;
+const pic=document.getElementById("scene");
+pic.src=src;pic.alt=label+" en "+(after?"0.16.0":"0.15.0");
+document.getElementById("desc").textContent=after?next:prior;
+}
+scenes.forEach((s,i)=>{const b=document.createElement("button");b.textContent=s[1];b.onclick=()=>{current=i;draw()};nav.append(b)});
+old.onclick=()=>{after=false;draw()};newer.onclick=()=>{after=true;draw()};draw();
+</script></html>

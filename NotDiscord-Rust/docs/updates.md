@@ -1,10 +1,12 @@
 # Versiones e instalación de NotDiscord
 
-El actualizador ofrece [NotDiscord 0.15.0 para Windows x64](https://github.com/SlimoDev/RustyCord/releases/tag/NotDiscord-v0.15.0). El [acta de publicación](../evidence/publication-0.15.0.json) registra el tamaño y el SHA-256 verificados antes de anunciar el instalador.
+El actualizador ofrece [NotDiscord 0.16.0 para Windows x64](https://github.com/SlimoDev/RustyCord/releases/tag/NotDiscord-v0.16.0). El [acta de publicación](../evidence/publication-0.16.0.json) registra el tamaño y el SHA-256 verificados antes de anunciar el instalador.
 
 Esta entrega actualiza sólo **NotDiscord estándar**. NotDiscord+ conserva su rama,
 ejecutable y accesos directos anteriores; todavía no participa en el actualizador
 ni en la configuración y exclusión bidireccionales nuevas.
+
+0.16.0 mejora el selector y la reproducción de GIF, los nombres, los stickers, la ficha de juegos y el botón de actualización. La [comparación y las mediciones](personalizacion-0.16.0.md) explican el alcance y las limitaciones.
 
 0.15.0 sincroniza automáticamente las llamadas de privados y grupos, facilita volver a una llamada activa y adapta el historial al criterio de Discord. La [nota de versión con capturas](llamadas-0.15.0.md) explica las pruebas y sus límites.
 

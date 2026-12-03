@@ -1,8 +1,10 @@
-# NotDiscord Rust 0.15.0
+# NotDiscord Rust 0.16.0
 
-[Descargar el instalador de NotDiscord 0.15.0 para Windows x64](https://github.com/SlimoDev/RustyCord/releases/download/NotDiscord-v0.15.0/NotDiscord-Setup-0.15.0.exe). También está disponible desde **Buscar actualizaciones**. El [acta de publicación](evidence/publication-0.15.0.json) identifica el commit compilado, el SHA-256 de la descarga y las comprobaciones realizadas.
+[Descargar el instalador de NotDiscord 0.16.0 para Windows x64](https://github.com/SlimoDev/RustyCord/releases/download/NotDiscord-v0.16.0/NotDiscord-Setup-0.16.0.exe). También está disponible desde **Buscar actualizaciones**. El [acta de publicación](evidence/publication-0.16.0.json) identifica el commit compilado, el SHA-256 de la descarga y las comprobaciones realizadas.
 
 Versión principal para Windows en Rust, rama `NotDiscord`. NotDiscord+ conserva su versión anterior en `codex/notdiscord-plus`; esta entrega no actualiza su rama ni su paquete.
+
+0.16.0 mejora el selector y la reproducción de GIF, los nombres, los stickers, la ficha de juegos y el botón de actualización. La [comparación y las mediciones](docs/personalizacion-0.16.0.md) explican el alcance y las limitaciones.
 
 0.15.0 sincroniza automáticamente las llamadas de privados y grupos, facilita volver a una llamada activa y adapta el historial al criterio de Discord. La [nota de versión con capturas](docs/llamadas-0.15.0.md) explica las pruebas y sus límites.
 
