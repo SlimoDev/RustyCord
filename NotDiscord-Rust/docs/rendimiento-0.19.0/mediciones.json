@@ -1,0 +1,505 @@
+{
+  "revision": "18d331408f28f51d670527611b51e5161dd29a09",
+  "emoji": [
+    {
+      "mode": "normal1",
+      "working_peak_mib": 109.9,
+      "commit_peak_mib": 87.17,
+      "samples": 211,
+      "cycles": 20,
+      "seconds": 54.367
+    },
+    {
+      "mode": "light1",
+      "working_peak_mib": 69.43,
+      "commit_peak_mib": 47.14,
+      "samples": 84,
+      "cycles": 20,
+      "seconds": 21.534
+    },
+    {
+      "mode": "light2",
+      "working_peak_mib": 68.52,
+      "commit_peak_mib": 48.69,
+      "samples": 82,
+      "cycles": 20,
+      "seconds": 21.019
+    },
+    {
+      "mode": "normal2",
+      "working_peak_mib": 107.82,
+      "commit_peak_mib": 88.37,
+      "samples": 164,
+      "cycles": 20,
+      "seconds": 41.975
+    }
+  ],
+  "media": [
+    {
+      "mode": "multimedia",
+      "working_peak_mib": 68.46,
+      "commit_peak_mib": 20.33,
+      "samples": 356,
+      "cycles": 24,
+      "seconds": 91.035
+    },
+    {
+      "mode": "old1",
+      "private_peak_mib": 16.38,
+      "working_peak_mib": 34.15,
+      "commit_peak_mib": 18.1,
+      "samples": 159,
+      "cycles": 11,
+      "seconds": 40.934
+    },
+    {
+      "mode": "new1",
+      "private_peak_mib": 18.68,
+      "working_peak_mib": 36.41,
+      "commit_peak_mib": 20.21,
+      "samples": 159,
+      "cycles": 11,
+      "seconds": 40.686
+    },
+    {
+      "mode": "new2",
+      "private_peak_mib": 18.75,
+      "working_peak_mib": 36.48,
+      "commit_peak_mib": 20.23,
+      "samples": 159,
+      "cycles": 11,
+      "seconds": 40.722
+    },
+    {
+      "mode": "old2",
+      "private_peak_mib": 15.6,
+      "working_peak_mib": 33.34,
+      "commit_peak_mib": 18.14,
+      "samples": 171,
+      "cycles": 11,
+      "seconds": 43.485
+    }
+  ],
+  "chat": [
+    [
+      {
+        "debug": false,
+        "rows": 20,
+        "stats": {
+          "attempts": 10,
+          "client_private_resident_bytes": {
+            "count": 10,
+            "mean": 2985574.4000000004,
+            "min": 2953216,
+            "peak": 2990080
+          },
+          "commit_private_bytes": {
+            "count": 10,
+            "mean": 4406886.4,
+            "min": 4403200,
+            "peak": 4407296
+          },
+          "cpu_percent": {
+            "count": 9,
+            "mean": 5.674417416198385,
+            "min": 0,
+            "peak": 26.33663700107875
+          },
+          "max_media_processes": 0,
+          "media_private_resident_bytes": {
+            "count": 10,
+            "mean": 0,
+            "min": 0,
+            "peak": 0
+          },
+          "over_target": 0,
+          "resident_private_bytes": {
+            "count": 10,
+            "mean": 2985574.4000000004,
+            "min": 2953216,
+            "peak": 2990080
+          },
+          "ui": {
+            "mean_ms": 0.33503249999999996,
+            "over_16_67_ms": 0,
+            "over_33_33_ms": 0,
+            "peak_ms": 0.47619999999999996,
+            "updates": 120
+          }
+        }
+      },
+      {
+        "debug": false,
+        "rows": 200,
+        "stats": {
+          "attempts": 10,
+          "client_private_resident_bytes": {
+            "count": 10,
+            "mean": 5742592,
+            "min": 5742592,
+            "peak": 5742592
+          },
+          "commit_private_bytes": {
+            "count": 10,
+            "mean": 7258112,
+            "min": 7258112,
+            "peak": 7258112
+          },
+          "cpu_percent": {
+            "count": 9,
+            "mean": 6.199473910899063,
+            "min": 5.73125284270141,
+            "peak": 6.464604171769395
+          },
+          "max_media_processes": 0,
+          "media_private_resident_bytes": {
+            "count": 10,
+            "mean": 0,
+            "min": 0,
+            "peak": 0
+          },
+          "over_target": 0,
+          "resident_private_bytes": {
+            "count": 10,
+            "mean": 5742592,
+            "min": 5742592,
+            "peak": 5742592
+          },
+          "ui": {
+            "mean_ms": 2.629980833333334,
+            "over_16_67_ms": 0,
+            "over_33_33_ms": 0,
+            "peak_ms": 4.2278,
+            "updates": 120
+          }
+        }
+      },
+      {
+        "debug": false,
+        "rows": 20,
+        "stats": {
+          "attempts": 10,
+          "client_private_resident_bytes": {
+            "count": 10,
+            "mean": 5160960,
+            "min": 5160960,
+            "peak": 5160960
+          },
+          "commit_private_bytes": {
+            "count": 10,
+            "mean": 7086080,
+            "min": 7086080,
+            "peak": 7086080
+          },
+          "cpu_percent": {
+            "count": 9,
+            "mean": 7.125917907907826,
+            "min": 0,
+            "peak": 22.628661136342572
+          },
+          "max_media_processes": 0,
+          "media_private_resident_bytes": {
+            "count": 10,
+            "mean": 0,
+            "min": 0,
+            "peak": 0
+          },
+          "over_target": 0,
+          "resident_private_bytes": {
+            "count": 10,
+            "mean": 5160960,
+            "min": 5160960,
+            "peak": 5160960
+          },
+          "ui": {
+            "mean_ms": 0.3578000000000002,
+            "over_16_67_ms": 0,
+            "over_33_33_ms": 0,
+            "peak_ms": 0.6666000000000001,
+            "updates": 120
+          }
+        }
+      }
+    ],
+    [
+      {
+        "debug": false,
+        "rows": 20,
+        "stats": {
+          "attempts": 10,
+          "client_private_resident_bytes": {
+            "count": 10,
+            "mean": 3089203.1999999993,
+            "min": 3059712,
+            "peak": 3092480
+          },
+          "commit_private_bytes": {
+            "count": 10,
+            "mean": 4509286.4,
+            "min": 4505600,
+            "peak": 4509696
+          },
+          "cpu_percent": {
+            "count": 9,
+            "mean": 5.425493865070913,
+            "min": 0,
+            "peak": 24.847654063406445
+          },
+          "max_media_processes": 0,
+          "media_private_resident_bytes": {
+            "count": 10,
+            "mean": 0,
+            "min": 0,
+            "peak": 0
+          },
+          "over_target": 0,
+          "resident_private_bytes": {
+            "count": 10,
+            "mean": 3089203.1999999993,
+            "min": 3059712,
+            "peak": 3092480
+          },
+          "ui": {
+            "mean_ms": 0.34002166666666667,
+            "over_16_67_ms": 0,
+            "over_33_33_ms": 0,
+            "peak_ms": 0.5115000000000001,
+            "updates": 120
+          }
+        }
+      },
+      {
+        "debug": false,
+        "rows": 200,
+        "stats": {
+          "attempts": 10,
+          "client_private_resident_bytes": {
+            "count": 10,
+            "mean": 5711462.399999999,
+            "min": 5709824,
+            "peak": 5718016
+          },
+          "commit_private_bytes": {
+            "count": 10,
+            "mean": 7330201.600000001,
+            "min": 7294976,
+            "peak": 7471104
+          },
+          "cpu_percent": {
+            "count": 9,
+            "mean": 6.0460500823922665,
+            "min": 5.852428167764864,
+            "peak": 6.367861474458457
+          },
+          "max_media_processes": 0,
+          "media_private_resident_bytes": {
+            "count": 10,
+            "mean": 0,
+            "min": 0,
+            "peak": 0
+          },
+          "over_target": 0,
+          "resident_private_bytes": {
+            "count": 10,
+            "mean": 5711462.399999999,
+            "min": 5709824,
+            "peak": 5718016
+          },
+          "ui": {
+            "mean_ms": 2.6830100000000003,
+            "over_16_67_ms": 0,
+            "over_33_33_ms": 0,
+            "peak_ms": 3.2786999999999997,
+            "updates": 120
+          }
+        }
+      },
+      {
+        "debug": false,
+        "rows": 20,
+        "stats": {
+          "attempts": 10,
+          "client_private_resident_bytes": {
+            "count": 10,
+            "mean": 5193728,
+            "min": 5193728,
+            "peak": 5193728
+          },
+          "commit_private_bytes": {
+            "count": 10,
+            "mean": 6983680,
+            "min": 6983680,
+            "peak": 6983680
+          },
+          "cpu_percent": {
+            "count": 9,
+            "mean": 8.474703866384381,
+            "min": 0,
+            "peak": 25.541061854321956
+          },
+          "max_media_processes": 0,
+          "media_private_resident_bytes": {
+            "count": 10,
+            "mean": 0,
+            "min": 0,
+            "peak": 0
+          },
+          "over_target": 0,
+          "resident_private_bytes": {
+            "count": 10,
+            "mean": 5193728,
+            "min": 5193728,
+            "peak": 5193728
+          },
+          "ui": {
+            "mean_ms": 0.33031000000000005,
+            "over_16_67_ms": 0,
+            "over_33_33_ms": 0,
+            "peak_ms": 0.48660000000000003,
+            "updates": 120
+          }
+        }
+      }
+    ],
+    [
+      {
+        "debug": false,
+        "rows": 20,
+        "stats": {
+          "attempts": 10,
+          "client_private_resident_bytes": {
+            "count": 10,
+            "mean": 2977382.3999999994,
+            "min": 2973696,
+            "peak": 2977792
+          },
+          "commit_private_bytes": {
+            "count": 10,
+            "mean": 4398694.4,
+            "min": 4395008,
+            "peak": 4399104
+          },
+          "cpu_percent": {
+            "count": 9,
+            "mean": 5.407791569035549,
+            "min": 0,
+            "peak": 24.56699202535785
+          },
+          "max_media_processes": 0,
+          "media_private_resident_bytes": {
+            "count": 10,
+            "mean": 0,
+            "min": 0,
+            "peak": 0
+          },
+          "over_target": 0,
+          "resident_private_bytes": {
+            "count": 10,
+            "mean": 2977382.3999999994,
+            "min": 2973696,
+            "peak": 2977792
+          },
+          "ui": {
+            "mean_ms": 0.33349000000000006,
+            "over_16_67_ms": 0,
+            "over_33_33_ms": 0,
+            "peak_ms": 0.4842,
+            "updates": 120
+          }
+        }
+      },
+      {
+        "debug": false,
+        "rows": 200,
+        "stats": {
+          "attempts": 10,
+          "client_private_resident_bytes": {
+            "count": 10,
+            "mean": 5468160,
+            "min": 5468160,
+            "peak": 5468160
+          },
+          "commit_private_bytes": {
+            "count": 10,
+            "mean": 7045120,
+            "min": 7045120,
+            "peak": 7045120
+          },
+          "cpu_percent": {
+            "count": 9,
+            "mean": 6.5691438957425685,
+            "min": 4.838156317192315,
+            "peak": 9.155874291750395
+          },
+          "max_media_processes": 0,
+          "media_private_resident_bytes": {
+            "count": 10,
+            "mean": 0,
+            "min": 0,
+            "peak": 0
+          },
+          "over_target": 0,
+          "resident_private_bytes": {
+            "count": 10,
+            "mean": 5468160,
+            "min": 5468160,
+            "peak": 5468160
+          },
+          "ui": {
+            "mean_ms": 2.8873049999999987,
+            "over_16_67_ms": 0,
+            "over_33_33_ms": 0,
+            "peak_ms": 5.010599999999999,
+            "updates": 120
+          }
+        }
+      },
+      {
+        "debug": false,
+        "rows": 20,
+        "stats": {
+          "attempts": 10,
+          "client_private_resident_bytes": {
+            "count": 10,
+            "mean": 4792320,
+            "min": 4792320,
+            "peak": 4792320
+          },
+          "commit_private_bytes": {
+            "count": 10,
+            "mean": 6381568,
+            "min": 6381568,
+            "peak": 6381568
+          },
+          "cpu_percent": {
+            "count": 9,
+            "mean": 5.234010913099353,
+            "min": 0,
+            "peak": 24.339219400343946
+          },
+          "max_media_processes": 0,
+          "media_private_resident_bytes": {
+            "count": 10,
+            "mean": 0,
+            "min": 0,
+            "peak": 0
+          },
+          "over_target": 0,
+          "resident_private_bytes": {
+            "count": 10,
+            "mean": 4792320,
+            "min": 4792320,
+            "peak": 4792320
+          },
+          "ui": {
+            "mean_ms": 0.35590083333333333,
+            "over_16_67_ms": 0,
+            "over_33_33_ms": 0,
+            "peak_ms": 0.6045,
+            "updates": 120
+          }
+        }
+      }
+    ]
+  ]
+}
