@@ -950,6 +950,13 @@ impl NotDiscordUi {
         color: Color32,
         tag: Option<&ServerTag>,
     ) {
+        let font = if size >= 15. { theme::author_font_id(size) }
+            else { egui::FontId::proportional(size) };
+        self.identity_with_font(ui, rect, text, font, color, tag);
+    }
+
+    fn identity_with_font(&mut self, ui: &mut egui::Ui, rect: egui::Rect, text: &str,
+        font: egui::FontId, color: Color32, tag: Option<&ServerTag>) {
         let mut name_rect = rect;
         let tag = tag.filter(|_| self.prefs.show_server_tags).and_then(|tag| {
             let tag_size = self.server_tag_size(ui, tag);
@@ -959,11 +966,6 @@ impl NotDiscordUi {
             name_rect.max.x -= tag_size.x + 6.;
             Some((tag, tag_size))
         });
-        let font = if size >= 15. {
-            theme::author_font_id(size)
-        } else {
-            egui::FontId::proportional(size)
-        };
         let end = if self.prefs.color_name_emojis
             && contains_color_emoji(text)
             && ui.is_rect_visible(name_rect)
@@ -2248,6 +2250,9 @@ impl NotDiscordUi {
             self.theme.ink
         };
         let width = (right - left).max(0.);
+        // Read state owns the weight. Selection, pins and hover have their own indicators.
+        let name_font = if item.unread { theme::author_font_id(16.) }
+            else { egui::FontId::proportional(16.) };
         if private {
             let fallback = if !item.subtitle.is_empty() {
                 item.subtitle.as_str()
@@ -2262,7 +2267,7 @@ impl NotDiscordUi {
                 + if item.has_active_call { 16. } else { 0. };
             let mut top = rect.center().y - text_height / 2.;
             let name_rect = egui::Rect::from_min_size(egui::pos2(left, top), egui::vec2(width, 20.));
-            self.fitted_identity(ui, name_rect, &item.name, 16., text_color, item.recipient_server_tag.as_deref());
+            self.identity_with_font(ui, name_rect, &item.name, name_font, text_color, item.recipient_server_tag.as_deref());
             theme::highlighted_control_feedback(&response);
             top += 20.;
             if item.has_active_call {
@@ -2299,7 +2304,7 @@ impl NotDiscordUi {
                 egui::pos2(left, rect.top()),
                 egui::pos2(right.max(left), rect.bottom()),
             );
-            self.fitted_identity(ui, name_rect, &item.name, 16., text_color, None);
+            self.identity_with_font(ui, name_rect, &item.name, name_font, text_color, None);
             theme::highlighted_control_feedback(&response);
         }
         if voice_join.as_ref().is_some_and(|(_,clicked)|*clicked) {
@@ -3875,6 +3880,30 @@ mod shell_tests {
         let open=draw(&mut app,pointer(point,egui::PointerButton::Primary,false));
         assert!(text(&open,"Child").is_some());assert!(text(&open,"▾ Category").is_some());
         assert!(commands.try_recv().is_err());
+    }
+    #[test]
+    fn conversation_names_follow_unread_even_when_pinned_selected_or_muted() {
+        let (mut app, _) = harness();
+        let ctx = app.ctx.clone();
+        let mut state = state();
+        state.selected_channel_id = "20".into();
+        app.prefs.color_name_emojis = true;
+        for (kind, pin, name) in [("dm",true,"Café 🎁"), ("group",false,"Café"), ("text",false,"Café")] {
+            let mut item = NavItem { id:"20".into(), kind:kind.into(), name:name.into(),
+                is_pinned:pin, is_muted:true, ..Default::default() };
+            for unread in [false, true, false] {
+                item.unread = unread;
+                let frame = ctx.run(egui::RawInput::default(), |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| app.nav_row(ui, &item, &state));
+                });
+                let font = frame.shapes.iter().find_map(|shape| match &shape.shape {
+                    egui::Shape::Text(text) if text.galley.job.text.trim_start().starts_with("Café") =>
+                        text.galley.job.sections.first().map(|s| s.format.font_id.clone()),
+                    _ => None,
+                }).expect("visible conversation name");
+                assert_eq!(font, if unread {theme::author_font_id(16.)} else {egui::FontId::proportional(16.)});
+            }
+        }
     }
     #[test]
     fn disabled_notification_channel_uses_the_same_muted_ink_as_placeholders_in_both_themes() {
