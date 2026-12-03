@@ -1,7 +1,9 @@
-//! One presentation/editor model for mentions. Resolution only borrows the
-//! current snapshot; it owns no global user cache and never performs requests.
+//! Shared presentation and editor ranges for people and games. The editor
+//! borrows catalog metadata already available to the UI.
 use super::*;
 use egui::text::{LayoutJob, TextFormat};
+use sha2::{Digest, Sha256};
+use std::ops::Range;
 #[path = "completion.rs"]
 pub(super) mod completion;
 
@@ -195,23 +197,26 @@ pub(super) fn choices(query: &str, state: &AppSnapshot, limit: usize) -> Vec<Per
 }
 
 pub(super) fn insert(draft: &mut Draft, start: usize, end: usize, person: &Person) {
-    let label = format!("@{}", person_name(person));
+    insert_label(draft, start..end, &person.id, format!("@{}", person_name(person)), MentionKind::Person);
+}
+
+pub(super) fn insert_game(draft: &mut Draft, range: Range<usize>, game: &MentionGame) -> Option<usize> {
+    let label = game_label(Some(game), true);
+    notdiscord_core::parsing::valid_id(&game.id).then_some(())?;
+    insert_label(draft, range, &game.id, label.to_owned(), MentionKind::Game { restricted: game.restricted })
+}
+
+fn insert_label(draft: &mut Draft, range: Range<usize>, id: &str, label: String, kind: MentionKind) -> Option<usize> {
     let mut chars: Vec<char> = draft.text.chars().collect();
-    if start > end || end > chars.len() {
-        return;
-    }
-    chars.splice(start..end, label.chars().chain([' ']));
+    if range.start > range.end || range.end > chars.len() { return None; }
+    let start = range.start;
+    let end = start + label.chars().count();
+    chars.splice(range, label.chars().chain([' ']));
     let old = std::mem::replace(&mut draft.text, chars.iter().collect());
     adjust(&old, &draft.text, &mut draft.mentions);
-    if notdiscord_core::parsing::valid_id(&person.id) {
-        draft.mentions.push(Mention {
-            start,
-            end: start + label.chars().count(),
-            id: person.id.clone(),
-            label,
-        });
-    }
+    if notdiscord_core::parsing::valid_id(id) { draft.mentions.push(Mention { start, end, id: id.into(), label, kind }); }
     draft.revision += 1;
+    Some(end + 1)
 }
 pub(super) fn adjust(old: &str, new: &str, spans: &mut Vec<Mention>) {
     let a: Vec<char> = old.chars().collect();
@@ -351,41 +356,216 @@ fn is_punctuation(c: char) -> bool {
         .is_match(&c.to_string())
 }
 pub(super) fn outgoing(draft: &Draft) -> String {
-    let mut chars: Vec<char> = draft.text.chars().collect();
-    let mut mentions = draft.mentions.clone();
-    mentions.sort_by_key(|m| std::cmp::Reverse(m.start));
-    for m in mentions {
-        if notdiscord_core::parsing::valid_id(&m.id)
-            && char_byte(&draft.text, m.start).is_some_and(|start| plain_text_at(&draft.text, start))
-            && chars
-                .get(m.start..m.end)
-                .is_some_and(|s| s.iter().collect::<String>() == m.label)
-        {
-            chars.splice(m.start..m.end, format!("<@{}>", m.id).chars());
+    if draft.mentions.is_empty() { return draft.text.clone(); }
+    let indices: Vec<_> = draft.text.char_indices().map(|(byte, _)| byte).chain([draft.text.len()]).collect();
+    let mut mentions: Vec<_> = draft.mentions.iter().collect();
+    mentions.sort_by_key(|mention| mention.start);
+    let mut content = String::with_capacity(draft.text.len());
+    let mut copied = 0;
+    let mut lexical = notdiscord_core::mentions::PlainTextCursor::default();
+    for mention in mentions {
+        let (Some(&start), Some(&end)) = (indices.get(mention.start), indices.get(mention.end)) else { continue; };
+        if start < copied || draft.text.get(start..end) != Some(mention.label.as_str())
+            || !notdiscord_core::parsing::valid_id(&mention.id) { continue; }
+        content.push_str(&draft.text[copied..start]);
+        if lexical.at(&content, content.len()) {
+            content.push_str("<@");
+            if matches!(mention.kind, MentionKind::Game { .. }) { content.push('$'); }
+            content.push_str(&mention.id);
+            content.push('>');
+        } else {
+            content.push_str(&draft.text[start..end]);
+        }
+        copied = end;
+    }
+    content.push_str(&draft.text[copied..]);
+    content
+}
+pub(super) const UNAVAILABLE_GAME: &str = "Juego no disponible";
+
+fn game_label(game: Option<&MentionGame>, may_view_restricted: bool) -> &str {
+    game.filter(|game| (!game.restricted || may_view_restricted) && !game.name.trim().is_empty())
+        .map_or(UNAVAILABLE_GAME, |game| game.name.as_str())
+}
+
+fn reveals_restricted_game(mention: &Mention) -> bool {
+    matches!(mention.kind, MentionKind::Game { restricted: true }) && mention.label != UNAVAILABLE_GAME
+}
+
+/// Catalog replies can change a label independently of an edit. Remap the
+/// actual character ranges as the labels change, including both selection ends.
+pub(super) fn refresh_games<'a>(ctx: &egui::Context, editor_id: egui::Id, draft: &mut Draft,
+    allow_restricted: bool, game_by_id: impl Fn(&str) -> Option<&'a MentionGame>) -> (bool, bool) {
+    let mut changes: Vec<_> = draft.mentions.iter().enumerate().filter_map(|(index, mention)| {
+        let MentionKind::Game { restricted } = mention.kind else { return None; };
+        let game = game_by_id(&mention.id);
+        let restricted = game.map_or(restricted, |game| game.restricted);
+        let label = if restricted && !allow_restricted { UNAVAILABLE_GAME }
+            else if game.is_some() { game_label(game, allow_restricted) } else { &mention.label };
+        let kind = MentionKind::Game { restricted };
+        (mention.label != label || mention.kind != kind).then(|| (index, label.to_owned(), kind))
+    }).collect();
+    if changes.is_empty() { return (false, false); }
+    changes.sort_by_key(|(index, ..)| std::cmp::Reverse(draft.mentions[*index].start));
+    let mut editor = egui::TextEdit::load_state(ctx, editor_id);
+    let mut cursor = editor.as_ref().and_then(|editor| editor.cursor.char_range());
+    let mut redacted = false;
+    for (index, label, kind) in changes {
+        let mention = &draft.mentions[index];
+        let (start, end) = (mention.start, mention.end);
+        let Some(bytes) = char_byte(&draft.text, start).zip(char_byte(&draft.text, end)).map(|(a,b)| a..b) else { continue; };
+        if draft.text.get(bytes.clone()) != Some(mention.label.as_str()) { continue; }
+        redacted |= matches!(kind, MentionKind::Game { restricted: true }) && !allow_restricted
+            && mention.label != UNAVAILABLE_GAME;
+        let new_end = start + label.chars().count();
+        let move_cursor = |pos: usize| if pos <= start { pos }
+            else if pos >= end { new_end + (pos - end) }
+            else { start + (pos - start).min(new_end - start) };
+        draft.text.replace_range(bytes, &label);
+        for (other_index, other) in draft.mentions.iter_mut().enumerate() {
+            if other_index == index {
+                other.end = new_end;
+                other.label.clone_from(&label);
+                other.kind = kind;
+            } else if other.start >= end {
+                other.start = move_cursor(other.start);
+                other.end = move_cursor(other.end);
+            }
+        }
+        if let Some(range) = &mut cursor {
+            range.primary.index = move_cursor(range.primary.index);
+            range.secondary.index = move_cursor(range.secondary.index);
         }
     }
-    chars.iter().collect()
+    if let Some(mut editor) = editor.take() {
+        editor.cursor.set_char_range(cursor);
+        editor.store(ctx, editor_id);
+    }
+    (true, redacted)
 }
-pub(super) fn from_source(source: &str, explicit: &[Person], state: &AppSnapshot) -> Draft {
-    let mut draft = Draft::default();
-    let mut end = 0;
-    for capture in user_tokens().captures_iter(source) {
-        let whole = capture.get(0).unwrap();
-        if !plain_text_at(source, whole.start()) || !notdiscord_core::parsing::valid_id(&capture[1])
-        {
-            continue;
+
+#[derive(Clone, Default)]
+pub(super) struct History {
+    versions: VecDeque<([u8; 32], Vec<Mention>)>,
+    revealed_restricted_game: bool,
+}
+
+impl History {
+    pub(super) fn remember(&mut self, text: &str, mentions: &[Mention], byte_limit: usize) {
+        self.revealed_restricted_game |= mentions.iter().any(reveals_restricted_game);
+        let fingerprint = Sha256::digest(text.as_bytes()).into();
+        if self.versions.back().is_some_and(|(previous, _)| *previous == fingerprint) { return; }
+        self.versions.push_back((fingerprint, mentions.to_vec()));
+        while self.versions.len() > 8 || self.versions.len() > 2 && self.bytes() > byte_limit {
+            self.versions.pop_front();
         }
-        draft.text.push_str(&source[end..whole.start()]);
-        let start = draft.text.chars().count();
-        let label = format!("@{}", name(&capture[1], explicit, state));
+    }
+    pub(super) fn restore(&self, text: &str) -> Option<Vec<Mention>> {
+        let fingerprint: [u8; 32] = Sha256::digest(text.as_bytes()).into();
+        self.versions.iter().rev().find(|(previous, _)| *previous == fingerprint).map(|(_, spans)| spans.clone())
+    }
+    pub(super) fn bytes(&self) -> usize {
+        self.versions.iter().map(|(_, spans)| 32 + Self::span_bytes(spans)).sum()
+    }
+    fn span_bytes(spans: &[Mention]) -> usize {
+        spans.iter().map(|span| span.id.len() + span.label.len() + std::mem::size_of_val(span)).sum()
+    }
+    pub(super) fn reserve(&self, current: &[Mention]) -> usize {
+        self.versions.iter().map(|(_, spans)| Self::span_bytes(spans)).chain([Self::span_bytes(current)])
+            .max().unwrap_or(0).saturating_mul(2).saturating_add(64).max(128 * 1024)
+    }
+    pub(super) fn reveals_restricted_game(&self) -> bool {
+        self.revealed_restricted_game
+    }
+    pub(super) fn tracks(&self, draft: &Draft) -> bool {
+        !self.versions.is_empty() || draft.mentions.iter().any(|mention| matches!(mention.kind, MentionKind::Game { .. }))
+    }
+}
+
+#[derive(Default)]
+pub(super) struct ComposerHistory(VecDeque<(egui::Id, History)>);
+
+impl ComposerHistory {
+    pub(super) fn take(&mut self, editor: egui::Id) -> History {
+        self.0.iter().position(|(id, _)| *id == editor).and_then(|index| self.0.remove(index))
+            .map_or_else(History::default, |(_, history)| history)
+    }
+    pub(super) fn store(&mut self, ctx: &egui::Context, editor: egui::Id, history: History) {
+        if history.versions.is_empty() { return; }
+        if history.bytes() > 64 * 1024 {
+            if history.reveals_restricted_game() { clear_undo(ctx, editor); }
+            return;
+        }
+        self.0.push_back((editor, history));
+        if self.0.len() > 8 && let Some((id, removed)) = self.0.pop_front() {
+            if removed.reveals_restricted_game() { clear_undo(ctx, id); }
+        }
+    }
+    pub(super) fn clear(&mut self, ctx: &egui::Context) {
+        for (editor, _) in self.0.drain(..) { clear_undo(ctx, editor); }
+    }
+}
+
+pub(super) fn clear_undo(ctx: &egui::Context, id: egui::Id) {
+    if let Some(mut editor) = egui::TextEdit::load_state(ctx, id) {
+        editor.clear_undoer();
+        editor.store(ctx, id);
+    }
+}
+
+pub(super) fn undo_or_redo(ctx: &egui::Context) -> bool {
+    ctx.input(|input| input.events.iter().any(|event| matches!(event,
+        egui::Event::Key { key: egui::Key::Z | egui::Key::Y, pressed: true, modifiers, .. }
+        if (modifiers.command || modifiers.ctrl) && !modifiers.alt)))
+}
+
+/// Programmatic insertion happens after TextEdit finishes its own event pass.
+/// Feed both states to its undoer so completion is one undoable action.
+pub(super) fn record_completion(editor: &mut egui::text_edit::TextEditState, before: &str, after: &str,
+    end: usize, fallback_cursor: usize, time: f64) {
+    let mut undoer = editor.undoer();
+    let previous = editor.cursor.char_range().unwrap_or_else(||
+        egui::text::CCursorRange::one(egui::text::CCursor::new(fallback_cursor)));
+    let next = (egui::text::CCursorRange::one(egui::text::CCursor::new(end)), after.to_owned());
+    undoer.add_undo(&(previous, before.to_owned()));
+    undoer.feed_state(time, &next);
+    undoer.add_undo(&next);
+    editor.set_undoer(undoer);
+}
+
+pub(super) fn from_source<'a>(source: &str, explicit: &[Person], state: &AppSnapshot,
+    game_by_id: impl Fn(&str) -> Option<&'a MentionGame>) -> Draft {
+    let mut draft = Draft::default();
+    let mut lexical = notdiscord_core::mentions::PlainTextCursor::default();
+    let people = user_tokens().captures_iter(source).filter_map(|capture| {
+        let whole = capture.get(0).unwrap();
+        let id = capture.get(1).unwrap().as_str();
+        (lexical.at(source, whole.start()) && notdiscord_core::parsing::valid_id(id))
+            .then_some((whole.range(), id, MentionKind::Person))
+    });
+    let mut tokens: Vec<_> = people.map(|(range, id, kind)| (range, id.into(), kind,
+        format!("@{}", name(id, explicit, state)))).collect();
+    if source.contains("<@$") {
+        use notdiscord_core::message_atoms::Kind;
+        tokens.extend(notdiscord_core::markdown::parse(source).atoms.into_iter().filter_map(|atom| {
+            let Kind::Game(id) = atom.kind else { return None; };
+            let game = game_by_id(&id);
+            let kind = MentionKind::Game { restricted: game.is_some_and(|game| game.restricted) };
+            Some((atom.range, id, kind, game_label(game, state.game_mentions_nsfw_allowed).to_owned()))
+        }));
+    }
+    tokens.sort_by_key(|(range, ..)| range.start);
+    let mut end = 0;
+    let mut position = 0;
+    for (range, id, kind, label) in tokens {
+        let prefix = &source[end..range.start];
+        position += prefix.chars().count();
+        draft.text.push_str(prefix);
+        let start = position;
         draft.text.push_str(&label);
-        draft.mentions.push(Mention {
-            start,
-            end: start + label.chars().count(),
-            id: capture[1].into(),
-            label,
-        });
-        end = whole.end();
+        position += label.chars().count();
+        draft.mentions.push(Mention { start, end: position, id, label, kind });
+        end = range.end;
     }
     draft.text.push_str(&source[end..]);
     draft
@@ -395,7 +575,7 @@ pub(super) fn from_source(source: &str, explicit: &[Person], state: &AppSnapshot
 /// based reverse lookup is ever used: two identical names keep separate IDs.
 pub(super) fn refresh_names(draft: &mut Draft, explicit: &[Person], state: &AppSnapshot) -> bool {
     let mut changed = false;
-    let mut spans = draft.mentions.clone();
+    let mut spans: Vec<_> = draft.mentions.iter().filter(|span| span.kind == MentionKind::Person).cloned().collect();
     spans.sort_by_key(|m| std::cmp::Reverse(m.start));
     for span in spans {
         let Some(person) = person(&span.id, explicit, state) else {
@@ -420,6 +600,7 @@ pub(super) fn refresh_names(draft: &mut Draft, explicit: &[Person], state: &AppS
             end: span.start + label.chars().count(),
             id: span.id,
             label,
+            kind: MentionKind::Person,
         });
         changed = true;
     }
@@ -542,7 +723,7 @@ mod tests {
             name: "昵称 Ána".into(),
             ..Default::default()
         }];
-        let mut draft = from_source(source, &explicit, &state);
+        let mut draft = from_source(source, &explicit, &state, |_| None);
         assert_eq!(draft.text, "Hello @昵称 Ána @昵称 Ána @Usuario");
         assert_eq!(outgoing(&draft), "Hello <@42> <@43> <@44>");
         let old = draft.text.clone();
@@ -562,7 +743,7 @@ mod tests {
     }
     #[test]
     fn deleting_or_retyping_a_name_does_not_invent_a_mention_from_plain_text() {
-        let mut draft = from_source("<@42>", &[], &state());
+        let mut draft = from_source("<@42>", &[], &state(), |_| None);
         let old = draft.text.clone();
         draft.text = "@nickname".into();
         adjust(&old, &draft.text, &mut draft.mentions);
@@ -580,7 +761,7 @@ mod tests {
         state.guild_nicknames.insert("42".into(),"Server nickname".into());
         assert_eq!(readable("<@42>",&[],&state),"@Server nickname");
         assert_eq!(choices("server",&state,8)[0].name,"Server nickname");
-        let mut draft=from_source("Hi <@42>",&[],&state);
+        let mut draft=from_source("Hi <@42>",&[],&state, |_| None);
         state.guild_nicknames.insert("42".into(),"Updated nickname".into());
         assert!(refresh_names(&mut draft,&[],&state));assert_eq!(draft.text,"Hi @Updated nickname");assert_eq!(outgoing(&draft),"Hi <@42>");
         state.guild_nicknames.insert("42".into(),String::new());assert!(refresh_names(&mut draft,&[],&state));assert_eq!(draft.text,"Hi @Global");assert_eq!(outgoing(&draft),"Hi <@42>");
@@ -594,7 +775,7 @@ mod tests {
             name: "Second".into(),
             ..Default::default()
         }];
-        let mut draft = from_source("left <@42> middle <@43> right", &explicit, &state);
+        let mut draft = from_source("left <@42> middle <@43> right", &explicit, &state, |_| None);
         let old = draft.text.clone();
         draft.text = format!("前 {}!", old.replace("middle", "between"));
         adjust(&old, &draft.text, &mut draft.mentions);
@@ -650,5 +831,46 @@ mod tests {
         assert!(query(r"\@ever", 6).is_none());
         assert_eq!(query("é @ever", 7), Some((2, "ever".into())));
         assert_eq!(choices("", &state, usize::MAX).len(), 3);
+    }
+
+    #[test]
+    fn game_editor_round_trips_ids_styles_and_literals() {
+        let game = MentionGame { id: "12".into(), name: "Élan` _deluxe_".into(), ..Default::default() };
+        let source = r"**<@$12>** <@42> `<@$12>` \<@$12> <@$99>";
+        let original = from_source(source, &[], &state(), |id| (id == game.id).then_some(&game));
+        assert_eq!(original.text, r"**Élan` _deluxe_** @昵称 Ána `<@$12>` \<@$12> Juego no disponible");
+        assert_eq!(outgoing(&original), source);
+        let job = editor_job(&original.text, &original.mentions, 17., Color32::WHITE, false, 300.);
+        assert_eq!(job.text, original.text);
+        assert!(job.sections.iter().any(|section| job.text.get(section.byte_range.clone()) == Some(game.name.as_str())
+            && section.format.background == format(17.).background));
+        let mut draft = original.clone();
+        draft.text = original.text.replace("Élan", "Elan");
+        adjust(&original.text, &draft.text, &mut draft.mentions);
+        assert!(draft.mentions.iter().all(|mention| mention.id != "12"));
+    }
+
+    #[test]
+    fn restricted_and_unresolved_games_relabel_without_moving_adjacent_selection() {
+        let ctx = egui::Context::default();
+        let editor = egui::Id::new("game-editor-fixture");
+        let game = MentionGame { id: "12".into(), name: "Élan".into(), restricted: true, ..Default::default() };
+        let source = "α <@$12> between <@$13> ω";
+        let mut state = state();
+        state.game_mentions_nsfw_allowed = true;
+        let mut draft = from_source(source, &[], &state, |id| (id == game.id).then_some(&game));
+        let start = "α Élan ".chars().count();
+        let selection = egui::text::CCursorRange::two(egui::text::CCursor::new(start), egui::text::CCursor::new(start + 7));
+        let mut editor_state = egui::text_edit::TextEditState::default();
+        editor_state.cursor.set_char_range(Some(selection));
+        editor_state.store(&ctx, editor);
+        let second = MentionGame { id: "13".into(), name: "Adventure".into(), ..Default::default() };
+        assert_eq!(refresh_games(&ctx, editor, &mut draft, false, |id| match id {
+            "12" => Some(&game), "13" => Some(&second), _ => None,
+        }), (true, true));
+        assert_eq!(outgoing(&draft), source);
+        assert_eq!(draft.text, "α Juego no disponible between Adventure ω");
+        let selection = egui::TextEdit::load_state(&ctx, editor).unwrap().cursor.char_range().unwrap();
+        assert_eq!(selection.slice_str(&draft.text), "between");
     }
 }

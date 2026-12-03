@@ -190,6 +190,13 @@ struct Mention {
     end: usize,
     id: String,
     label: String,
+    kind: MentionKind,
+}
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum MentionKind {
+    #[default]
+    Person,
+    Game { restricted: bool },
 }
 #[derive(Clone, Default)]
 struct Draft {
@@ -342,6 +349,7 @@ pub struct NotDiscordUi {
     member_demand: Option<(String, String, String)>,
     logo_texture: Option<egui::TextureHandle>,
     drafts: HashMap<String, Draft>,
+    composer_mention_history: mentions::ComposerHistory,
     draft_order: VecDeque<String>,
     positions: HashMap<String, ChatPosition>,
     last_channel: String,
@@ -538,6 +546,7 @@ impl NotDiscordUi {
             member_demand: None,
             logo_texture,
             drafts: HashMap::new(),
+            composer_mention_history: mentions::ComposerHistory::default(),
             draft_order: VecDeque::new(),
             positions: HashMap::new(),
             last_channel: String::new(),
@@ -1002,6 +1011,7 @@ impl NotDiscordUi {
                         self.video_textures.clear();
                         self.emoji_failed.clear();
                         self.drafts.clear();
+                        self.composer_mention_history.clear(ctx);
                         self.draft_order.clear();
                         self.positions.clear();
                         self.row_heights.clear();

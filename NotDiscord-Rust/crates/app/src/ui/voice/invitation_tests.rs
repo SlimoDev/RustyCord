@@ -18,6 +18,15 @@ fn voice_text_rect(output:&egui::FullOutput,needle:&str)->egui::Rect {
         egui::Shape::Text(text) if text.galley.job.text.contains(needle)=>Some(egui::Rect::from_min_size(text.pos,text.galley.size())),_=>None,
     }).unwrap_or_else(||panic!("Missing voice text: {needle}"))
 }
+fn call_disconnect_rect(output: &egui::FullOutput) -> egui::Rect {
+    let (rect, clip) = output.shapes.iter().find_map(|shape| match &shape.shape {
+        egui::Shape::Rect(rect) if rect.fill == CALL_HANG_UP_FILL => Some((rect.rect, shape.clip_rect)),
+        _ => None,
+    }).expect("the disconnect icon button must be visible");
+    assert!(clip.contains_rect(rect), "the disconnect button is clipped: {rect:?}, {clip:?}");
+    assert!(rect.width() >= 44. && rect.height() >= 44.);
+    rect
+}
 fn voice_pointer(position:egui::Pos2,pressed:bool,button:egui::PointerButton)->Vec<egui::Event> {
     vec![egui::Event::PointerMoved(position),egui::Event::PointerButton {pos:position,button,pressed,modifiers:egui::Modifiers::NONE}]
 }
@@ -292,18 +301,15 @@ fn one_call_row_fits_four_people_and_pending_tiles_without_a_gallery_scroll() {
         state.call_invite_candidates=state.call_pending_invitees.clone();
         for _ in 0..4 {invitation_frame(&mut app,&ctx,&state,vec![],350.,width);}
         let output=invitation_frame(&mut app,&ctx,&state,vec![],350.,width);
-        let (columns,count,scroll,_,_,offset)=ctx.data(|data|data.get_temp::<(usize,usize,bool,egui::Rect,egui::Vec2,egui::Vec2)>(egui::Id::new("call-gallery-layout"))).unwrap();
-        assert_eq!((columns,count,scroll),(4,4,false),"width={width}; pending entries count as tiles, duplicates do not");
+        let (columns,count,scroll,visible,content,offset)=ctx.data(|data|data.get_temp::<(usize,usize,bool,egui::Rect,egui::Vec2,egui::Vec2)>(egui::Id::new("call-gallery-layout"))).unwrap();
+        assert_eq!((columns,count,scroll),(4,4,false),"width={width}; viewport={visible:?}, content={content:?}");
         assert_eq!(offset,egui::Vec2::ZERO);
         let scope="account:100:call:200:7";
         let rects=[("participant-avatar","100"),("participant-avatar","300"),("pending-call-tile","400"),("pending-call-tile","500")]
             .map(|(kind,id)|ctx.data(|data|data.get_temp::<egui::Rect>(egui::Id::new((kind,scope,id)))).unwrap());
         assert!(rects.iter().all(|rect|(rect.top()-rects[0].top()).abs()<0.5),"all four areas share the first row: {rects:?}");
         assert!(rects.iter().all(|rect|rect.width()>=112. && rect.height()>=12.));
-        let controls=output.shapes.iter().find_map(|shape|match &shape.shape {
-            egui::Shape::Text(text) if matches!(text.galley.job.text.as_str(),"Salir"|"Salir de la llamada") =>
-                Some(egui::Rect::from_min_size(text.pos,text.galley.size())), _=>None,
-        }).expect("the responsive disconnect control must remain visible");
+        let controls = call_disconnect_rect(&output);
         for needle in ["Local","Joined peer","Pending one","Pending two","Cámara · Mostrar","Pantalla · Mostrar","Llamando..."] {
             let matching=output.shapes.iter().filter_map(|shape|match &shape.shape {
                 egui::Shape::Text(text) if text.galley.job.text==needle=>Some((shape.clip_rect,egui::Rect::from_min_size(text.pos,text.galley.size()))),_=>None,
@@ -353,7 +359,7 @@ fn large_call_gallery_scrolls_its_last_invitation_without_displacing_general_con
         name:format!("Pending {index}"),..Default::default()}).collect();
     for _ in 0..4 {invitation_frame(&mut app,&ctx,&state,vec![],460.,850.);}
     let initial=invitation_frame(&mut app,&ctx,&state,vec![],460.,850.);
-    let controls=voice_text_rect(&initial,"Salir de la llamada");
+    let controls = call_disconnect_rect(&initial);
     let inside=voice_text_rect(&initial,"Connected 0").center();
     invitation_frame(&mut app,&ctx,&state,vec![egui::Event::PointerMoved(inside),
         egui::Event::MouseWheel {unit:egui::MouseWheelUnit::Point,delta:egui::vec2(0.,-100000.),modifiers:egui::Modifiers::NONE}],460.,850.);
@@ -361,7 +367,7 @@ fn large_call_gallery_scrolls_its_last_invitation_without_displacing_general_con
     let scrolled=invitation_frame(&mut app,&ctx,&state,vec![],460.,850.);
     let last=voice_text_rect(&scrolled,"Pending 23");
     assert!(ctx.content_rect().contains_rect(last));
-    let after=voice_text_rect(&scrolled,"Salir de la llamada");
+    let after = call_disconnect_rect(&scrolled);
     assert!((after.top()-controls.top()).abs()<0.5,"the participant viewport scrolls without moving the general controls");
     assert!(last.bottom()<after.top());
     assert!(commands.try_recv().is_err(),"scrolling many tiles does not invite, capture or mutate participants");

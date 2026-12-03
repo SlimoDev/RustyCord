@@ -16,6 +16,21 @@ struct Job { id:String, lookup:Lookup, watchers:Vec<Request>, cancel:Cancellatio
 pub(super) struct State {
     queries:VecDeque<QueryCache>, ids:VecDeque<IdCache>, jobs:HashMap<String,Job>, queued:VecDeque<Request>,
 }
+#[test]
+fn autocomplete_neither_claims_nor_overwrites_the_detailed_id_cache() {
+    let mut cache = State::default();
+    let query = Lookup::Query("game".into());
+    let ids = Lookup::Ids(vec!["900".into()]);
+    let payload = json!([{"name":"Game", "id":"900", "description":"More details"}]);
+    let short = core_games::suggestions(&payload);
+    assert!(short[0].profile.is_none());
+    cache.insert(&query, short.clone());
+    assert!(cache.cached(&ids).is_none());
+    cache.insert(&ids, core_games::parse(&payload));
+    cache.insert(&query, short);
+    assert!(cache.cached(&ids).unwrap()[0].profile.is_some());
+}
+
 impl State {
     pub(super) fn clear(&mut self) {
         for job in self.jobs.values() {job.cancel.cancel();}
@@ -50,15 +65,15 @@ impl State {
     }
     fn insert(&mut self,lookup:&Lookup,items:Vec<MentionGame>) {
         let now=Instant::now();
-        let ids=match lookup {Lookup::Ids(ids)=>ids.clone(),Lookup::Query(_)=>items.iter().map(|game|game.id.clone()).collect()};
+        let ids=match lookup {Lookup::Ids(ids)=>ids.clone(),Lookup::Query(_)=>Vec::new()};
         for id in ids {
             let game=items.iter().find(|game|game.id==id).cloned();
-            let bytes=id.len()+game.as_ref().map_or(0,|game|serde_json::to_vec(game).map_or(CACHE_BYTES+1,|v|v.len()));
+            let bytes=id.len()+64+game.as_ref().map_or(0, MentionGame::estimated_bytes);
             if bytes>CACHE_BYTES {continue;}
             self.ids.retain(|entry|entry.id!=id);self.ids.push_back(IdCache{id,at:now,game,bytes});
         }
         if let Lookup::Query(query)=lookup {
-            let bytes=query.len()+serde_json::to_vec(&items).map_or(CACHE_BYTES+1,|v|v.len());
+            let bytes=query.len()+64+items.iter().map(MentionGame::estimated_bytes).sum::<usize>();
             if bytes<=CACHE_BYTES {
                 self.queries.retain(|entry|entry.key!=*query);
                 self.queries.push_back(QueryCache{key:query.clone(),at:now,items,bytes});
@@ -178,7 +193,10 @@ impl Controller {
             else if let Some(error)=value["error"].as_str(){error}
             else if !value["value"].is_array(){"Discord no confirmó una lista de juegos válida."}else{""};
         if error.is_empty() {
-            let mut items=core_games::parse(&value["value"]);
+            let mut items=match &job.lookup {
+                Lookup::Ids(_) => core_games::parse(&value["value"]),
+                Lookup::Query(_) => core_games::suggestions(&value["value"]),
+            };
             if let Lookup::Ids(ids)=&job.lookup {items.retain(|game|ids.contains(&game.id));}
             self.game_catalog.insert(&job.lookup,items.clone());
             for request in job.watchers {

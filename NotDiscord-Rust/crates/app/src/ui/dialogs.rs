@@ -1,7 +1,6 @@
 use super::*;
 use crate::pickers::{CatalogRequest, GifCategory, GifItem, GifPage};
 use eframe::egui::{self, Vec2};
-use sha2::{Digest, Sha256};
 
 #[derive(Clone, Default)]
 struct SearchKeyboard {
@@ -180,7 +179,7 @@ struct EditMentionDocument {
     pending: Option<EditSubmission>,
     // TextEdit's undo stack stores text only. Keep a small, local metadata
     // companion so undo/redo restores IDs without inferring IDs from names.
-    versions: Vec<([u8; 32], Vec<Mention>)>,
+    versions: mentions::History,
 }
 #[derive(Clone)]
 struct EditSubmission {
@@ -188,16 +187,8 @@ struct EditSubmission {
     revision: u64,
 }
 impl EditMentionDocument {
-    fn remember(&mut self, fingerprint: [u8; 32], mentions: Vec<Mention>) {
-        if self.versions.last().is_some_and(|(previous, _)| *previous == fingerprint) { return; }
-        self.versions.push((fingerprint, mentions));
-        // Keep the before/after pair even for a large permitted source. Only
-        // digests and mention metadata are retained here; TextEdit owns undo's
-        // text. The editor reserves this same metadata allowance in its budget.
-        while self.versions.len() > 8
-            || self.versions.len() > 2 && self.versions_bytes() > self.history_reserve() {
-            self.versions.remove(0);
-        }
+    fn history_reserve(&self) -> usize {
+        self.versions.reserve(&self.draft.mentions)
     }
 }
 fn edit_document_id() -> egui::Id { egui::Id::new("edit-mention-document") }
@@ -205,26 +196,11 @@ fn edit_text_id() -> egui::Id { egui::Id::new("edit-mention-text") }
 pub(super) fn edit_document_bytes(ctx: &egui::Context) -> usize {
     ctx.data_mut(|data| {
         let Some(document) = data.remove_temp::<EditMentionDocument>(edit_document_id()) else { return 0; };
-        let bytes = super::text_budget::weight(&document.draft).saturating_add(document.versions_bytes());
+        let bytes = super::text_budget::weight(&document.draft).saturating_add(document.versions.bytes());
         data.insert_temp(edit_document_id(), document);
         bytes
     })
 }
-impl EditMentionDocument {
-    fn versions_bytes(&self) -> usize {
-        self.versions.iter().map(|(_, mentions)| 32 + mentions.iter().map(|mention|
-            mention.id.len() + mention.label.len() + std::mem::size_of_val(mention)).sum::<usize>()).sum()
-    }
-    fn history_reserve(&self) -> usize {
-        let metadata = |mentions: &[Mention]| mentions.iter().map(|mention|
-            mention.id.len() + mention.label.len() + std::mem::size_of_val(mention)).sum::<usize>();
-        self.versions.iter().map(|(_,mentions)|metadata(mentions))
-            .chain(std::iter::once(metadata(&self.draft.mentions))).max().unwrap_or(0)
-            .saturating_mul(2).saturating_add(64).max(128 * 1024)
-    }
-}
-fn edit_fingerprint(text: &str) -> [u8; 32] { Sha256::digest(text.as_bytes()).into() }
-
 fn remap_cursor(old: &str, new: &str, index: usize) -> usize {
     let a: Vec<_> = old.chars().collect();
     let b: Vec<_> = new.chars().collect();
@@ -243,6 +219,14 @@ pub(super) struct DialogWindow<'a> {
     scroll_id: egui::Id,
 }
 impl<'a> DialogWindow<'a> {
+    pub(super) fn opaque(mut self, ctx: &egui::Context) -> Self {
+        let mut frame = egui::Frame::window(&ctx.style());
+        frame.inner_margin.right = 0;
+        let [r,g,b,_] = frame.fill.to_srgba_unmultiplied();
+        frame.fill = egui::Color32::from_rgb(r,g,b);
+        self.window = self.window.frame(frame);
+        self
+    }
     pub(super) fn open(mut self, open: &'a mut bool) -> Self { self.window = self.window.open(open); self }
     pub(super) fn vscroll(mut self, enabled: bool) -> Self { self.scroll = enabled; self }
     pub(super) fn auto_sized(mut self) -> Self { self.window = self.window.auto_sized(); self }
@@ -436,6 +420,43 @@ mod tests {
         let extra: Value = serde_json::from_str(&request.extra).unwrap();
         assert_eq!(document.pending.as_ref().unwrap().id, s(&extra, "editSubmissionId"));
         assert_eq!(document.draft.text, "Prefix Hello @Visible name @Later resolution");
+    }
+    #[test]
+    fn editing_a_game_mention_uses_its_label_for_selection_and_its_id_for_submission() {
+        let (mut app, _, mut commands) = super::super::tests::harness();
+        let ctx = app.ctx.clone();
+        let source = "Juego <@$1124352279512895578> final";
+        let game = MentionGame { id: "1124352279512895578".into(), name: "Élan Demo".into(), ..Default::default() };
+        let message = ChatMessage { id: "100".into(), channel_id: "20".into(), content: source.into(),
+            mention_games: vec![game], ..Default::default() };
+        let state = AppSnapshot { demo: true, selected_channel_id: "20".into(),
+            messages: vec![message].into(), ..Default::default() };
+        let size = egui::vec2(1000., 700.);
+        app.prompt_for("Editar mensaje", "Contenido del mensaje", "edit", "100", source, "20", true);
+        for _ in 0..4 { isolated_dialog_frame(&mut app, &state, size, vec![]); }
+        assert_eq!(app.prompt, "Juego Élan Demo final");
+        let id = edit_text_id();
+        ctx.memory_mut(|memory| memory.request_focus(id));
+        let mut editor = egui::TextEdit::load_state(&ctx, id).unwrap();
+        editor.cursor.set_char_range(Some(egui::text::CCursorRange::two(
+            egui::text::CCursor::new(6), egui::text::CCursor::new(15))));
+        editor.store(&ctx, id);
+        let copied = isolated_dialog_frame(&mut app, &state, size, vec![egui::Event::Copy]);
+        assert!(copied.platform_output.commands.iter().any(|command|
+            matches!(command, egui::OutputCommand::CopyText(text) if text == "Élan Demo")));
+        let mut editor = egui::TextEdit::load_state(&ctx, id).unwrap();
+        editor.cursor.set_char_range(Some(egui::text::CCursorRange::one(egui::text::CCursor::new(0))));
+        editor.store(&ctx, id);
+        isolated_dialog_frame(&mut app, &state, size, vec![egui::Event::Ime(egui::ImeEvent::Enabled),
+            egui::Event::Ime(egui::ImeEvent::Preedit("é".into()))]);
+        isolated_dialog_frame(&mut app, &state, size, vec![egui::Event::Ime(egui::ImeEvent::Commit("É ".into()))]);
+        assert_eq!(app.prompt, "É Juego Élan Demo final");
+        let output = isolated_dialog_frame(&mut app, &state, size, vec![]);
+        let button = text_center(&output, "Continuar");
+        for pressed in [true, false] { isolated_dialog_frame(&mut app, &state, size, click_at(button, pressed)); }
+        let request = commands.try_recv().unwrap();
+        assert_eq!(request.kind, "edit");
+        assert_eq!(request.text, format!("É {source}"));
     }
     #[test]
     fn long_edit_and_forward_lists_keep_actions_visible_after_resize_and_zoom() {
@@ -1163,18 +1184,23 @@ impl NotDiscordUi {
     }
     fn draw_edit_prompt(&mut self, ctx: &egui::Context, state: &AppSnapshot, title: &str, description: &str, action: &UiAction, open: &mut bool) -> bool {
         let owner = state.current_user.as_ref().map_or("", |user| user.id.as_str());
-        let explicit = state.messages.iter().chain(state.pinned_messages.iter())
-            .find(|message| message.id == action.id && message.channel_id == action.channel_id)
-            .map(|message| message.mentions.as_slice()).unwrap_or(&[]);
+        let message = state.messages.iter().chain(state.pinned_messages.iter())
+            .find(|message| message.id == action.id && message.channel_id == action.channel_id);
+        let explicit = message.map_or(&[][..], |message| message.mentions.as_slice());
+        let games = message.map_or(&[][..], |message| message.mention_games.as_slice());
+        let mut opened = false;
         let mut document = ctx.data_mut(|data| data.remove_temp::<EditMentionDocument>(edit_document_id()))
             .filter(|document| document.message == action.id && document.channel == action.channel_id
                 && document.owner == owner && document.generation == state.notification_generation)
-            .unwrap_or_else(|| EditMentionDocument {
-                message: action.id.clone(), channel: action.channel_id.clone(),
-                owner: owner.into(), generation: state.notification_generation,
-                draft: mentions::from_source(&self.prompt, explicit, state),
-                pending: None,
-                versions: Vec::new(),
+            .unwrap_or_else(|| {
+                opened = true;
+                EditMentionDocument {
+                    message: action.id.clone(), channel: action.channel_id.clone(),
+                    owner: owner.into(), generation: state.notification_generation,
+                    draft: mentions::from_source(&self.prompt, explicit, state, |id| self.game_mentions.known(id, games)),
+                    pending: None,
+                    versions: Default::default(),
+                }
             });
         let old = document.draft.text.clone();
         if mentions::refresh_names(&mut document.draft, explicit, state) {
@@ -1187,6 +1213,15 @@ impl NotDiscordUi {
                 }
             }
         }
+        let allow_restricted = state.game_mentions_nsfw_allowed;
+        let ime_active = !opened && chat::composer_ime_active(ctx);
+        let (games_changed, redacted) = mentions::refresh_games(ctx, edit_text_id(), &mut document.draft, allow_restricted,
+            |id| (!ime_active).then(|| self.game_mentions.known(id, games)).flatten());
+        if redacted || !allow_restricted && document.versions.reveals_restricted_game() {
+            mentions::clear_undo(ctx, edit_text_id());
+            document.versions = Default::default();
+        }
+        if opened || games_changed { self.ensure_script_fonts(cjk_scripts(&document.draft.text)); }
         let mut cancel = false;
         let tail_budget=self.draft_input_limit(&document.draft,None,document.history_reserve()).saturating_sub(document.draft.text.len());
         let enter_tail=document.pending.is_none().then(||super::input_ownership::take_edit_submit(ctx,edit_text_id(),tail_budget)).flatten();
@@ -1207,9 +1242,7 @@ impl NotDiscordUi {
                     document.history_reserve()).saturating_sub(tail_bytes).max(document.draft.text.len());
                 let backup = super::text_budget::EditorBackup::new(ctx, edit_text_id(), document.draft.text.len(), byte_limit);
                 let mut outcome = None;
-                let undo_or_redo = ctx.input(|input| input.events.iter().any(|event| matches!(event,
-                    egui::Event::Key { key: egui::Key::Z | egui::Key::Y, pressed: true, modifiers, .. }
-                    if (modifiers.command || modifiers.ctrl) && !modifiers.alt)));
+                let undo_or_redo = mentions::undo_or_redo(ctx);
                 let mut layouter = |ui: &egui::Ui, text: &dyn egui::TextBuffer, width: f32| {
                     let job = mentions::editor_job_cached(ui.ctx(), text.as_str(), &spans, size, ink, allow_broadcast, width);
                     ui.fonts_mut(|fonts| fonts.layout_job(job))
@@ -1232,13 +1265,12 @@ impl NotDiscordUi {
                     self.dialog_error = super::text_budget::ERROR.into();
                 }
                 if let Some(before) = outcome.before.filter(|before| before != &document.draft.text) {
-                    let fingerprint = edit_fingerprint(&document.draft.text);
-                    let restored = undo_or_redo.then(|| document.versions.iter().rev()
-                        .find(|(previous, _)| *previous == fingerprint).map(|(_, spans)| spans.clone())).flatten();
+                    let restored = undo_or_redo.then(|| document.versions.restore(&document.draft.text)).flatten();
                     if let Some(spans) = restored { document.draft.mentions = spans; }
                     else { mentions::adjust(&before, &document.draft.text, &mut document.draft.mentions); }
-                    document.remember(edit_fingerprint(&before), spans);
-                    document.remember(fingerprint, document.draft.mentions.clone());
+                    let reserve = document.history_reserve();
+                    document.versions.remember(&before, &spans, reserve);
+                    document.versions.remember(&document.draft.text, &document.draft.mentions, reserve);
                     document.draft.revision = document.draft.revision.saturating_add(1);
                 }
                 // Fixed actions are laid out from the bottom, ahead of any
@@ -1285,8 +1317,9 @@ impl NotDiscordUi {
             let mut editor=egui::TextEdit::load_state(ctx,edit_text_id()).unwrap_or_default();
             let cursor=editor.cursor.char_range().map_or(document.draft.text.chars().count(),|range|range.primary.index);
             chat::restore_post_send_text(&mut document.draft,&tail,cursor);
-            document.remember(edit_fingerprint(&before),old_mentions);
-            document.remember(edit_fingerprint(&document.draft.text),document.draft.mentions.clone());
+            let reserve = document.history_reserve();
+            document.versions.remember(&before, &old_mentions, reserve);
+            document.versions.remember(&document.draft.text, &document.draft.mentions, reserve);
             editor.cursor.set_char_range(Some(egui::text::CCursorRange::one(egui::text::CCursor::new(cursor+tail.chars().count()))));
             editor.store(ctx,edit_text_id());
         }

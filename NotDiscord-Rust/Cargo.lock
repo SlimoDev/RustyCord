@@ -2184,6 +2184,7 @@ dependencies = [
  "chrono",
  "eframe",
  "egui_extras",
+ "find-msvc-tools",
  "futures-util",
  "gif 0.13.3",
  "image",

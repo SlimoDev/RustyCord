@@ -231,6 +231,7 @@ impl MediaBridge {
             .env_remove("ELECTRON_RUN_AS_NODE")
             .env_remove("NODE_OPTIONS")
             .env_remove("NOTDISCORD_MEDIA_PROBE")
+            .env("NOTDISCORD_APP_ID", crate::brand::APP_ID)
             .env("NOTDISCORD_NATIVE_ROOT", native)
             .env("NOTDISCORD_RUST_ADDON", addon)
             .env("NOTDISCORD_MEDIA_PIPE", &name)

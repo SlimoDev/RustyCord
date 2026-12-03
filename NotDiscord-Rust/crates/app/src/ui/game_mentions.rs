@@ -8,8 +8,8 @@ pub(super) fn results(ctx:&egui::Context,query:&str,state:&AppSnapshot)->Option<
     ctx.data(|d|d.get_temp::<Results>(egui::Id::new("game-completion-results"))).filter(|r|
         r.owner==state.current_user.as_ref().map(|p|p.id.as_str()).unwrap_or("")&&r.generation==state.notification_generation&&r.query==query)
 }
-struct Cached{game:MentionGame,at:Instant,bytes:usize}
-struct ProfileView { id: String, game: Option<MentionGame>, communities: bool }
+struct Cached{game:MentionGame,at:Instant,bytes:usize,resolved:bool}
+struct ProfileView { id: String, game: Option<MentionGame>, communities: bool, gallery: bool, index: usize, needs_lookup: bool }
 struct Pending{stamp:Value,at:Instant}
 struct Search{editor:String,query:String,revision:u64,opening:String,at:Instant,sent:bool,items:Vec<MentionGame>,error:String}
 #[derive(Default)]
@@ -40,7 +40,7 @@ impl State{
             let old:Vec<_>=self.pending.iter().filter(|(_,p)|s(&p.stamp,"editor")=="visible-game-mentions").map(|(id,_)|id.clone()).collect();
             for id in old{if let Some(p)=self.pending.remove(&id){self.commands.push(("game-catalog-cancel".into(),p.stamp));}}
             if !suspended && let Some(view) = &self.profile
-                && view.game.as_ref().is_none_or(|g|g.profile.is_none()) {
+                && view.needs_lookup {
                 let id = view.id.clone();
                 self.want(&id);
             }
@@ -58,13 +58,11 @@ impl State{
             if let Some(search)=self.search.as_mut().filter(|search|search.opening==s(&pending.stamp,"opening")){search.error="El catálogo no respondió. Cambia la búsqueda para reintentar.".into();}
         }}
     }
-    fn cache(&mut self,game:MentionGame){
+    fn cache(&mut self,game:MentionGame,resolved:bool){
         self.cache.retain(|entry|entry.game.id!=game.id);self.missing.remove(&game.id);
         self.failed.remove(&game.id);
-        let bytes = game.id.len() + game.name.len() + game.icon_url.as_ref().map_or(0, String::len)
-            + game.profile.as_ref().map_or(0, |p| p.description.len() + p.banner.as_ref().map_or(0, String::len)
-                + p.communities.iter().map(|id| id.len()+24).sum::<usize>() + 128) + 128;
-        self.cache.push_back(Cached{game,at:Instant::now(),bytes});
+        let bytes = game.estimated_bytes() + 64;
+        self.cache.push_back(Cached{game,at:Instant::now(),bytes,resolved});
         while self.cache.len()>256||self.cache.iter().map(|v|v.bytes).sum::<usize>()>1024*1024{self.cache.pop_front();}
     }
     fn mark_failed(&mut self, id: &str, error: &str) {
@@ -72,8 +70,9 @@ impl State{
             self.failed.insert(id.into(), error.chars().take(160).collect());
         }
     }
-    fn known<'a>(&'a self, id:&str, explicit:&'a [MentionGame])->Option<&'a MentionGame>{
-        explicit.iter().find(|g|g.id==id).or_else(|| self.cache.iter().find(|e|e.game.id==id).map(|e| &e.game))
+    pub(super) fn known<'a>(&'a self, id:&str, explicit:&'a [MentionGame])->Option<&'a MentionGame>{
+        let cached = self.cache.iter().find(|e|e.game.id==id).map(|e| &e.game);
+        cached.filter(|g|g.restricted).or_else(|| explicit.iter().find(|g|g.id==id)).or(cached)
     }
     fn want(&mut self,id:&str){
         if self.suspended || self.failed.contains_key(id) || self.failed.len()>=256 || self.missing.len()>=256 {return;}
@@ -90,11 +89,21 @@ impl State{
         let items:Vec<_>=items.into_iter().take(20).filter(|g|notdiscord_core::parsing::valid_id(&g.id)&&g.name.len()<=512
             &&g.icon_url.as_ref().is_none_or(|url|url.len()<=2048&&notdiscord_core::parsing::trusted_media(url))).collect();
         let error = s(data,"error");
+        let resolved = s(stamp,"editor") == "visible-game-mentions";
         for game in &items{
+            if !resolved && !game.restricted && self.cache.iter().any(|e| e.game.id == game.id && e.resolved) { continue; }
             if let Some(profile) = self.profile.as_mut().filter(|v| v.id == game.id) {
-                profile.game = Some(game.clone());
+                if resolved || profile.game.is_none() || game.restricted {
+                    let mut fresh = game.clone();
+                    if let Some(old) = profile.game.take() {
+                        fresh.icon_url = fresh.icon_url.or(old.icon_url);
+                        fresh.profile = fresh.profile.or(old.profile);
+                    }
+                    profile.game = Some(fresh);
+                    profile.needs_lookup = !resolved;
+                }
             }
-            self.cache(game.clone());
+            self.cache(game.clone(),resolved);
         }
         for id in stamp["ids"].as_array().into_iter().flatten().filter_map(Value::as_str) {
             if !items.iter().any(|g| g.id == id) {
@@ -152,6 +161,22 @@ impl NotDiscordUi{
         let hidden = game.is_some_and(|g| g.restricted && !state.game_mentions_nsfw_allowed);
         let visible = game.filter(|_| !hidden);
         let name = visible.map(|g|g.name.as_str()).unwrap_or("Juego no disponible");
+        let icon = visible.and_then(|g| g.icon_url.as_deref());
+        let mut icon_click = false;
+        if let Some(url) = icon {
+            let side = size.ceil() + 2.;
+            let (rect, hit) = ui.allocate_exact_size(egui::vec2(side+4.,side+2.),egui::Sense::click());
+            if ui.is_rect_visible(rect) {
+                ui.painter().rect_filled(rect, 3., self.theme.selected);
+                if let Some(t) = self.pictures.texture_sized(url,64) {
+                    egui::Image::new(&t).corner_radius(3).paint_at(ui,egui::Rect::from_center_size(rect.center(),egui::Vec2::splat(side)));
+                } else {
+                    ui.painter().text(rect.center(),egui::Align2::CENTER_CENTER,"@",egui::FontId::proportional(size),self.theme.ink);
+                }
+            }
+            hit.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Link,true,name));
+            icon_click = hit.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("Ver perfil del juego").clicked();
+        }
         let (position, galley, response) = egui::Label::new(theme::markdown_text(name,size,self.theme.ink,style))
             .selectable(true).sense(egui::Sense::click_and_drag()).layout_in_ui(ui);
         let can_open = !hidden && notdiscord_core::parsing::valid_id(id);
@@ -171,7 +196,7 @@ impl NotDiscordUi{
         response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Link, true, name));
         let response = response.on_hover_cursor(egui::CursorIcon::PointingHand)
             .on_hover_text("Ver perfil del juego");
-        if response.clicked() && (over_glyph || response.has_focus() && pointer.is_none()) {
+        if icon_click || response.clicked() && (over_glyph || response.has_focus() && pointer.is_none()) {
             self.open_game_profile(id, explicit, state);
         } else if game.is_none() && ui.is_rect_visible(response.rect) {
             self.game_mentions.want(id);
@@ -187,12 +212,20 @@ impl NotDiscordUi{
         if !state.game_mentions_nsfw_allowed && [game, cached].iter().flatten().any(|g| g.restricted) {
             return;
         }
-        let game = game.filter(|g| g.profile.is_some()).or(cached).or(game).cloned();
-        if game.as_ref().is_none_or(|g| g.profile.is_none()) {
+        let full = self.game_mentions.cache.iter().find(|e| e.game.id == id && e.resolved);
+        let game = full.map(|e| &e.game).filter(|g| g.profile.is_some())
+            .or(game.filter(|g| g.profile.is_some())).or(cached).or(game).cloned();
+        let needs_lookup = full.is_none() && game.as_ref().and_then(|g|g.profile.as_deref())
+            .is_none_or(|p| p.gallery.is_empty());
+        if needs_lookup {
             self.game_mentions.failed.remove(id);
+            self.game_mentions.missing.remove(id);
+            // An explicit click takes precedence over passive mentions.
+            if self.game_mentions.wanted.len() == 20 { self.game_mentions.wanted.pop(); }
             self.game_mentions.want(id);
         }
-        self.game_mentions.profile = Some(ProfileView { id: id.into(), game, communities: false });
+        self.game_mentions.profile = Some(ProfileView { id: id.into(), game, communities: false,
+            gallery: !self.prefs.lightweight_appearance, index: 0, needs_lookup });
         self.dialog = Some(Dialog::GameProfile(id.into()));
     }
 
@@ -208,70 +241,18 @@ impl NotDiscordUi{
             *open = false;
             return;
         }
-        let status = &mut self.game_mentions;
+        let status = &self.game_mentions;
         let loading = status.wanted.iter().any(|s| s==id)
             || status.pending.values().any(|p| p.stamp["ids"].as_array().into_iter().flatten().any(|v| v.as_str()==Some(id)));
-        super::dialogs::centered_dialog(ctx, "Perfil del juego", "game-profile", egui::vec2(760., 456.))
-            .open(open).show(ctx, |ui| {
+        super::dialogs::centered_dialog(ctx, "Perfil del juego", "game-profile", egui::vec2(944., 668.))
+            .opaque(ctx).open(open).show(ctx, |ui| {
                 ui.spacing_mut().item_spacing = egui::vec2(8., 12.);
-                if let Some(game) = view.game.as_ref() {
-                    let p = game.profile.as_deref();
-                    ui.horizontal_wrapped(|ui| {
-                        if theme::tab(ui, &self.theme, "Resumen", !view.communities).clicked() { view.communities = false; }
-                        if theme::tab(ui, &self.theme, "Comunidades", view.communities).clicked() { view.communities = true; }
-                    });
-                    let banner = p.and_then(|g| g.banner.as_ref())
-                        .filter(|_| !self.prefs.lightweight_appearance);
-                    let image = banner.or(game.icon_url.as_ref());
-                    let wide = ui.available_width() >= 560.;
-                    let cover = if banner.is_some() && wide { egui::vec2(300., 148.) }
-                        else if image.is_some() { egui::vec2(72., 72.) }
-                        else { egui::Vec2::ZERO };
-                    let indent = if image.is_some() { cover.x + 16. } else { 0. };
-                    let title = ui.painter().layout(game.name.clone(),
-                        theme::author_font_id(if wide { 24. } else { 18. }),
-                        self.theme.ink, (ui.available_width()-32.-indent).max(36.));
-                    let (hero, _) = ui.allocate_exact_size(
-                        egui::vec2(ui.available_width(), 32. + title.size().y.max(cover.y).max(56.)), egui::Sense::hover());
-                    theme::gradient(ui, hero, self.theme.selected, self.theme.header);
-                    ui.painter().galley(hero.left_center()+egui::vec2(16.+indent, -title.size().y/2.), title, self.theme.ink);
-                    if let Some(url) = image {
-                        let rect = egui::Rect::from_center_size(hero.left_center()+egui::vec2(16.+cover.x/2.,0.),cover);
-                        if ui.is_rect_visible(rect) && let Some(t) = self.pictures.texture_sized(url, if banner.is_some(){256}else{64}) {
-                            let shape = t.size_vec2();
-                            let fit = (cover.x/shape.x.max(1.)).min(cover.y/shape.y.max(1.));
-                            egui::Image::new(&t).corner_radius(8).paint_at(ui,egui::Rect::from_center_size(rect.center(),shape*fit));
-                        }
-                    }
-                    if view.communities {
-                        let mut found = false;
-                        if let Some(p) = p {
-                            for guild in &p.communities {
-                                if let Some(known) = state.guilds.iter().find(|item|item.id == *guild) {
-                                    ui.label(theme::author_text(&known.name, 16.));
-                                    found = true;
-                                }
-                            }
-                        }
-                        if !found { ui.label("No hay comunidades identificadas entre tus servidores."); }
-                        ui.small("Puedes consultar otras comunidades en Discord.");
-                    } else {
-                        ui.label(theme::author_text("Acerca del juego", 18.));
-                        if let Some(description) = p.map(|p| &p.description).filter(|s|!s.is_empty()) {
-                            ui.add(egui::Label::new(description).selectable(true).wrap());
-                        } else if !loading { ui.label("Discord no incluyó una descripción del juego."); }
-                    }
-                    ui.separator();
-                    ui.horizontal_wrapped(|ui| {
-                        let url = format!("https://discord.com/games/{id}");
-                        if ui.add(theme::primary(&self.theme,"Ver en Discord")).clicked() { ctx.open_url(egui::OpenUrl::new_tab(url.clone())); }
-                        if let Some(product) = p.and_then(|p|p.steam_id) && ui.button("Abrir en Steam").clicked() {
-                            ctx.open_url(egui::OpenUrl::new_tab(format!("https://store.steampowered.com/app/{product}/")));
-                        }
-                        if ui.button("Copiar enlace").clicked() { ctx.copy_text(url); }
-                    });
+                if let Some(game) = view.game.take() {
+                    self.game_details(ui, &mut view, &game, state, loading);
+                    view.game = Some(game);
                 }
-                if status.suspended { ui.label("Esperando conexión…"); }
+                let status = &mut self.game_mentions;
+                if status.suspended && view.needs_lookup { ui.label("Esperando conexión…"); }
                 else if loading { ui.label("Consultando la ficha…"); }
                 else if let Some(error) = status.failed.get(id) {
                     ui.label(error);
@@ -283,13 +264,171 @@ impl NotDiscordUi{
                     ui.label("El juego no está disponible para esta cuenta.");
                 }
             });
-        if *open { status.profile = Some(view); }
+        if *open { self.game_mentions.profile = Some(view); }
+    }
+
+    // A single visible slide, no carousel timer, prefetch or second image cache.
+    fn profile_image(&mut self, ui: &mut egui::Ui, rect: egui::Rect, url: &str, limit: u32) {
+        if !ui.is_rect_visible(rect) { return; }
+        let scale = ui.ctx().pixels_per_point().max(0.5);
+        let side = (rect.width().max(rect.height()) * scale).ceil() as u32;
+        let side = side.clamp(64, limit);
+        let source = notdiscord_core::game_mentions::profile_art_source(url, side);
+        if let Some(texture) = self.pictures.texture_sized(&source, side) {
+            let pixels = texture.size_vec2();
+            let fit = (rect.width()/pixels.x).min(rect.height()/pixels.y).min(1./scale);
+            let actual = egui::Rect::from_center_size(rect.center(), pixels * fit);
+            egui::Image::new(&texture).corner_radius(8).paint_at(ui, actual);
+        } else if self.pictures.image_error(&source, side).is_some() {
+            let button = egui::Rect::from_center_size(rect.center(), egui::vec2(40.,32.));
+            if ui.put(button, egui::Button::new("↻")).on_hover_text("Reintentar imagen").clicked() {
+                self.pictures.retry(&source, side);
+            }
+        } else {
+            ui.painter().rect_filled(rect, 8, self.theme.surface);
+        }
+    }
+
+    fn game_details(&mut self, ui: &mut egui::Ui, view: &mut ProfileView, game: &MentionGame, state: &AppSnapshot, loading: bool) {
+        let empty = notdiscord_core::models::GameProfile::default();
+        let p = game.profile.as_deref().unwrap_or(&empty);
+        let link = format!("https://discord.com/games/{}", view.id);
+        ui.horizontal_wrapped(|ui| {
+            if theme::tab(ui, &self.theme, "Resumen", !view.communities).clicked() { view.communities = false; }
+            if theme::tab(ui, &self.theme, "Comunidades", view.communities).clicked() { view.communities = true; }
+            let actions = |ui: &mut egui::Ui| {
+                if ui.add(theme::primary(&self.theme,"Ver en Discord")).clicked() {
+                    ui.ctx().open_url(egui::OpenUrl::new_tab(link.clone()));
+                }
+                if ui.button("Copiar enlace").clicked() { ui.ctx().copy_text(link.clone()); }
+            };
+            if ui.available_size_before_wrap().x >= 260. {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), actions);
+            } else {
+                actions(ui);
+            }
+        });
+        let width = ui.available_width();
+        let wide = width >= 610.;
+        let portrait = p.cover.as_ref().or(game.icon_url.as_ref());
+        let w = if wide { 96. } else { 56. };
+        let art = egui::vec2(w, if p.cover.is_some() { w*1.32 } else { w });
+        let indent = if portrait.is_some() && width >= 280. { art.x+16. } else { 0. };
+        let text_width = (width-32.-indent).max(1.);
+        let title = ui.painter().layout(game.name.clone(), theme::author_font_id(if wide {28.} else {19.}), self.theme.ink,text_width);
+        let mut lines = vec![title];
+        for line in [&p.genres, &p.companies].into_iter().filter(|l| !l.is_empty()) {
+            lines.push(ui.painter().layout(line.clone(),egui::FontId::proportional(14.),self.theme.ink,text_width));
+        }
+        let height = lines.iter().map(|g|g.size().y+4.).sum::<f32>()-4.;
+        let (hero,_) = ui.allocate_exact_size(egui::vec2(width,32.+height.max(if indent>0. {art.y} else {56.})),egui::Sense::hover());
+        theme::gradient(ui, hero, self.theme.selected, self.theme.header);
+        let mut at=hero.left_center()+egui::vec2(16.+indent,-height*0.5);
+        for line in lines {
+            let step = line.size().y+4.;
+            ui.painter().galley(at, line, self.theme.ink);
+            at.y += step;
+        }
+        if indent>0. && let Some(url)=portrait {
+            let rect=egui::Rect::from_center_size(hero.left_center()+egui::vec2(16.+art.x/2.,0.),art);
+            self.profile_image(ui,rect,url,384);
+        }
+        if view.communities {
+            let mut found = false;
+            for guild in &p.communities {
+                if let Some(known) = state.guilds.iter().find(|item| item.id == *guild) {
+                    ui.add(egui::Label::new(theme::author_text(&known.name,16.)).wrap());
+                    found = true;
+                }
+            }
+            if !found { ui.label("No hay comunidades identificadas entre tus servidores."); }
+            ui.small("Puedes consultar otras comunidades en Discord.");
+            return;
+        }
+        let slides = if !p.gallery.is_empty() { p.gallery.as_slice() } else { p.banner.as_slice() };
+        let details = |ui: &mut egui::Ui| {
+            if let Some(id) = p.steam_id && ui.add_sized([ui.available_width().min(344.),36.], egui::Button::new("Abrir en Steam")).clicked() {
+                ui.ctx().open_url(egui::OpenUrl::new_tab(format!("https://store.steampowered.com/app/{id}/")));
+            }
+            ui.label(theme::author_text("Acerca del juego",18.));
+            if !p.description.is_empty() {
+                ui.add(egui::Label::new(&p.description).selectable(true).wrap());
+            } else if !loading { ui.label("Discord no incluyó una descripción."); }
+            if let Some(total) = p.steam_reviews {
+                ui.separator();
+                ui.label(theme::author_text("Reseñas en Steam",16.));
+                ui.label(format!("{total} en total"));
+                if let Some(n) = p.steam_recent_reviews { ui.small(format!("{n} recientes")); }
+            }
+        };
+        if slides.is_empty() { details(ui); return; }
+        if !view.gallery {
+            view.gallery = ui.button("Mostrar imágenes del juego").on_hover_text("Modo ligero · Cargar solo la imagen seleccionada").clicked();
+            if !view.gallery { details(ui); return; }
+        }
+        view.index = view.index.min(slides.len()-1);
+        let mut gallery = |ui: &mut egui::Ui| {
+            let w=ui.available_width();
+            let (rect,_) = ui.allocate_exact_size(egui::vec2(w,w*9./16.),egui::Sense::hover());
+            ui.painter().rect_filled(rect,8,self.theme.rail);
+            self.profile_image(ui,rect,&slides[view.index],768);
+            ui.horizontal_wrapped(|ui|{
+                if slides.len()>1 {
+                    if ui.button("Anterior").clicked() { view.index=(view.index+slides.len()-1)%slides.len(); }
+                    ui.label(format!("{} / {}",view.index+1,slides.len()));
+                    if ui.button("Siguiente").clicked() { view.index=(view.index+1)%slides.len(); }
+                }
+                if self.prefs.lightweight_appearance && ui.button("Ocultar imágenes").clicked(){ view.gallery=false; }
+            });
+        };
+        if wide {
+            ui.horizontal_top(|ui| {
+                ui.vertical(|ui|{ui.set_width(width*0.59); gallery(ui);});
+                ui.add_space(8.);
+                ui.vertical(|ui| { ui.set_width(ui.available_width()); details(ui); });
+            });
+        } else {
+            gallery(ui);
+            details(ui);
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn partial_profile_is_enriched_once_and_not_replaced_by_a_late_suggestion() {
+        let (mut app, _, _commands) = super::super::tests::harness();
+        let ctx = app.ctx.clone();
+        let mut state = super::super::tests::signed_in("100");
+        state.view = "chat".into();
+        state.selected_channel_id = "200".into();
+        let partial = notdiscord_core::game_mentions::parse(&json!([{"id":"900","name":"Game","description":"Short"}]));
+        app.open_game_profile("900", &partial, &state);
+        let (_, stamp) = app.game_mentions.flush().pop().unwrap();
+        assert_eq!(stamp["ids"],json!(["900"]));
+        let full = notdiscord_core::game_mentions::parse(&json!([{"id":"900","name":"Game","description":"Long",
+            "genres":["Indie"]}]));
+        app.game_mentions.receive(&json!({"items":full,"stamp":stamp}),&state,&ctx);
+        let late = app.game_mentions.stamp("200", "opening", 0, "game", &[]);
+        app.game_mentions.pending.insert(s(&late,"request").into(),Pending{stamp:late.clone(),at:Instant::now()});
+        app.game_mentions.receive(&json!({"items":partial,"stamp":late}),&state,&ctx);
+        app.game_mentions.close_profile();
+        app.open_game_profile("900", &partial, &state);
+        assert!(app.game_mentions.flush().is_empty());
+        let view = app.game_mentions.profile.as_ref().unwrap();
+        assert_eq!(view.game.as_ref().unwrap().profile.as_ref().unwrap().genres, "Indie");
+        state.game_mentions_nsfw_allowed = false;
+        let mut restricted = full[0].clone();
+        restricted.restricted = true;
+        app.game_mentions.cache(restricted,true);
+        assert!(app.game_mentions.known("900",&partial).unwrap().restricted);
+        let mut open = true;
+        app.draw_game_profile(&ctx,&state,"900",&mut open);
+        assert!(!open);
+    }
 
     #[test]
     fn transient_error_stops_until_reconnect_and_old_response_cannot_replace_a_new_request() {

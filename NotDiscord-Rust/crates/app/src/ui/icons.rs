@@ -28,6 +28,16 @@ pub(super) fn paint_call(painter: &Painter, rect: Rect, color: Color32) {
     painter.add(Shape::line(points.to_vec(), Stroke::new(1.7_f32, color)));
 }
 
+pub(super) fn paint_hang_up(painter: &Painter, rect: Rect, color: Color32) {
+    let points = [
+        (2., 15.), (2., 11.), (5., 8.), (9., 7.), (15., 7.), (19., 8.),
+        (22., 11.), (22., 15.), (21., 17.), (17., 17.), (15.5, 15.),
+        (15.5, 12.), (8.5, 12.), (8.5, 15.), (7., 17.), (3., 17.),
+    ]
+    .map(|(x, y)| pos2(rect.left() + rect.width() * x / 24., rect.top() + rect.height() * y / 24.));
+    painter.add(Shape::closed_line(points.to_vec(), Stroke::new(1.8_f32, color)));
+}
+
 /// One pin outline shared by the message toolbar, pinned-message header and navigation.
 pub(super) fn paint_pin(painter: &Painter, rect: Rect, color: Color32) {
     let p = |x: f32, y: f32| {

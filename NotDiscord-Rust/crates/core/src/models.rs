@@ -324,6 +324,12 @@ pub struct MentionGame {
 pub struct GameProfile {
     pub description: String,
     pub banner: Option<String>,
+    pub cover: Option<String>,
+    pub gallery: Vec<String>,
+    pub genres: String,
+    pub companies: String,
+    pub steam_reviews: Option<u32>,
+    pub steam_recent_reviews: Option<u32>,
     pub steam_id: Option<u32>,
     pub communities: Vec<String>,
 }

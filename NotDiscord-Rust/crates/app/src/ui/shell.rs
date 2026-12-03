@@ -87,6 +87,8 @@ const RAIL_WIDTH: f32 = 72.;
 const NAV_WIDTH: f32 = 272.;
 const PROFILE_WIDTH: f32 = 248.;
 const ACCOUNT_HEIGHT: f32 = 72.;
+const ACCOUNT_MARGIN: i8 = 16;
+const CALL_STRIP_HEIGHT: f32 = 104.;
 const HEADER_HEIGHT: f32 = 56.;
 
 fn inline_members_sidebar(ctx: &egui::Context) -> bool {
@@ -319,7 +321,7 @@ fn left_footer_height(state: &AppSnapshot, compact: bool, update_visible: bool) 
         + if update_visible { 48. } else { 0. }
         + if own_game(state).is_some() { if compact { 42. } else { 64. } } else { 0. }
         + if state.voice_rejoin != VoiceRejoinState::Inactive { 96. }
-            else if state.voice_connected || state.voice_connecting { 116. }
+            else if state.voice_connected || state.voice_connecting { CALL_STRIP_HEIGHT + 4. }
             else { 0. }
         + if !state.voice_error.is_empty() { if compact { 86. } else { 122. } } else { 0. }
 }
@@ -520,7 +522,7 @@ pub(super) fn icon_button_styled(
     response
 }
 
-fn paint_icon(p: &egui::Painter, rect: egui::Rect, icon: Icon, color: Color32, slash: bool) {
+pub(super) fn paint_icon(p: &egui::Painter, rect: egui::Rect, icon: Icon, color: Color32, slash: bool) {
     let size = rect.width().min(rect.height());
     let glyph_size = match icon {
         Icon::Minimize | Icon::Maximize => 11.,
@@ -542,14 +544,7 @@ fn paint_icon(p: &egui::Painter, rect: egui::Rect, icon: Icon, color: Color32, s
             super::icons::paint_call(p, r, color);
         }
         Icon::HangUp => {
-            p.add(egui::Shape::closed_line(vec![
-                point(2., 14.), point(2., 9.), point(7., 5.), point(17., 5.),
-                point(22., 9.), point(22., 14.), point(17., 14.), point(16., 10.),
-                point(8., 10.), point(7., 14.),
-            ], stroke));
-            line((12., 14.), (12., 22.));
-            line((9., 19.), (12., 22.));
-            line((15., 19.), (12., 22.));
+            super::icons::paint_hang_up(p, r, color);
         }
         Icon::Search => {
             p.circle_stroke(point(10., 10.), r.width() * 0.30, stroke);
@@ -1171,41 +1166,7 @@ impl NotDiscordUi {
                     });
                 });
         }
-        if !self.error.is_empty() {
-            egui::TopBottomPanel::bottom("status-bar")
-                .exact_height(26.)
-                .frame(
-                    egui::Frame::new()
-                        .fill(self.theme.panel)
-                        .stroke(egui::Stroke::new(1.0_f32, self.theme.line))
-                        .inner_margin(egui::Margin::symmetric(12, 3)),
-                )
-                .show(ctx, |ui| {
-                if self.background_blocked() || super::autoscroll::cancelling(ui.ctx()) { ui.disable(); }
-                    let width = ui.available_width();
-                    let (rect, _) =
-                        ui.allocate_exact_size(egui::vec2(width, 20.), egui::Sense::hover());
-                    let close = egui::Rect::from_min_max(
-                        egui::pos2(rect.right() - 22., rect.top()),
-                        rect.right_bottom(),
-                    );
-                    fitted_text(
-                        ui,
-                        egui::Rect::from_min_max(
-                            rect.left_top(),
-                            egui::pos2(close.left() - 5., rect.bottom()),
-                        ),
-                        &self.error,
-                        12.,
-                        self.theme.muted,
-                    );
-                    ui.scope_builder(egui::UiBuilder::new().max_rect(close), |ui| {
-                        if ui.add_sized([22., 20.], egui::Button::new("×")).clicked() {
-                            self.error.clear();
-                        }
-                    });
-                });
-        }
+        let notice_top = ctx.available_rect().top();
         let compact_footer = ctx.content_rect().height() < 420.;
         let update_visible = self.updater.control_visible();
         let footer_height = left_footer_height(state, compact_footer, update_visible);
@@ -1631,10 +1592,42 @@ impl NotDiscordUi {
             );
         }
         self.draw_account(ctx, state, compact_account, compact_footer);
+        self.draw_error_notice(ctx, notice_top);
         #[cfg(test)]
         ctx.data_mut(|data| data.insert_temp(egui::Id::new("shell-layout"), (
             rail_rect, header.response.rect, navigation.as_ref().map(|panel| panel.response.rect), members_left,
         )));
+    }
+
+    fn draw_error_notice(&mut self, ctx: &egui::Context, top: f32) {
+        if self.error.is_empty() {
+            return;
+        }
+        let margin = 12.;
+        let width = (ctx.content_rect().width() - margin * 2.).clamp(1., 432.);
+        egui::Area::new(egui::Id::new("shell-error-notice"))
+            .anchor(egui::Align2::RIGHT_TOP, egui::vec2(-margin, top - ctx.content_rect().top() + margin))
+            .order(egui::Order::Foreground)
+            .show(ctx, |ui| {
+                if self.background_blocked() || super::autoscroll::cancelling(ui.ctx()) { ui.disable(); }
+                egui::Frame::new()
+                    .fill(self.theme.panel.to_opaque())
+                    .stroke(egui::Stroke::new(1., self.theme.line))
+                    .corner_radius(10)
+                    .inner_margin(egui::Margin::same(10))
+                    .show(ui, |ui| {
+                        ui.set_width(width - 22.);
+                        ui.horizontal(|ui| {
+                            let text_width = ui.available_width() - 32. - ui.spacing().item_spacing.x;
+                            theme::vertical_scroll(ui).id_salt("shell-error-detail")
+                                .max_height(116.).max_width(text_width).auto_shrink([false, true])
+                                .show(ui, |ui| { ui.add(egui::Label::new(&self.error).wrap()); });
+                            if icon_button_styled(ui, Icon::Close, 32., false, false, None, "Cerrar aviso").clicked() {
+                                self.error.clear();
+                            }
+                        });
+                    });
+            });
     }
     fn navigation_button(
         &self, ui: &mut egui::Ui, icon: Icon, label: &str,
@@ -2515,18 +2508,16 @@ impl NotDiscordUi {
     }
     fn draw_account(&mut self, ctx: &egui::Context, state: &AppSnapshot, rail_only: bool, compact: bool) {
         let footer = egui::Area::new(egui::Id::new("account-panel"))
-            .anchor(
-                egui::Align2::LEFT_BOTTOM,
-                egui::vec2(0., if self.error.is_empty() { 0. } else { -26. }),
-            )
+            .anchor(egui::Align2::LEFT_BOTTOM, Vec2::ZERO)
             .order(egui::Order::Foreground)
             .show(ctx, |ui| {
                 if self.background_blocked() || super::autoscroll::cancelling(ui.ctx()) { ui.disable(); }
                 egui::Frame::new()
                     .fill(self.theme.header)
-                    .inner_margin(egui::Margin::symmetric(16, 0))
+                    .inner_margin(egui::Margin::symmetric(ACCOUNT_MARGIN, 0))
                     .show(ui, |ui| {
-                        ui.set_width(if rail_only { RAIL_WIDTH - 32. } else { RAIL_WIDTH + NAV_WIDTH - 32. });
+                        let outer_width = RAIL_WIDTH + if rail_only { 0. } else { NAV_WIDTH };
+                        ui.set_width(outer_width - 2. * f32::from(ACCOUNT_MARGIN));
                         ui.spacing_mut().item_spacing.y = 0.;
                         if rail_only {
                             ui.separator();
@@ -2588,8 +2579,6 @@ impl NotDiscordUi {
                                     state.call_instance_id.to_string(), &state.notification_generation.to_string());
                             }
                             ui.separator();
-                        } else if state.voice_connected || state.voice_connecting {
-                            self.draw_active_voice_footer(ui, state);
                         }
                         if !state.signed_in && ui.button("Iniciar sesión").clicked() {
                             self.simple("login");
@@ -2598,6 +2587,9 @@ impl NotDiscordUi {
                         if self.updater.control_visible() {
                             ui.separator();
                             self.updater.button(ui, update_would_interrupt_call(state), self.theme.accent_surface);
+                        }
+                        if state.voice_rejoin == VoiceRejoinState::Inactive && (state.voice_connected || state.voice_connecting) {
+                            self.draw_active_voice_footer(ui, state);
                         }
                         ui.separator();
                         ui.allocate_ui_with_layout(
@@ -2678,84 +2670,51 @@ impl NotDiscordUi {
     }
 
     fn draw_active_voice_footer(&mut self, ui: &mut egui::Ui, state: &AppSnapshot) {
-        let inset = RAIL_WIDTH - 4.;
-        let height = 112.;
-        let width = ui.available_width() - inset;
-        let top = ui.cursor().top();
-        let left = ui.max_rect().left() - 16.;
-        if ui.ctx().content_rect().width() >= NARROW_SHELL {
-            let rail = egui::Rect::from_min_size(egui::pos2(left, top), Vec2::new(RAIL_WIDTH, height));
-            let panel = egui::Rect::from_min_size(rail.right_top(), Vec2::new(NAV_WIDTH, height));
-            ui.painter().rect_filled(rail, 0., self.theme.rail);
-            ui.painter().rect_filled(panel, 0., self.theme.panel);
-        }
-        ui.horizontal_top(|ui| {
-            ui.spacing_mut().item_spacing.x = 0.;
-            ui.add_space(inset);
-            ui.allocate_ui_with_layout(Vec2::new(width, height), Layout::top_down(Align::Min), |ui| {
-                ui.set_min_height(height);
-                ui.set_width(width);
-                ui.spacing_mut().item_spacing = Vec2::new(8., 4.);
-                ui.separator();
-                let status = if state.voice_connected {
-                    "En llamada"
-                } else if state.call_status_label.is_empty() {
-                    "Conectando a voz…"
-                } else {
-                    &state.call_status_label
-                };
-                let status_color = if !state.voice_connected {
-                    self.theme.accent
-                } else if ui.visuals().dark_mode {
-                    Color32::from_rgb(119, 221, 174)
-                } else {
-                    Color32::from_rgb(18, 99, 68)
-                };
-                let return_to_call = !state.call_channel_id.is_empty()
-                    && (state.view != "chat" || !super::voice::call_panel_visible(state));
-                ui.horizontal(|ui| {
-                    let (rect, _) = ui.allocate_exact_size(
-                        Vec2::new((ui.available_width() - if return_to_call { 64. } else { 0. }).max(0.), 24.),
-                        egui::Sense::hover(),
-                    );
-                    self.fitted_identity(ui, rect, status, 14., status_color, None);
-                    if return_to_call
-                        && ui.add(egui::Link::new(RichText::new("Volver ↗").size(14.)))
-                            .on_hover_text("Volver a la llamada").clicked()
-                    {
-                        self.send("return-active-call", &state.call_channel_id, "",
-                            state.call_instance_id.to_string(), &state.notification_generation.to_string());
-                    }
-                });
-                let destination = state.guilds.iter().find(|guild| guild.id == state.call_guild_id)
-                    .map(|guild| format!("{} / {}", guild.name, state.call_channel_name))
-                    .unwrap_or_else(|| state.call_channel_name.clone());
-                let count = state.call_participants.len();
-                let detail = format!("{destination} · {count} {}", if count == 1 { "participante" } else { "participantes" });
-                let (rect, detail_response) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 18.), egui::Sense::hover());
-                fitted_text(ui, rect, &detail, 12., self.theme.muted);
-                detail_response.on_hover_text(detail);
-                ui.add_space(2.);
-                let controls = super::voice::call_controls(ui, state, mic_test_blocks_calls(ui.ctx()));
-                ui.push_id(("voice-footer-controls", state.notification_generation, &state.call_channel_id, state.call_instance_id), |ui| ui.horizontal(|ui| {
-                    controls[3].icon_button(self, ui, 36.);
-                    let share = controls[2];
-                    let mut text = RichText::new(share.label).strong().size(13.);
-                    let mut fill = self.theme.surface;
-                    if share.active {
-                        text = text.color(Color32::from_rgb(206, 255, 232));
-                        fill = Color32::from_rgb(34, 81, 66);
-                    }
-                    let width = (ui.available_width() - 44.).max(0.);
-                    if ui.add_enabled(share.enabled, egui::Button::new(text).fill(fill).truncate()
-                        .min_size(Vec2::new(width, 36.))).on_hover_text(share.label).clicked()
-                    {
-                        self.simple(share.action);
-                    }
-                    controls[4].icon_button(self, ui, 36.);
-                }));
-            });
+        let (content, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), CALL_STRIP_HEIGHT), egui::Sense::hover());
+        let rect = content.expand2(egui::vec2(f32::from(ACCOUNT_MARGIN), 0.));
+        ui.painter().rect_filled(rect, 0., self.theme.panel);
+        ui.painter().line_segment([rect.left_top(), rect.right_top()], egui::Stroke::new(1., self.theme.line));
+        let mut strip = ui.new_child(egui::UiBuilder::new().id_salt("active-call-strip")
+            .max_rect(content.shrink2(egui::vec2(0., 5.))).layout(Layout::top_down(Align::Min)));
+        strip.set_clip_rect(ui.clip_rect().intersect(content));
+        strip.spacing_mut().item_spacing = egui::vec2(8., 4.);
+        let ui = &mut strip;
+        let status = if state.voice_connected {
+            "En llamada"
+        } else if state.call_status_label.is_empty() {
+            "Conectando a voz…"
+        } else {
+            &state.call_status_label
+        };
+        let status_color = if !state.voice_connected {
+            self.theme.accent
+        } else if ui.visuals().dark_mode {
+            Color32::from_rgb(119, 221, 174)
+        } else {
+            Color32::from_rgb(18, 99, 68)
+        };
+        let return_to_call = !state.call_channel_id.is_empty()
+            && (state.view != "chat" || !super::voice::call_panel_visible(state));
+        ui.horizontal(|ui| {
+            let right = if return_to_call { 68. } else { 0. };
+            let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width() - right, 24.), egui::Sense::hover());
+            self.fitted_identity(ui, rect, status, 14., status_color, None);
+            if return_to_call && ui.add(egui::Link::new(RichText::new("Volver ↗").size(14.)))
+                .on_hover_text("Volver a la llamada").clicked()
+            {
+                self.send("return-active-call", &state.call_channel_id, "",
+                    state.call_instance_id.to_string(), &state.notification_generation.to_string());
+            }
         });
+        let destination = state.guilds.iter().find(|guild| guild.id == state.call_guild_id)
+            .map(|guild| format!("{} / {}", guild.name, state.call_channel_name))
+            .unwrap_or_else(|| state.call_channel_name.clone());
+        let count = state.call_participants.len();
+        let detail = format!("{destination} · {count} {}", if count == 1 { "participante" } else { "participantes" });
+        let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 18.), egui::Sense::hover());
+        fitted_text(ui, rect, &detail, 12., self.theme.muted);
+        let [_, _, screen, camera, hang_up] = super::voice::call_controls(ui, state, mic_test_blocks_calls(ui.ctx()));
+        self.draw_call_controls(ui, state, &[camera, screen, hang_up], 44.);
     }
 
     fn draw_connection_notice(&mut self, ui: &mut egui::Ui, state: &AppSnapshot, compact: bool) {
@@ -3986,6 +3945,51 @@ mod shell_tests {
             let output=draw(&mut app,&state);assert!(text(&output,"Offline fixture game").is_none());
             let footer=ctx.data(|data|data.get_temp::<egui::Rect>(egui::Id::new("left-footer-rect"))).unwrap();assert!(footer.top()>active_top);
             state.game_activity_running=true;state.voice_connected=true;
+        }
+        assert!(commands.try_recv().is_err());
+    }
+
+    #[test]
+    fn call_strip_spans_the_account_and_error_notice_does_not_move_it() {
+        let (mut app, mut commands) = harness();
+        let ctx = app.ctx.clone();
+        ctx.style_mut(|style| style.animation_time = 0.);
+        let mut state = state();
+        state.voice_connected = true;
+        state.call_channel_name = "Llamada sintética".into();
+        for width in [760., 1280.] {
+            let draw = |app: &mut NotDiscordUi, events| ctx.run(egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, 700.))),
+                events,
+                ..Default::default()
+            }, |ctx| app.draw_shell(ctx, &state));
+            for _ in 0..3 { draw(&mut app, vec![]); }
+            let footer = || ctx.data(|data| data.get_temp::<egui::Rect>(egui::Id::new("left-footer-rect"))).unwrap();
+            let account = footer();
+            let output = draw(&mut app, vec![]);
+            let (clip, strip) = output.shapes.iter().find_map(|shape| match &shape.shape {
+                egui::Shape::Rect(rect) if rect.fill == app.theme.panel && (rect.rect.height() - CALL_STRIP_HEIGHT).abs() < 0.1 => {
+                    Some((shape.clip_rect, rect.rect))
+                }
+                _ => None,
+            }).expect("active call strip");
+            assert_eq!((strip.left(), strip.right()), (account.left(), account.right()));
+            assert!(clip.contains_rect(strip));
+            assert!((strip.bottom() - (account.bottom() - ACCOUNT_HEIGHT)).abs() <= 6.,
+                "The strip meets the account row at its separator: {strip:?}, {account:?}");
+
+            app.error = "No se pudo completar la acción sintética.".into();
+            for _ in 0..3 { draw(&mut app, vec![]); }
+            let output = draw(&mut app, vec![]);
+            let message = text(&output, &app.error).expect("error text");
+            assert!(message.y < 100.);
+            assert_eq!(account, footer());
+            let close = egui::pos2(width - 39., message.y);
+            for pressed in [true, false] {
+                draw(&mut app, pointer(close, egui::PointerButton::Primary, pressed));
+            }
+            assert!(app.error.is_empty());
+            assert_eq!(account, footer());
         }
         assert!(commands.try_recv().is_err());
     }

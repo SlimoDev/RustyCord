@@ -76,7 +76,9 @@ mod tests {
         controller.observe_private_call_event("CALL_UPDATE",&json!({"channel_id":"20","ringing":[]}));
         assert!(controller.voice_lifecycle.private_calls.outgoing.closing.contains_key("2"),"Gateway removal does not ACK an older queued HTTP stop");
         let attempt=UiAction{kind:"call-invite".into(),id:"2".into(),channel_id:"20".into(),extra:json!({"voiceAttempt":7}).to_string(),..Default::default()};
-        assert!(controller.invite_private_call(&attempt).unwrap_err().contains("cancelación"));
+        assert!(controller.invite_private_call(&attempt).is_ok());
+        assert_eq!(controller.voice_lifecycle.private_calls.outgoing.closing["2"].token,1);
+        assert!(!controller.voice_lifecycle.private_calls.outgoing.flights.contains_key("2"));
         let cancel_ack=UiAction{kind:"__private-ring-stop".into(),id:"20".into(),extra:json!({"voiceAttempt":7,"token":1,"recipient":"2"}).to_string(),..Default::default()};
         controller.complete_private_ring_stop(&cancel_ack);assert!(!controller.voice_lifecycle.private_calls.outgoing.closing.contains_key("2"));
         let reinvite=flight(&mut controller,&["2"],3);controller.complete_private_ring(&reinvite).unwrap();
@@ -86,6 +88,29 @@ mod tests {
         assert_eq!(controller.voice_lifecycle.private_calls.outgoing.closing["2"].token,4);
         controller.complete_private_ring(&first).unwrap();controller.expire_private_calls_at(now+Duration::from_secs(12)).await;
         assert_eq!(controller.voice_lifecycle.private_calls.outgoing.pending["2"].token,3);
+    }
+    #[test]
+    fn existing_recipients_and_empty_automatic_batches_need_no_request() {
+        let mut controller = call();
+        let peer = controller.voice_lifecycle.private_calls.outgoing.candidates[0].clone();
+        controller.call_people.insert(peer.id.clone(), CallParticipant { user: peer, ..Default::default() });
+        let invite = UiAction {
+            kind: "call-invite".into(), id: "2".into(), channel_id: "20".into(),
+            extra: json!({"voiceAttempt": 7}).to_string(), ..Default::default()
+        };
+        assert!(controller.invite_private_call(&invite).is_ok());
+
+        let ack = flight(&mut controller, &["3"], 1);
+        let invite = UiAction { id: "3".into(), ..invite };
+        assert!(controller.invite_private_call(&invite).is_ok());
+        controller.complete_private_ring(&ack).unwrap();
+        assert!(controller.invite_private_call(&invite).is_ok());
+        assert!(controller.send_private_invites(None, false).is_ok());
+
+        let invite = UiAction { id: "4".into(), ..invite };
+        assert!(controller.invite_private_call(&invite).unwrap_err().contains("conversación"));
+        assert!(controller.voice_lifecycle.private_calls.outgoing.flights.is_empty());
+        assert!(controller.api.is_none());
     }
     #[tokio::test]
     async fn incoming_expiry_is_ten_seconds_no_answer_is_not_decline_and_new_instances_are_independent() {
@@ -337,10 +362,13 @@ impl Controller {
     pub(super) fn send_private_invites(&mut self,target:Option<&str>,explicit:bool)->Result<(),String> {
         if !self.private_context_current(){return Err("No hay una llamada privada disponible.".into());}
         let me=self.me();let scope=&self.voice_lifecycle.private_calls.outgoing;
+        if let Some(target) = target && !scope.candidates.iter().any(|person| person.id == target) {
+            return Err("Esa persona ya no está disponible en la conversación.".into());
+        }
         let recipients=scope.candidates.iter().filter(|person|target.is_none_or(|id|person.id==id))
             .filter(|person|person.id!=me&&!person.is_bot&&!self.call_people.contains_key(&person.id)&&!scope.pending.contains_key(&person.id)&&!scope.flights.contains_key(&person.id)&&!scope.closing.contains_key(&person.id))
             .map(|person|person.id.clone()).collect::<Vec<_>>();
-        if recipients.is_empty(){return Err("La persona ya está conectada, tiene una invitación pendiente o aún se está confirmando su cancelación.".into());}
+        if recipients.is_empty() { return Ok(()); }
         let api=self.api()?;let channel=self.voice_channel.clone();let attempt=self.voice_attempt;
         let calls=&mut self.voice_lifecycle.private_calls;calls.sequence=calls.sequence.wrapping_add(1).max(1);let token=calls.sequence;
         let scope=&mut calls.outgoing;

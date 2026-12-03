@@ -1,7 +1,9 @@
 use super::*;
-use super::shell::{Icon, icon_button_styled};
+use super::shell::{Icon, paint_icon};
 use eframe::egui::{self, Color32, RichText};
 use serde_json::json;
+
+const CALL_HANG_UP_FILL: Color32 = Color32::from_rgb(177, 46, 70);
 fn participant_speaking(state:&AppSnapshot,participant:&CallParticipant,channel:&str,attempt:u64,incoming:bool)->bool {
     let own=state.current_user.as_ref().is_some_and(|user|user.id==participant.user.id);
     !incoming && state.signed_in && state.voice_connected && state.voice_encryption_ready
@@ -90,9 +92,17 @@ impl NotDiscordUi {
         egui::Frame::new().fill(background).corner_radius(12).inner_margin(egui::Margin::same(14)).show(ui,|ui| {
             ui.set_width(ui.available_width());
             let width=ui.available_width();
-            ui.spacing_mut().button_padding.y = 5.;
+            // Preserve participant actions above the larger icon targets.
+            // Narrow tiles need more lines, so reclaim space between rows.
+            if width < 560. && budget <= 360. {
+                ui.spacing_mut().item_spacing.y = ui.spacing().item_spacing.y.min(4.);
+                ui.spacing_mut().button_padding.y = 3.;
+            } else {
+                ui.spacing_mut().button_padding.y = 5.;
+            }
             let gap=ui.spacing().item_spacing.y;
-            let control_height=call_controls_height(ui,width);
+            let controls = call_controls(ui, state, testing);
+            let control_height = CallControlsLayout::new(width, controls.len(), 48.).height();
             let expanded=ui.ctx().data(|data|data.get_temp::<CallExpansion>(egui::Id::new("call-expanded-video")))
                 .filter(|expanded|state.call_videos.iter().any(|video|expanded.matches(state,video))
                     && self.video_textures.contains_key(&expanded.id))
@@ -185,7 +195,7 @@ impl NotDiscordUi {
             let mut footer=ui.new_child(egui::UiBuilder::new().id_salt("call-footer").max_rect(footer_rect)
                 .layout(egui::Layout::top_down(egui::Align::Min)));
             footer.set_clip_rect(footer_rect.intersect(ui.clip_rect()));
-            self.draw_call_controls(&mut footer,state,testing,false);
+            self.draw_call_controls(&mut footer, state, &controls, 48.);
             #[cfg(test)] ui.ctx().data_mut(|data|data.insert_temp(egui::Id::new("call-panel-overflow-layout"),
                 (panel_rect,panel_rect.size(),egui::Vec2::ZERO)));
         });
@@ -281,49 +291,28 @@ impl NotDiscordUi {
         } else { ui.ctx().data_mut(|data|data.insert_temp(key,expanded)); }
         true
     }
-    fn draw_call_controls(
+    pub(super) fn draw_call_controls(
         &mut self,
         ui: &mut egui::Ui,
         state: &AppSnapshot,
-        testing: bool,
-        one_row: bool,
+        controls: &[CallControl],
+        max_size: f32,
     ) {
-        let width = ui.available_width();
-        let button_height = call_button_height(ui);
-        let controls = call_controls(ui, state, testing);
-        if one_row {
-            theme::horizontal_scroll(ui)
-                .id_salt("call-controls-horizontal")
-                .auto_shrink([false, true])
-                .show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        for control in controls {
-                            control.text_button(self, ui, egui::vec2(0., button_height), false);
-                        }
-                    });
-                });
-        } else {
-            let columns = ((width + ui.spacing().item_spacing.x) / 96.)
-                .floor()
-                .clamp(1., 5.) as usize;
-            let cell = (((width - ui.spacing().item_spacing.x * (columns - 1) as f32)
-                / columns as f32)
-                - 1.)
-                .floor()
-                .max(1.);
-            egui::Grid::new("call-controls")
-                .num_columns(columns)
-                .min_col_width(cell)
-                .max_col_width(cell)
-                .spacing(ui.spacing().item_spacing)
-                .show(ui, |ui| {
-                    for (index, control) in controls.into_iter().enumerate() {
-                        control.text_button(self, ui, egui::vec2(cell, button_height), width >= 720.);
-                        if (index + 1) % columns == 0 {
-                            ui.end_row();
-                        }
-                    }
-                });
+        let width = ui.available_width().max(1.);
+        let layout = CallControlsLayout::new(width, controls.len(), max_size);
+        let (rect, _) = ui.allocate_exact_size(egui::vec2(width, layout.height()), egui::Sense::hover());
+        let scope = ui.make_persistent_id(("call-controls", state.notification_generation,
+            &state.call_guild_id, &state.call_channel_id, state.call_instance_id));
+        for (row, controls) in controls.chunks(layout.columns).enumerate() {
+            let left = rect.center().x - layout.span(controls.len()) / 2.;
+            let top = rect.top() + row as f32 * (layout.size + CallControlsLayout::GAP);
+            for (index, control) in controls.iter().enumerate() {
+                let x = left + index as f32 * (layout.size + CallControlsLayout::GAP);
+                let target = egui::Rect::from_min_size(egui::pos2(x, top), egui::Vec2::splat(layout.size));
+                if control.icon_button(ui, target, scope.with(control.action), &self.theme).clicked() {
+                    self.simple(control.action);
+                }
+            }
         }
     }
     pub(super) fn draw_media_settings(&mut self, ctx: &egui::Context, state: &AppSnapshot) {
@@ -1664,48 +1653,49 @@ fn call_tile_text_height(ui:&egui::Ui,width:f32,text:&str,style:&egui::TextStyle
 }
 #[derive(Clone, Copy)]
 pub(super) struct CallControl {
-    pub label: &'static str,
-    short: &'static str,
-    pub enabled: bool,
-    pub action: &'static str,
+    label: &'static str,
+    tooltip: &'static str,
+    disabled_reason: Option<&'static str>,
+    action: &'static str,
     icon: Icon,
-    pub active: bool,
+    active: bool,
 }
 impl CallControl {
-    fn fill(self, theme: &Theme) -> Color32 {
-        match self.icon {
-            Icon::HangUp => Color32::from_rgb(161, 52, 76),
-            Icon::Screen | Icon::Video if self.active => Color32::from_rgb(34, 81, 66),
-            _ => theme.surface,
-        }
-    }
-
-    pub(super) fn icon_button(self, app: &mut NotDiscordUi, ui: &mut egui::Ui, size: f32) {
-        let fill = match self.icon {
-            Icon::HangUp => Some(self.fill(&app.theme)),
-            Icon::Video if self.active => Some(self.fill(&app.theme)),
-            _ => None,
+    fn icon_button(self, ui: &mut egui::Ui, rect: egui::Rect, id: egui::Id, theme: &Theme) -> egui::Response {
+        let enabled = self.disabled_reason.is_none() && ui.is_enabled();
+        let response = ui.interact(rect, id, if enabled { egui::Sense::click() } else { egui::Sense::hover() });
+        let hang_up = matches!(self.icon, Icon::HangUp);
+        response.widget_info(|| {
+            if hang_up {
+                egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, self.label)
+            } else {
+                egui::WidgetInfo::selected(egui::WidgetType::Button, enabled, self.active, self.label)
+            }
+        });
+        let slash = self.active && matches!(self.icon, Icon::Mic | Icon::Headphones);
+        let mut fill = match self.icon {
+            Icon::HangUp => CALL_HANG_UP_FILL,
+            Icon::Screen | Icon::Video if self.active => Color32::from_rgb(24, 103, 76),
+            Icon::Mic | Icon::Headphones if self.active => Color32::from_rgb(107, 35, 55),
+            _ => theme.surface.to_opaque(),
         };
-        if icon_button_styled(ui, self.icon, size, !self.enabled, false, fill, self.label).clicked() {
-            app.simple(self.action);
+        if enabled && response.hovered() {
+            let mix = if response.is_pointer_button_down_on() { 0.22 } else { 0.11 };
+            fill = fill.lerp_to_gamma(call_ink(fill), mix);
         }
-    }
-
-    fn text_button(self, app: &mut NotDiscordUi, ui: &mut egui::Ui, size: egui::Vec2, long: bool) {
-        let label = if long { self.label } else { self.short };
-        let mut text = RichText::new(label).strong();
-        if matches!(self.icon, Icon::HangUp)
-            || self.active && matches!(self.icon, Icon::Screen | Icon::Video)
-        {
-            text = text.color(Color32::WHITE);
+        let ink = call_ink(fill);
+        let radius = rect.height() / 2.;
+        ui.painter().rect_filled(rect, radius, fill);
+        if enabled && response.has_focus() {
+            ui.painter().rect_stroke(rect, radius, egui::Stroke::new(2., ink), egui::StrokeKind::Inside);
         }
-        let response = ui.add_enabled(
-            self.enabled,
-            egui::Button::new(text).truncate().min_size(size).fill(self.fill(&app.theme)),
-        );
-        response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, self.enabled && ui.is_enabled(), self.label));
-        if response.on_hover_text(self.label).clicked() {
-            app.simple(self.action);
+        paint_icon(ui.painter(), rect, self.icon, if enabled { ink } else { ink.lerp_to_gamma(fill, 0.45) }, slash);
+        if enabled {
+            response.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(self.tooltip)
+        } else if let Some(reason) = self.disabled_reason {
+            response.on_hover_text(format!("{}\n{reason}", self.tooltip))
+        } else {
+            response
         }
     }
 }
@@ -1714,47 +1704,51 @@ pub(super) fn call_controls(ui: &egui::Ui, state: &AppSnapshot, testing: bool) -
     let permissions = ui.ctx().data(|data| data.get_temp::<Value>(egui::Id::new("voice-permissions"))).unwrap_or(Value::Null);
     let may_speak = permissions["speak"].as_bool().unwrap_or(true);
     let may_video = permissions["video"].as_bool().unwrap_or(true);
+    let muted = state.self_mute || state.self_deaf || !may_speak;
     let sharing = state.screen_sharing || state.screen_preparing || state.screen_paused;
     let camera = state.camera_enabled || state.camera_preparing;
+    let connecting = (!state.voice_connected).then_some("Disponible al conectar con voz.");
+    let mic_test = testing.then_some("Detén la prueba local del micrófono.");
+    let video_permission = (!may_video).then_some("No tienes permiso para transmitir en este canal.");
     [
         CallControl {
-            label: if state.self_mute { "Activar micrófono" } else { "Silenciar micrófono" },
-            short: if state.self_mute { "Activar mic." } else { "Silenciar" },
-            enabled: state.voice_connected && !testing && (state.self_mute || may_speak),
+            label: "Micrófono silenciado",
+            tooltip: if muted { "Activar micrófono" } else { "Silenciar micrófono" },
+            disabled_reason: connecting.or(mic_test).or((!may_speak).then_some("No tienes permiso para hablar en este canal.")),
             action: "toggle-mute",
             icon: Icon::Mic,
-            active: state.self_mute,
+            active: muted,
         },
         CallControl {
-            label: if state.self_deaf { "Reactivar audio" } else { "Ensordecer" },
-            short: if state.self_deaf { "Activar audio" } else { "Ensordecer" },
-            enabled: state.voice_connected && !testing,
+            label: "Ensordecimiento",
+            tooltip: if state.self_deaf { "Reactivar audio" } else { "Ensordecer" },
+            disabled_reason: connecting.or(mic_test),
             action: "toggle-deafen",
             icon: Icon::Headphones,
             active: state.self_deaf,
         },
         CallControl {
-            label: if state.screen_paused { "Cancelar pantalla en pausa" }
+            label: "Compartir pantalla",
+            tooltip: if state.screen_paused { "Cancelar pantalla en pausa" }
                 else if sharing { "Dejar de compartir" } else { "Compartir pantalla" },
-            short: if sharing { "Cerrar pantalla" } else { "Pantalla" },
-            enabled: !testing && (sharing || state.voice_connected && may_video),
+            disabled_reason: mic_test.or(if sharing { None } else { connecting.or(video_permission) }),
             action: "share",
             icon: Icon::Screen,
             active: sharing,
         },
         CallControl {
-            label: if state.camera_enabled { "Apagar cámara" }
+            label: "Cámara",
+            tooltip: if state.camera_enabled { "Apagar cámara" }
                 else if state.camera_preparing { "Cancelar cámara en preparación" } else { "Encender cámara" },
-            short: if camera { "Cerrar cámara" } else { "Cámara" },
-            enabled: camera || state.voice_connected && may_video,
+            disabled_reason: if camera { None } else { connecting.or(video_permission) },
             action: "toggle-camera",
             icon: Icon::Video,
             active: camera,
         },
         CallControl {
             label: "Salir de la llamada",
-            short: "Salir",
-            enabled: true,
+            tooltip: "Salir de la llamada",
+            disabled_reason: None,
             action: "disconnect-voice",
             icon: Icon::HangUp,
             active: false,
@@ -1762,10 +1756,31 @@ pub(super) fn call_controls(ui: &egui::Ui, state: &AppSnapshot, testing: bool) -
     ]
 }
 
-fn call_controls_height(ui:&egui::Ui,width:f32)->f32 {
-    let columns=((width+ui.spacing().item_spacing.x)/96.).floor().clamp(1.,5.) as usize;
-    let rows=5_usize.div_ceil(columns);
-    rows as f32*call_button_height(ui)+rows.saturating_sub(1) as f32*ui.spacing().item_spacing.y
+struct CallControlsLayout {
+    columns: usize,
+    rows: usize,
+    size: f32,
+}
+
+impl CallControlsLayout {
+    const MIN_SIZE: f32 = 44.;
+    const GAP: f32 = 8.;
+
+    fn new(width: f32, count: usize, max_size: f32) -> Self {
+        let columns = ((width + Self::GAP) / (Self::MIN_SIZE + Self::GAP))
+            .floor().clamp(1., count.max(1) as f32) as usize;
+        let gaps = Self::GAP * (columns - 1) as f32;
+        let size = ((width - gaps) / columns as f32).clamp(1., max_size);
+        Self { columns, rows: count.div_ceil(columns), size }
+    }
+
+    fn span(&self, count: usize) -> f32 {
+        count as f32 * self.size + count.saturating_sub(1) as f32 * Self::GAP
+    }
+
+    fn height(&self) -> f32 {
+        self.span(self.rows)
+    }
 }
 fn call_tile_image_height(width:f32,maximum:f32,row_height:Option<f32>,footer:f32)->f32 {
     let natural=(width*9./16.).min(maximum);
@@ -3205,16 +3220,21 @@ mod tests {
                     composer.top() - panel.bottom() > 55.,
                     "No usable message area remains"
                 );
-                for needle in ["Silenciar", "El chat permanece visible"] {
-                    let shape=output.shapes.iter().find_map(|shape|match &shape.shape {
-                        egui::Shape::Text(text) if text.galley.job.text==needle=>Some((shape.clip_rect,text)),_=>None
-                    }).unwrap_or_else(||panic!("Missing visible control/chat text {needle}, count={count}, selected={selected}"));
-                    let rect = shape.1.galley.rect.translate(shape.1.pos.to_vec2());
-                    assert!(
-                        shape.0.intersect(central).contains_rect(rect),
-                        "Clipped control/chat {needle}: {rect:?}"
-                    );
-                }
+                let buttons: Vec<_> = output.shapes.iter().filter_map(|shape| match &shape.shape {
+                    egui::Shape::Rect(button) if button.corner_radius.nw >= 22
+                        && (44.0..=48.0).contains(&button.rect.width())
+                        && button.rect.width() == button.rect.height()
+                        && panel.contains_rect(button.rect) => Some((shape.clip_rect, button.rect)),
+                    _ => None,
+                }).collect();
+                assert_eq!(buttons.len(), 5, "Missing call controls: {buttons:?}");
+                assert!(buttons.iter().all(|(clip, rect)| clip.intersect(central).contains_rect(*rect)));
+                assert!(((buttons[0].1.left() + buttons[4].1.right()) / 2. - panel.center().x).abs() < 1.);
+                let shape=output.shapes.iter().find_map(|shape|match &shape.shape {
+                    egui::Shape::Text(text) if text.galley.job.text=="El chat permanece visible"=>Some((shape.clip_rect,text)),_=>None
+                }).expect("Missing chat text");
+                let rect = shape.1.galley.rect.translate(shape.1.pos.to_vec2());
+                assert!(shape.0.intersect(central).contains_rect(rect), "Clipped chat text: {rect:?}");
                 let image_ids: Vec<_> = app
                     .video_textures
                     .values()
@@ -3246,10 +3266,9 @@ mod tests {
                         image.height() < panel.height(),
                         "Video exceeded gallery budget: {image:?}"
                     );
-                    assert!(
-                        (image.width() / image.height() - 2.).abs() < 0.02,
-                        "Video was cropped/stretched"
-                    );
+                    // Image painting rounds its edges to the pixel grid.
+                    assert!((image.width() - 2. * image.height()).abs() <= 3. / ctx.pixels_per_point(),
+                        "Video was cropped or stretched: {image:?}");
                 }
                 assert!(
                     commands.try_recv().is_err(),
@@ -3309,7 +3328,7 @@ mod tests {
         }
     }
     #[test]
-    fn compact_call_shows_full_frames_and_can_scroll_to_last_control() {
+    fn compact_call_shows_full_frames_and_allows_hanging_up_without_scrolling() {
         let (mut app, _, mut commands) = super::super::tests::harness();
         let ctx = app.ctx.clone();
         app.prefs.zoom = 1.5;
@@ -3346,42 +3365,8 @@ mod tests {
             .values()
             .map(egui::TextureHandle::id)
             .collect();
-        let mut initial = None;
-        let mut last = None;
-        for frame in 0..9 {
-            let events = if frame == 4 {
-                vec![
-                    egui::Event::PointerMoved(egui::pos2(220., 60.)),
-                    egui::Event::MouseWheel {
-                        unit: egui::MouseWheelUnit::Point,
-                        delta: egui::vec2(-1500., 0.),
-                        modifiers: egui::Modifiers::default(),
-                    },
-                ]
-            } else {
-                vec![]
-            };
-            let output = ctx.run(
-                egui::RawInput {
-                    screen_rect: Some(egui::Rect::from_min_size(
-                        egui::Pos2::ZERO,
-                        egui::vec2(520., 330.),
-                    )),
-                    time: Some(frame as f64 * 0.25),
-                    events,
-                    ..Default::default()
-                },
-                |ctx| {
-                    egui::CentralPanel::default()
-                        .show(ctx, |ui| app.draw_call_in_height(ui, &state, 130.));
-                },
-            );
-            if frame == 3 {
-                initial = Some(output.clone());
-            }
-            last = Some(output);
-        }
-        let initial = initial.unwrap();
+        for _ in 0..3 { invitation_frame(&mut app, &ctx, &state, vec![], 130., 520.); }
+        let initial = invitation_frame(&mut app, &ctx, &state, vec![], 130., 520.);
         let frames: Vec<_> = initial
             .shapes
             .iter()
@@ -3409,22 +3394,12 @@ mod tests {
             (frames[0].0.top() - frames[1].0.top()).abs() < 0.7,
             "Tiles are not aligned at top"
         );
-        let last = last.unwrap();
-        let exit = last
-            .shapes
-            .iter()
-            .find_map(|shape| match &shape.shape {
-                egui::Shape::Text(text) if text.galley.job.text == "Salir" => Some((
-                    text.galley.rect.translate(text.pos.to_vec2()),
-                    shape.clip_rect,
-                )),
-                _ => None,
-            })
-            .expect("Last control reachable by horizontal wheel");
-        assert!(
-            exit.1.contains_rect(exit.0),
-            "Last control remains clipped after scrolling"
-        );
+        let exit = call_disconnect_rect(&initial);
+        assert!(commands.try_recv().is_err());
+        for pressed in [true, false] {
+            invitation_frame(&mut app, &ctx, &state, voice_pointer(exit.center(), pressed, egui::PointerButton::Primary), 130., 520.);
+        }
+        assert_eq!(commands.try_recv().unwrap().kind, "disconnect-voice");
         assert!(commands.try_recv().is_err());
     }
     #[test]

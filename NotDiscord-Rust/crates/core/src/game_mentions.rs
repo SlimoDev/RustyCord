@@ -35,14 +35,60 @@ fn steam_product(website: &Value) -> Option<u32> {
     id.parse::<u32>().ok().filter(|id| *id != 0)
 }
 
+// Only change unsigned, resizeable Discord resources. Attachments and
+// arbitrary or signed queries remain byte-for-byte identical.
+pub fn profile_art_source(source: &str, pixels: u32) -> std::borrow::Cow<'_, str> {
+    let original = std::borrow::Cow::Borrowed(source);
+    let Ok(mut url) = url::Url::parse(source) else { return original };
+    let proxy = crate::parsing::discord_external_proxy(&url);
+    let icon = url.host_str() == Some("cdn.discordapp.com") && url.path().starts_with("/app-icons/");
+    if !(proxy || icon) || url.query_pairs().any(|(key, _)|
+        !matches!(key.as_ref(), "size" | "width" | "height" | "keep_aspect_ratio" | "format")) {
+        return original;
+    }
+    let size = pixels.clamp(64, 1024).next_power_of_two().to_string();
+    url.set_query(None);
+    if proxy {
+        url.query_pairs_mut().append_pair("width", &size).append_pair("height", &size);
+    } else {
+        url.query_pairs_mut().append_pair("size", &size);
+    }
+    url.query_pairs_mut().append_pair("keep_aspect_ratio", "true");
+    std::borrow::Cow::Owned(url.to_string())
+}
+
+fn names(list: &Value) -> String {
+    items(list).iter().take(4)
+        .filter_map(|v| v.as_str().or_else(|| v.get("name")?.as_str()))
+        .map(|s| s.chars().take(48).filter(|c| !c.is_control()).collect::<String>())
+        .filter(|s| !s.trim().is_empty()).collect::<Vec<_>>().join(" · ")
+}
+
 fn profile(id: &str, item: &Value) -> Option<Box<GameProfile>> {
     let description = item["summary_localized"]["es-ES"].as_str()
         .or_else(|| item["summary_localized"]["es-419"].as_str())
         .or_else(|| item["description"].as_str()).unwrap_or("");
+    let shots = items(&item["screenshot_urls"]).iter().take(8)
+        .filter_map(Value::as_str).filter(|url| url.len() <= 2048 && crate::parsing::trusted_media(url))
+        .map(String::from);
+    let artwork = items(&item["media"]["artwork"]).iter().take(4)
+        .filter_map(|image| asset(id, image, 1024));
+    let mut gallery = Vec::new();
+    for url in shots.chain(artwork) {
+        if !gallery.contains(&url) { gallery.push(url); }
+        if gallery.len() == 4 { break; }
+    }
+    let count = |key: &str| item["reviews"]["steam"][key].as_u64()
+        .and_then(|n| u32::try_from(n).ok()).filter(|n| *n > 0);
     let profile = GameProfile {
         description: description.chars().take(768).filter(|c| !c.is_control() || *c == '\n').collect(),
-        banner: asset(id, &item["media"]["banner"], 256)
-            .or_else(|| asset(id, &item["media"]["cover"], 256)),
+        banner: asset(id, &item["media"]["banner"], 1024),
+        cover: asset(id, &item["media"]["cover"], 384),
+        gallery,
+        genres: names(&item["genres"]),
+        companies: names(&item["companies"]),
+        steam_reviews: count("rating_count"),
+        steam_recent_reviews: count("recent_rating_count"),
         steam_id: items(&item["websites"]).iter().take(16).find_map(steam_product),
         communities: items(&item["community_guild_ids"]).iter().take(8)
             .filter_map(Value::as_str).filter(|id| valid_id(id)).map(String::from).collect(),
@@ -50,14 +96,37 @@ fn profile(id: &str, item: &Value) -> Option<Box<GameProfile>> {
     (profile != GameProfile::default()).then(|| Box::new(profile))
 }
 
+impl MentionGame {
+    pub fn estimated_bytes(&self) -> usize {
+        std::mem::size_of_val(self) + self.id.capacity() + self.name.capacity()
+            + self.icon_url.as_ref().map_or(0, String::capacity)
+            + self.profile.as_deref().map_or(0, |p| {
+                std::mem::size_of_val(p) + p.description.capacity()
+                    + p.genres.capacity() + p.companies.capacity()
+                    + p.cover.as_ref().map_or(0, String::capacity)
+                    + p.banner.as_ref().map_or(0, String::capacity)
+                    + (p.gallery.capacity() + p.communities.capacity()) * std::mem::size_of::<String>()
+                    + p.gallery.iter().chain(&p.communities).map(String::capacity).sum::<usize>()
+            })
+    }
+}
+
 pub fn parse(value:&Value)->Vec<MentionGame> {
+    parse_items(value, true)
+}
+
+pub fn suggestions(value:&Value)->Vec<MentionGame> {
+    parse_items(value, false)
+}
+
+fn parse_items(value:&Value, details:bool)->Vec<MentionGame> {
     let mut result=Vec::new();
     for item in items(value).iter().take(100) {
         let id=s(item,"id");let name:String=s(item,"name").chars().filter(|c|!c.is_control()).take(128).collect();
         if !valid_id(&id)||name.trim().is_empty()||excluded(&id)||result.iter().any(|game:&MentionGame|game.id==id){continue;}
         let icon_url = asset(&id, &item["icon"], 64)
             .or_else(|| asset(&id, &item["media"]["icon"], 64));
-        let profile = profile(&id, item);
+        let profile = if details { profile(&id, item) } else { None };
         result.push(MentionGame{id,name,icon_url,profile,restricted:restricted(&item["content_classification"])});
         if result.len()==20{break;}
     }
@@ -82,6 +151,27 @@ fn profile_links_and_stickers_use_only_their_own_known_identifiers() {
     assert!(sticker.preview_url().unwrap().starts_with("https://media.discordapp.net/"));
     sticker.id = "../".into();
     assert!(sticker.preview_url().is_none());
+}
+
+#[test]
+fn profile_art_is_bounded_and_unsigned_transforms_preserve_aspect() {
+    let proxy = "https://images-ext-1.discordapp.net/external/hash/https/example.org/x.jpg";
+    let icon = "https://cdn.discordapp.com/app-icons/900/image.png?size=64";
+    let signed = format!("{proxy}?width=96&hm=abc");
+    assert_eq!(profile_art_source(&signed, 400), signed);
+    assert!(profile_art_source(proxy, 9000).ends_with("width=1024&height=1024&keep_aspect_ratio=true"));
+    assert!(profile_art_source(icon, 173).ends_with("size=256&keep_aspect_ratio=true"));
+    let games = parse(&serde_json::json!([{"id":"900", "name":"F",
+        "genres":["Indie",{"name":"Aventura"}], "media":{"cover":{"type":"url","value":icon}},
+        "reviews":{"steam":{"rating_count":100,"recent_rating_count":-1}},
+        "screenshot_urls":["https://unknown.example/x",proxy,proxy,icon, signed, format!("{proxy}4"),format!("{proxy}5")]}]));
+    let p = games[0].profile.as_deref().unwrap();
+    assert_eq!(p.gallery.len(), 4);
+    assert_eq!(p.gallery[0], proxy);
+    assert_eq!(p.cover.as_deref(), Some(icon));
+    assert_eq!(p.genres, "Indie · Aventura");
+    assert_eq!(p.steam_reviews, Some(100));
+    assert_eq!(p.steam_recent_reviews, None);
 }
 
 fn restricted(value:&Value)->bool {

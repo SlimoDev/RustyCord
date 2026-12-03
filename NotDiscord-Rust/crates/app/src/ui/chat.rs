@@ -2025,13 +2025,25 @@ impl NotDiscordUi {
             self.error = "Hay 1024 borradores abiertos. Borra uno antes de preparar otro.".into();
         }
         let editor_id = egui::Id::new(("composer", channel));
+        let mut mention_history = self.composer_mention_history.take(editor_id);
         let initial_focus = ui.ctx().data(|data| data.get_temp::<(u64, Option<egui::Id>)>(
             egui::Id::new("composer-frame-focus"))).and_then(|(_, focus)| focus);
         let ime_active = composer_ime_active(ui.ctx());
+        let allow_restricted = state.game_mentions_nsfw_allowed;
+        let (labels_changed, redacted) = super::mentions::refresh_games(ui.ctx(), editor_id, &mut draft, allow_restricted,
+            |id| (!ime_active).then(|| self.game_mentions.known(id, &[])).flatten());
+        if redacted || !allow_restricted && mention_history.reveals_restricted_game() {
+            super::mentions::clear_undo(ui.ctx(), editor_id);
+            mention_history = Default::default();
+        }
+        if labels_changed && let Some(range) = egui::TextEdit::load_state(ui.ctx(), editor_id).and_then(|editor| editor.cursor.char_range()) {
+            self.composer_cursor = range.primary.index.min(draft.text.chars().count());
+        }
+        let undo_or_redo = super::mentions::undo_or_redo(ui.ctx());
         let contextual_enter = allowed && state.view == "chat" && !channel.is_empty()
             && !ime_active && self.submissions.len() < 64
             && (!draft.text.trim().is_empty() || !draft.paths.is_empty())
-            && (self.mention_closed || completion::query(&draft.text, self.composer_cursor).is_none());
+            && (self.mention_closed || completion::draft_query(&draft, self.composer_cursor).is_none());
         let paste_can_focus=allowed && !ime_active
             && super::input_ownership::composer_paste_focus_allowed(ui.ctx(),editor_id,initial_focus);
         if allowed && !self.background_blocked() && !egui::Popup::is_any_open(ui.ctx())
@@ -2053,7 +2065,7 @@ impl NotDiscordUi {
         let completion_keyboard = allowed && editor_owned_input && !ime_active
             && ui.ctx().input(|input| input.focused)
             && !self.background_blocked() && !egui::Popup::is_any_open(ui.ctx());
-        let previous_mention = completion::query(&draft.text, self.composer_cursor);
+        let previous_mention = completion::draft_query(&draft, self.composer_cursor);
         self.update_game_query(ui.ctx(),state,channel,draft.revision,previous_mention.as_ref().filter(|_|allowed&&!ime_active&&!self.mention_closed&&!self.background_blocked()).map(|(_,query)|query.as_str()));
         sync_completion_query(ui.ctx(), editor_id, &previous_mention,
             &mut self.mention_index, &mut self.mention_closed);
@@ -2116,7 +2128,7 @@ impl NotDiscordUi {
             && !ime_active
             && self.submissions.len() < 64
             && (!draft.text.trim().is_empty() || !draft.paths.is_empty())
-            && (self.mention_closed || completion::query(&draft.text, self.composer_cursor).is_none());
+            && (self.mention_closed || completion::draft_query(&draft, self.composer_cursor).is_none());
         let byte_limit = self.draft_input_limit(&draft, Some(channel), 0);
         let after_enter = ui.ctx().input_mut(|input| take_post_send_text(input, capture_ready,
             byte_limit.saturating_sub(draft.text.len())));
@@ -2407,7 +2419,12 @@ impl NotDiscordUi {
                     self.composer_cursor = range.primary.index.min(draft.text.chars().count());
                 }
                 if let Some(old) = edit_outcome.before.filter(|before| before != &draft.text) {
-                    adjust_mentions(&old, &draft.text, &mut draft.mentions);
+                    let tracked = mention_history.tracks(&draft);
+                    let restored = (undo_or_redo && tracked).then(|| mention_history.restore(&draft.text)).flatten();
+                    if tracked { mention_history.remember(&old, &draft.mentions, 64 * 1024); }
+                    if let Some(spans) = restored { draft.mentions = spans; }
+                    else { adjust_mentions(&old, &draft.text, &mut draft.mentions); }
+                    if tracked { mention_history.remember(&draft.text, &draft.mentions, 64 * 1024); }
                     draft.revision += 1;
                     self.mention_closed = false;
                     if self.prefs.send_typing
@@ -2418,7 +2435,7 @@ impl NotDiscordUi {
                         self.last_typing = Instant::now();
                     }
                 }
-                let mention = completion::query(&draft.text, self.composer_cursor);
+                let mention = completion::draft_query(&draft, self.composer_cursor);
                 self.update_game_query(ui.ctx(),state,channel,draft.revision,mention.as_ref().filter(|_|allowed&&!ime_active&&!self.mention_closed&&!self.background_blocked()).map(|(_,query)|query.as_str()));
                 if allowed && mention.as_ref().is_some_and(|(_,query)|query.starts_with(':'))
                     && !state.selected_guild_id.is_empty()
@@ -2490,13 +2507,24 @@ impl NotDiscordUi {
                             rejected_edit = true;
                             return;
                         }
-                        self.composer_cursor = cursor;
+                        let track_completion = mention_history.tracks(&draft);
+                        if track_completion {
+                            mention_history.remember(&previous.text, &previous.mentions, 64 * 1024);
+                            mention_history.remember(&draft.text, &draft.mentions, 64 * 1024);
+                        }
+                        if let completion::Choice::Game(game) = &choices[index] {
+                            self.ensure_script_fonts(cjk_scripts(&game.name));
+                        }
                         let editor_id = egui::Id::new(("composer", channel));
                         if let Some(mut editor) = egui::TextEdit::load_state(ui.ctx(), editor_id) {
+                            if track_completion {
+                                super::mentions::record_completion(&mut editor, &previous.text, &draft.text,
+                                    cursor, self.composer_cursor, ui.input(|input| input.time));
+                            }
                             editor
                                 .cursor
                                 .set_char_range(Some(egui::text::CCursorRange::one(
-                                    egui::text::CCursor::new(self.composer_cursor),
+                                    egui::text::CCursor::new(cursor),
                                 )));
                             editor.store(ui.ctx(), editor_id);
                         }
@@ -2504,6 +2532,7 @@ impl NotDiscordUi {
                             memory.move_focus(egui::FocusDirection::None);
                             memory.request_focus(editor_id);
                         });
+                        self.composer_cursor = cursor;
                         self.mention_closed = true;
                         self.mention_index = 0;
                     }
@@ -2511,9 +2540,14 @@ impl NotDiscordUi {
             });
         if rejected_edit { send = false; }
         if discard {
+            if mention_history.tracks(&draft) {
+                super::mentions::clear_undo(ui.ctx(), editor_id);
+                mention_history = Default::default();
+            }
             self.cleanup_unreferenced_temporary(&draft.paths);
             draft = Draft::default();
         }
+        self.composer_mention_history.store(ui.ctx(), editor_id, mention_history);
         if let Some((channel, id)) = reply_jump {
             self.jump_message(&channel, &id);
         }
@@ -2771,8 +2805,12 @@ fn local_message(id: &str, draft: &Draft, state: &AppSnapshot) -> ChatMessage {
         author: state.current_user.clone().unwrap_or_default(),
         content: outgoing_mentions(draft),
         timestamp: draft.captured_stamp.unwrap_or_else(|| chrono::Local::now().fixed_offset()),
-        mentions: draft.mentions.iter().map(|mention| Person {
+        mentions: draft.mentions.iter().filter(|mention| mention.kind == MentionKind::Person).map(|mention| Person {
             id: mention.id.clone(), name: mention.label.trim_start_matches('@').to_owned(), ..Default::default()
+        }).collect(),
+        mention_games: draft.mentions.iter().filter_map(|mention| {
+            let MentionKind::Game { restricted } = mention.kind else { return None; };
+            Some(MentionGame { id: mention.id.clone(), name: mention.label.clone(), restricted, ..Default::default() })
         }).collect(),
         reply_to: draft.reply.as_ref().map(|reply| reply.message_id.clone()),
         reply_preview: draft.reply.clone(),
@@ -4193,6 +4231,57 @@ mod tests {
         chat_frame(&mut app, &ctx, &state, vec![key_event(egui::Key::Tab, false), egui::Event::Text("hello".into())]);
         assert_eq!(app.drafts["200"].text, "@Alice hello");
     }
+
+    #[test]
+    fn completed_game_is_a_named_draft_chip_with_undo_copy_and_exact_wire_content() {
+        let (mut app, ctx, mut commands) = ui_harness();
+        let (_, mut state) = message_fixture();
+        state.current_user = Some(Person { id: "100".into(), ..Default::default() });
+        state.connection_phase = ConnectionPhase::Synchronized;
+        app.prefs.send_typing = false;
+        chat_frame(&mut app, &ctx, &state, vec![]);
+        chat_frame(&mut app, &ctx, &state, vec![egui::Event::Text("Prueba @game demo".into())]);
+        std::thread::sleep(Duration::from_millis(260));
+        chat_frame(&mut app, &ctx, &state, vec![]);
+        app.flush_game_queries();
+        let catalog = commands.try_recv().unwrap();
+        assert_eq!(catalog.kind, "game-catalog");
+        let stamp: Value = serde_json::from_str(&catalog.extra).unwrap();
+        let game = MentionGame { id: "1124352279512895578".into(), name: "Élan Demo".into(), ..Default::default() };
+        app.game_mentions.receive(&serde_json::json!({"stamp":stamp,"items":[game]}), &state, &ctx);
+        chat_frame(&mut app, &ctx, &state, vec![key_event(egui::Key::Tab, true)]);
+        let output = chat_frame(&mut app, &ctx, &state, vec![key_event(egui::Key::Tab, false)]);
+        let visible = "Prueba Élan Demo ";
+        assert_eq!(app.drafts["200"].text, visible);
+        assert_eq!(app.composer_cursor, visible.chars().count());
+        assert!(output.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Text(shape)
+            if shape.galley.job.text == visible && shape.galley.job.sections.iter().any(|section|
+                shape.galley.job.text.get(section.byte_range.clone()) == Some("Élan Demo")
+                && section.format.background == super::super::mentions::format(app.prefs.chat_size).background))));
+        let wire = "Prueba <@$1124352279512895578> ";
+        assert_eq!(outgoing_mentions(&app.drafts["200"]), wire);
+        let local = local_message("fixture", &app.drafts["200"], &state);
+        assert_eq!(local.mention_games[0].name, "Élan Demo");
+        assert!(local.mentions.is_empty());
+        let shortcut = |key| egui::Event::Key { key, physical_key: None, pressed: true, repeat: false,
+            modifiers: egui::Modifiers { ctrl: true, command: true, ..Default::default() } };
+        chat_frame(&mut app, &ctx, &state, vec![shortcut(egui::Key::Z)]);
+        assert_eq!(app.drafts["200"].text, "Prueba @game demo");
+        chat_frame(&mut app, &ctx, &state, vec![shortcut(egui::Key::Y)]);
+        assert_eq!(outgoing_mentions(&app.drafts["200"]), wire);
+        let id = egui::Id::new(("composer", "200"));
+        let mut editor = egui::TextEdit::load_state(&ctx, id).unwrap();
+        editor.cursor.set_char_range(Some(egui::text::CCursorRange::two(
+            egui::text::CCursor::new(7), egui::text::CCursor::new(16))));
+        editor.store(&ctx, id);
+        let output = chat_frame(&mut app, &ctx, &state, vec![egui::Event::Copy]);
+        assert_eq!(copied_history(&output), "Élan Demo");
+        chat_frame(&mut app, &ctx, &state, vec![key_event(egui::Key::Enter, true)]);
+        let command = commands.try_recv().unwrap();
+        assert_eq!(command.kind, "send-prepared");
+        assert_eq!(command.text, wire);
+        assert!(commands.try_recv().is_err());
+    }
     #[test]
     fn mention_tab_respects_arrow_selection_and_new_query_starts_at_the_first_result() {
         for change_query in [false, true] {
@@ -4282,7 +4371,7 @@ mod tests {
         let (_, mut state) = message_fixture();
         state.current_user = Some(Person { id: "42".into(), ..Default::default() });
         let text = "x".repeat(2000);
-        let draft = Draft { text: text.clone(), mentions: vec![Mention { start: 0, end: 0, id: "9".into(), label: "@Ana".into() }], ..Default::default() };
+        let draft = Draft { text: text.clone(), mentions: vec![Mention { start: 0, end: 0, id: "9".into(), label: "@Ana".into(), ..Default::default() }], ..Default::default() };
         let message = local_message("abc", &draft, &state);
         assert_eq!(message.content.len(), text.len());
         assert_eq!(message.mentions[0].name, "Ana");
@@ -5892,7 +5981,7 @@ mod tests {
         state.current_user = Some(m.author.clone());
         m.content = "¿Jugamos <@$900>?".into();
         m.mention_games = notdiscord_core::game_mentions::parse(
-            &serde_json::json!([{"id":"900","name":"Juego ejemplo","description":"Descripción"}]));
+            &serde_json::json!([{"id":"900","name":"Juego ejemplo","description":"Descripción","screenshot_urls":["https://cdn.discordapp.com/fixture.png"]}]));
         app.game_mentions.sync(&ctx, &state);
         message_frame(&mut app, &ctx, &m, &state, vec![]);
         let frame = message_frame(&mut app, &ctx, &m, &state, vec![]);

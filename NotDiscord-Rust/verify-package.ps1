@@ -17,7 +17,18 @@ $version=Get-Content -LiteralPath (Package-Path 'version.json') -Raw -Encoding U
 if ($version.schema -notin @(1,2) -or !(($version.variant -ceq 'plus' -and $version.branch -ceq 'codex/notdiscord-plus') -or ($version.variant -ceq 'standard' -and $version.branch -ceq 'NotDiscord')) -or $version.version -notmatch '^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$') {throw 'Versionamiento de paquete inválido.'}
 foreach($asset in @('discord.ico','UNICODE-LICENSE.txt','SYMPHONIA-LICENSE-MPL-2.0.txt','WINIT-LICENSE-APACHE-2.0.txt','media-runtime\resources\app\main.cjs','media-runtime\resources\app\package.json','media-runtime\resources\standalone_modules\discord_voice\discord_voice.node')){ $null=Package-Path $asset }
 $config=Get-Content -LiteralPath (Package-Path 'runtime.json') -Raw | ConvertFrom-Json
-$null=Package-Path $config.MediaHostExe
+$hostExe=Package-Path $config.MediaHostExe
+$numericVersion=[version](($version.version -split '[-+]',2)[0])
+if ($version.variant -ceq 'standard' -and $numericVersion -ge [version]'0.18.0') {
+    $clientInfo=(Get-Item -LiteralPath $exe).VersionInfo
+    if ($clientInfo.FileDescription -cne 'NotDiscord' -or $clientInfo.ProductName -cne 'NotDiscord' -or $clientInfo.OriginalFilename -cne 'NotDiscord.exe' -or $clientInfo.FileVersion -cne $version.version -or $clientInfo.ProductVersion -cne $version.version) {
+        throw 'La identidad de Windows del cliente difiere de la versión del paquete.'
+    }
+    $hostInfo=(Get-Item -LiteralPath $hostExe).VersionInfo
+    if ($hostInfo.FileDescription -cne $clientInfo.FileDescription -or $hostInfo.ProductName -cne $clientInfo.ProductName) {
+        throw 'El host multimedia difiere del nombre de producto de Windows del cliente.'
+    }
+}
 $native=[IO.Path]::GetFullPath((Join-Path $base $config.NativeRoot))
 if(!$native.StartsWith($base+'\',[StringComparison]::OrdinalIgnoreCase) -or !(Test-Path -LiteralPath $native -PathType Container)){throw 'Runtime nativo fuera del paquete.'}
 $null=Assert-RuntimeInventory (Join-Path $base 'media-runtime')

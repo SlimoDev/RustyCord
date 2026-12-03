@@ -45,6 +45,10 @@ windows = { version = "0.61", features = ["Graphics_Effects", "Win32_System_WinR
 name = "NotDiscord"
 path = "src/main.rs"
 
+[build-dependencies]
+find-msvc-tools = "0.1"
+serde_json = "1"
+
 [dev-dependencies]
 notdiscord-core = { path = "../core", features = ["offline-probes"] }
 tokio = { version = "1", features = ["test-util"] }

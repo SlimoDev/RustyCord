@@ -24,6 +24,10 @@ pub(in crate::ui) fn query(text: &str, cursor: usize) -> Option<(usize, String)>
     if let Some((start, query))=super::query(text,cursor) {return Some((start,format!("@{query}")));}
     emoji_query(text,cursor).map(|(start,query)|(start,format!(":{query}")))
 }
+pub(in crate::ui) fn draft_query(draft: &Draft, cursor: usize) -> Option<(usize, String)> {
+    query(&draft.text, cursor).filter(|(start, _)| !draft.mentions.iter().any(|mention|
+        matches!(mention.kind, MentionKind::Game { .. }) && mention.start < cursor && *start < mention.end))
+}
 /// Predict only text preceding Tab in this batch. TextEdit remains the owner of
 /// the actual edit; this prevents egui's queued Tab traversal from taking its
 /// focus before a brand-new query has reached the editor.
@@ -71,7 +75,8 @@ pub(in crate::ui) fn cached_choices(ctx:&egui::Context,query:&str,state:&AppSnap
         if !result.error.is_empty(){return vec![Choice::Notice(result.error)];}
         if result.loading{return vec![Choice::Notice("Buscando juegos…".into())];}
         if result.items.is_empty(){return vec![Choice::Notice("No se encontraron juegos".into())];}
-        return result.items.into_iter().take(limit.min(8)).map(Choice::Game).collect();
+        return result.items.into_iter().filter(|game| !game.restricted || state.game_mentions_nsfw_allowed)
+            .take(limit.min(8)).map(Choice::Game).collect();
     }
     if !query.starts_with(':') {return choices(query,state,limit);}
     let key=egui::Id::new("composer-emoji-results");
@@ -114,18 +119,14 @@ pub(in crate::ui) fn insert(draft:&mut Draft,start:usize,end:usize,choice:&Choic
     if start>end||end>draft.text.chars().count() {return None;}
     match choice {
         Choice::TimeStart|Choice::Notice(_)=>None,
-        Choice::GameStart|Choice::Game(_)=>{
-            let value=match choice{Choice::Game(game)=>format!("<@${}> ",game.id),_=>"@game ".into()};
-            let mut chars:Vec<_>=draft.text.chars().collect();chars.splice(start..end,value.chars());
-            let old=std::mem::replace(&mut draft.text,chars.iter().collect());super::adjust(&old,&draft.text,&mut draft.mentions);draft.revision+=1;
-            Some(start+value.chars().count())
-        }
+        Choice::Game(game)=>super::insert_game(draft,start..end,game),
         Choice::Mention(person)=>{super::insert(draft,start,end,person);Some(start+super::person_name(person).chars().count()+2)}
-        Choice::Emoji{value,..}=>{
-            let mut chars:Vec<_>=draft.text.chars().collect();chars.splice(start..end,value.chars().chain([' ']));
+        Choice::Emoji{..}|Choice::GameStart=>{
+            let (value, trailing)=match choice {Choice::Emoji{value,..}=>(value.as_str(),Some(' ')),_=> ("@game ",None)};
+            let mut chars:Vec<_>=draft.text.chars().collect();chars.splice(start..end,value.chars().chain(trailing));
             let old=std::mem::replace(&mut draft.text,chars.iter().collect());
             super::adjust(&old,&draft.text,&mut draft.mentions);draft.revision+=1;
-            Some(start+value.chars().count()+1)
+            Some(start+value.chars().count()+trailing.iter().count())
         }
     }
 }
@@ -194,7 +195,7 @@ mod tests {
             CustomEmoji{id:"402".into(),name:"JazzForbidden".into(),guild_id:"50".into(),available:false,usable:false,..Default::default()},
             CustomEmoji{id:"403".into(),name:"JazzOtherGuild".into(),guild_id:"51".into(),available:true,usable:true,..Default::default()}];
         let results=choices(":jazz",&state,100);assert_eq!(results.len(),1);
-        let mut draft=Draft{text:"α :jazz tail @Self".into(),mentions:vec![Mention{start:13,end:18,id:"100".into(),label:"@Self".into()}],..Default::default()};
+        let mut draft=Draft{text:"α :jazz tail @Self".into(),mentions:vec![Mention{start:13,end:18,id:"100".into(),label:"@Self".into(),..Default::default()}],..Default::default()};
         let cursor=insert(&mut draft,2,7,&results[0]).unwrap();assert_eq!(draft.text,"α <:JazzCat:401>  tail @Self");
         assert_eq!(cursor,"α <:JazzCat:401> ".chars().count());assert_eq!(draft.mentions.len(),1);
         assert_eq!(draft.text.chars().skip(draft.mentions[0].start).take(5).collect::<String>(),"@Self");

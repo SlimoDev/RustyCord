@@ -1,0 +1,26 @@
+#include "notdiscord_version.h"
+
+LANGUAGE 9, 1
+1 VERSIONINFO
+FILEVERSION ND_VERSION
+PRODUCTVERSION ND_VERSION
+FILEOS 0x00040004L
+FILETYPE 0x00000001L
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904B0"
+        BEGIN
+            VALUE "FileDescription", "NotDiscord"
+            VALUE "FileVersion", ND_VERSION_TEXT
+            VALUE "InternalName", "NotDiscord"
+            VALUE "OriginalFilename", "NotDiscord.exe"
+            VALUE "ProductName", "NotDiscord"
+            VALUE "ProductVersion", ND_VERSION_TEXT
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x0409, 1200
+    END
+END

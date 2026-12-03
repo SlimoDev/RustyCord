@@ -6,10 +6,12 @@ const root = process.env.NOTDISCORD_NATIVE_ROOT;
 const addon = process.env.NOTDISCORD_RUST_ADDON;
 const pipe = process.env.NOTDISCORD_MEDIA_PIPE;
 const data = process.env.NOTDISCORD_MEDIA_DATA;
+const appId = process.env.NOTDISCORD_APP_ID;
 delete process.env.NOTDISCORD_MEDIA_PIPE;
 delete process.env.NODE_OPTIONS;
 if (!root || !addon || !pipe) app.exit(1);
 else {
+  if (process.platform === 'win32' && appId) app.setAppUserModelId(appId);
   const moduleDirectory = path.join(root, 'resources/standalone_modules/discord_voice');
   process.env.PATH = `${root};${moduleDirectory};${process.env.PATH || ''}`;
   app.setPath('userData', path.resolve(data || 'data/media-host'));
