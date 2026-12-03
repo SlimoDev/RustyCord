@@ -1,0 +1,66 @@
+<!doctype html>
+<html lang="es"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>NotDiscord · Comparar estilos</title>
+<style>
+:root{color-scheme:dark;font:16px/1.45 system-ui;background:#141419;color:#f3f3f8}
+body{max-width:1280px;margin:auto;padding:1.1rem 2%}
+header,.bar{display:flex;align-items:center;gap:14px;flex-wrap:wrap}
+h1{font-size:1.45rem;margin:0}
+small,p,label{color:#c6c7d2}p{margin:.5rem 0 1rem}
+button,select{font:inherit;border:1px solid #555766;border-radius:9px;background:#23232c;padding:.45rem .7rem;color:white;cursor:pointer}
+button:hover{background:#30303d}
+button[aria-pressed=true]{background:#4854c7;border-color:#8d99ff}
+#range{width:min(300px,42vw);accent-color:#999eff}
+a{color:#b4bdff}
+.bar{background:#1d1d25;border-radius:12px;padding:12px;margin:14px 0}
+#stage{position:relative;overflow:hidden;border-radius:8px;outline:1px solid #494959;margin:auto}
+img{display:block;width:100%}
+#overlay{position:absolute;inset:0;clip-path:inset(0 0 0 var(--cut))}
+#line{position:absolute;left:var(--cut);inset-block:0;width:2px;background:#adb5ff}
+#stage.mix{cursor:ew-resize;touch-action:pan-y}
+#stage:not(.mix) #line,#stage:not(.mix) #overlay{display:none}
+</style>
+<header><h1>NotDiscord · Comparar estilos</h1><small>0.19.0 → 0.20.0</small></header>
+<p>Interfaz nativa con datos de prueba. Abre cada PNG a tamaño real o arrastra la línea para ver qué cambió.</p>
+<label>Vista <select id="scene">
+<option value="chat">Mensaje directo</option><option value="servidor">Servidor</option><option value="llamada">Llamada</option>
+<option value="gif">Selector de GIF</option><option value="amigos">Amigos</option><option value="ajustes">Ajustes</option>
+<option value="estrecho">Ventana estrecha</option><option value="compacto">Modo compacto</option></select></label>
+<div class="bar" id="tabs">
+<button data-mode="before">0.19.0</button><button data-mode="simplified">Simplificado</button>
+<button data-mode="after">Discord</button><button data-mode="mix">Comparar</button>
+<input id="range" type="range" value="50" aria-label="Porcentaje visible de la versión anterior">
+<span id="links"></span></div>
+<p id="caption" aria-live="polite"></p>
+<div id="stage"><img id="base" alt="Versión anterior"><img id="overlay" alt="Nuevo estilo Discord"><div id="line"></div></div>
+<script>
+const get=id=>document.getElementById(id),stage=get('stage'), scene=get('scene'),range=get('range');
+const buttons=[...get('tabs').querySelectorAll('button')];
+let mode='after';
+function split(){stage.style.setProperty('--cut',range.value+'%')}
+function paint(){
+ const compare=mode==='mix', slot=compare?'before':mode;
+ for (const b of buttons)b.setAttribute('aria-pressed',b.dataset.mode===mode);
+ const layers=compare?[slot,'after']:[slot];
+ get('links').replaceChildren();
+ for(const [i,name] of layers.entries()){
+  const label=buttons.find(b=>b.dataset.mode===name).textContent;
+  const file=name+'/'+scene.value+'.png';
+  const img=get(i?'overlay':'base');
+  img.src=file;img.alt=scene.selectedOptions[0].text+' · '+label;
+  const a=document.createElement('a');a.href=file;a.textContent=compare?label:'Abrir PNG';a.target='_blank';
+  get('links').append(i?' · ':'',a);
+ }
+ range.hidden=!compare;stage.classList.toggle('mix',compare);
+ stage.style.maxWidth=scene.value==='estrecho'?'760px':'1280px';
+ get('caption').textContent=(compare?'Izquierda · 0.19.0  /  Derecha · Discord. ':'')
+  +(scene.value==='compacto'?'En 0.19.0 solo se compactaba la navegación. En 0.20.0 también están activados los mensajes compactos.':'');
+ split();
+}
+buttons.forEach(b=>b.onclick=()=>{mode=b.dataset.mode;paint()});
+scene.onchange=paint;range.oninput=split;
+function drag(e){range.value=100*(e.clientX-stage.getBoundingClientRect().left)/stage.clientWidth;split()}
+stage.onpointerdown=e=>{if(mode==='mix'){stage.setPointerCapture(e.pointerId);drag(e);e.preventDefault()}};
+stage.onpointermove=e=>{if(stage.hasPointerCapture(e.pointerId))drag(e)};
+paint();
+</script></html>
