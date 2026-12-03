@@ -47,13 +47,25 @@ impl NotDiscordUi {
         state: &AppSnapshot,
         size: f32,
     ) {
+        self.rich_custom_text_with_quality(ui, text, state, size, EmojiQuality::Ordinary);
+    }
+    pub(super) fn rich_custom_text_with_quality(
+        &mut self,
+        ui: &mut egui::Ui,
+        text: &str,
+        state: &AppSnapshot,
+        size: f32,
+        quality: EmojiQuality,
+    ) {
         if !self.pictures.has_emoji_scope() {
-            self.emoji_section(ui,("rich-custom-text",text),|this,ui| this.rich_custom_text_inner(ui,text,state,size));
+            self.emoji_section(ui, ("rich-custom-text", text), |this, ui| {
+                this.rich_custom_text_inner(ui, text, state, size, quality);
+            });
         } else {
-            self.rich_custom_text_inner(ui,text,state,size);
+            self.rich_custom_text_inner(ui, text, state, size, quality);
         }
     }
-    fn rich_custom_text_inner(&mut self,ui:&mut egui::Ui,text:&str,state:&AppSnapshot,size:f32) {
+    fn rich_custom_text_inner(&mut self, ui: &mut egui::Ui, text: &str, state: &AppSnapshot, size: f32, quality: EmojiQuality) {
         let mut line_start = 0;
         for line in text.split('\n') {
             ui.horizontal_wrapped(|ui| {
@@ -79,7 +91,7 @@ impl NotDiscordUi {
                             self.send("profile", id.as_str(), "", "", &state.selected_channel_id);
                         }
                     } else if let Some(emoji) = emoji {
-                        self.emoji(ui, &emoji, size * 1.4);
+                        self.draw_emoji(ui, &emoji, size * 1.4, 32, quality);
                     }
                     end = whole.end();
                 }

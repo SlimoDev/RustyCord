@@ -6,6 +6,7 @@ pub mod diagnostics;
 pub mod game_rpc;
 pub mod media;
 mod network_safety;
+pub(crate) mod performance_process;
 pub mod notification_identity;
 mod notification_text;
 pub mod pickers;

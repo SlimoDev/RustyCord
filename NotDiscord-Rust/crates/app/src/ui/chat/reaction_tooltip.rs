@@ -285,7 +285,7 @@ impl NotDiscordUi {
                     ui.set_width((width-16.).max(1.));
                     self.emoji_section(ui,("reaction-panel-emojis",panel_id),|this,ui| {
                         ui.horizontal(|ui| {
-                            this.emoji(ui,&reaction.emoji,24.);
+                            this.draw_emoji(ui, &reaction.emoji, 24., 32, EmojiQuality::Preview);
                             let title=if reaction.emoji.id.is_empty(){"Reacciones"}else{&reaction.emoji.name};
                             ui.add(egui::Label::new(RichText::new(title).strong()).selectable(false).truncate());
                         });

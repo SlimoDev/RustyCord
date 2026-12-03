@@ -56,8 +56,8 @@ impl FrameOutput {
                     Err(mpsc::RecvTimeoutError::Timeout) => continue,
                     Err(_) => break,
                 }
-                let batch = frames.lock().unwrap().drain();
-                for frame in batch {
+                let batch = frames.lock().unwrap().take_batch();
+                for (key, frame) in batch.frames.into_iter().flatten() {
                     // A removed subscription may still have an in-flight frame;
                     // the reader also checks its independent allowlist.
                     let Ok(header) = frame.header() else { continue };
@@ -70,6 +70,7 @@ impl FrameOutput {
                         frames.lock().unwrap().clear();
                         return;
                     }
+                    frames.lock().unwrap().recycle_buffer(key, frame.rgba);
                 }
             }
             available.store(false, Ordering::Release);
@@ -78,11 +79,14 @@ impl FrameOutput {
         result
     }
     fn publish(&self, frame: VideoFrame) -> bool {
-        if let Ok(mut frames) = self.frames.try_lock() {
-            if frames.publish(frame) {
-                let _ = self.wake.try_send(());
-                return true;
-            }
+        self.publish_if(|frames| frames.publish(frame))
+    }
+    fn publish_if(&self, publish: impl FnOnce(&mut LatestFrames) -> bool) -> bool {
+        if let Ok(mut frames) = self.frames.try_lock()
+            && publish(&mut frames)
+        {
+            let _ = self.wake.try_send(());
+            return true;
         }
         false
     }
@@ -234,6 +238,17 @@ fn copy_scaled_rgba(
     max_width: u32,
     max_height: u32,
 ) -> Option<(u32, u32, Vec<u8>)> {
+    copy_scaled_rgba_with_buffer(bytes, width, height, max_width, max_height, |_| None)
+}
+
+fn copy_scaled_rgba_with_buffer(
+    bytes: &[u8],
+    width: u32,
+    height: u32,
+    max_width: u32,
+    max_height: u32,
+    take_buffer: impl FnOnce(usize) -> Option<Vec<u8>>,
+) -> Option<(u32, u32, Vec<u8>)> {
     if width == 0 || height == 0 || width > 8192 || height > 8192 {
         return None;
     }
@@ -247,7 +262,8 @@ fn copy_scaled_rgba(
         max_width.clamp(1, 1280),
         max_height.clamp(1, 720),
     );
-    let mut output = vec![0; w as usize * h as usize * 4];
+    let len = w as usize * h as usize * 4;
+    let mut output = take_buffer(len).unwrap_or_else(|| vec![0; len]);
     if (w, h) == (width, height) {
         output.copy_from_slice(bytes);
     } else {
@@ -263,11 +279,22 @@ fn copy_scaled_rgba(
     }
     Some((w, h, output))
 }
+#[cfg(feature = "native-probe")]
 pub(crate) fn read_image(
     env: Env,
     image: JsObject,
     max_width: u32,
     max_height: u32,
+) -> Option<(u32, u32, Vec<u8>)> {
+    read_image_with_buffer(env, image, max_width, max_height, |_| None)
+}
+
+fn read_image_with_buffer(
+    env: Env,
+    image: JsObject,
+    max_width: u32,
+    max_height: u32,
+    take_buffer: impl FnOnce(usize) -> Option<Vec<u8>>,
 ) -> Option<(u32, u32, Vec<u8>)> {
     let width = image
         .get_named_property::<JsNumber>("width")
@@ -304,7 +331,7 @@ pub(crate) fn read_image(
     let buffer = array.arraybuffer.into_value().ok()?;
     let bytes = buffer.as_ref();
     let data = bytes.get(offset..offset.checked_add(length as usize)?)?;
-    copy_scaled_rgba(data, width, height, max_width, max_height)
+    copy_scaled_rgba_with_buffer(data, width, height, max_width, max_height, take_buffer)
 }
 impl Host {
     pub(super) fn video_receive_enabled(&self)->bool {self.video.visible}
@@ -339,11 +366,12 @@ impl Host {
                 "The private video lane is not connected.",
             ));
         }
-        if !self.video.output.frames.lock().unwrap().activate(source.id) {
+        let key = self.video.output.frames.lock().unwrap().activate_slot(source.id);
+        let Some(key) = key else {
             let error=MediaError::new("VIDEO_SINK_LIMIT","Cierra otro vídeo antes de abrir esta fuente.");
             let mut event=metadata(&source,false,"error");event["message"]=json!(error.message);self.emit(event);
             return Err(error);
-        }
+        };
         let engine = Rc::new(RefCell::new(Some(ObjectRef::new(
             self.env,
             self.engine()?,
@@ -377,14 +405,22 @@ impl Host {
                     }
                     *last.borrow_mut() = Some(Instant::now());
                     let image = ctx.get::<JsObject>(0).ok()?;
-                    let (width, height, rgba) = read_image(*ctx.env, image, w, h)?;
+                    let (width, height, rgba) =
+                        read_image_with_buffer(*ctx.env, image, w, h, |len| {
+                            frames.frames.try_lock().ok()?.take_buffer(key, len)
+                        })?;
                     let sequence = sequence.fetch_add(1, Ordering::Relaxed) + 1;
-                    let accepted = frames.publish(VideoFrame {
-                        subscription_id: source.id,
-                        sequence,
-                        width,
-                        height,
-                        rgba,
+                    let accepted = frames.publish_if(|store| {
+                        store.publish_for_slot(
+                            key,
+                            VideoFrame {
+                                subscription_id: source.id,
+                                sequence,
+                                width,
+                                height,
+                                rgba,
+                            },
+                        )
                     });
                     if accepted && !delivered.swap(true, Ordering::AcqRel) {
                         let _ = event_output.send(playing.clone());
@@ -876,6 +912,27 @@ impl Host {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn rgba_scaling_reuses_initialized_storage_with_identical_pixels() {
+        let bytes: Vec<u8> = (1..=32).collect();
+        for (w, h, expected) in [
+            (4, 2, bytes.as_slice()),
+            (2, 1, &[1, 2, 3, 4, 9, 10, 11, 12]),
+        ] {
+            let spare = vec![0xaa; expected.len()];
+            let original_ptr = spare.as_ptr();
+            let (width, height, rgba) =
+                copy_scaled_rgba_with_buffer(&bytes, 4, 2, w, h, |len| {
+                    assert_eq!(len, spare.len());
+                    Some(spare)
+                })
+                .unwrap();
+            assert_eq!((width, height), (w, h));
+            assert_eq!(rgba.as_ptr(), original_ptr);
+            assert_eq!(rgba, expected);
+        }
+    }
+
     #[test]
     fn rgba_downsample_preserves_channels_alpha_aspect_and_bounds() {
         let pixels = vec![

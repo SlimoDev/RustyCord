@@ -745,8 +745,9 @@ impl NotDiscordUi {
                         egui::Vec2::splat(font.size),
                     );
                     if ui.is_rect_visible(image) {
+                        let width = self.emoji_raster_width(ui, image.intersect(rect), font.size, EmojiQuality::Ordinary);
                         let (texture, failed) =
-                            self.unicode_emoji_texture(ui.ctx(), emoji, font.size);
+                            self.unicode_emoji_texture(ui.ctx(), emoji, width);
                         if let Some(texture) = texture {
                             painter.image(
                                 texture.id(),

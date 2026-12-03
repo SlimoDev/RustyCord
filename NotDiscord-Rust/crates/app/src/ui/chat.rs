@@ -395,9 +395,7 @@ impl NotDiscordUi {
         let mut visible_rows = Vec::with_capacity(list.len());
         let mut anchor_top = 0.;
         let mut rendered_offset = 0.;
-        let row_heights = &mut self.row_heights;
-        let old_heights = std::mem::take(row_heights);
-        let mut measured = HashMap::new();
+        // visible_rows already owns the measured geometry for scroll following.
         let out = area.show_viewport(ui, |ui, viewport| {
             if cancel_history_gesture { ui.disable(); }
             rendered_offset = viewport.min.y;
@@ -469,7 +467,6 @@ impl NotDiscordUi {
                             self.focus_scroll_pending = false;
                         }
                     }
-                    measured.insert(message.id.clone(), height);
                 }
             }
             if chat {
@@ -539,8 +536,7 @@ impl NotDiscordUi {
                     .request_discard("position the latest messages after their measured layout");
             }
         }
-        self.row_heights = old_heights;
-        self.row_heights.extend(measured);
+
         let manual_scroll = manual_history || wheel_delta != 0. || velocity != 0.;
         if chat && restore_request.is_some() {
             if let Some(offset) = restore_offset {
@@ -565,10 +561,6 @@ impl NotDiscordUi {
                 // A retired anchor is not a request to jump to the newest
                 // message. Keep the finite, clamped position instead.
             }
-        }
-        if self.row_heights.len() > 400 {
-            let valid: std::collections::HashSet<_> = list.iter().map(|m| m.id.as_str()).collect();
-            self.row_heights.retain(|k, _| valid.contains(k.as_str()));
         }
         if chat && !state.selected_channel_id.is_empty() {
             if self.positions.len() >= 1024
@@ -2286,7 +2278,7 @@ impl NotDiscordUi {
                                         .layout(egui::Layout::top_down(Align::Min)));
                                     emoji_ui.set_clip_rect(slot.intersect(ui.clip_rect()));
                                     emoji_ui.style_mut().interaction.selectable_labels = false;
-                                    self.rich_custom_text(&mut emoji_ui, token, state, side / 1.4);
+                                    self.rich_custom_text_with_quality(&mut emoji_ui, token, state, side / 1.4, EmojiQuality::Preview);
                                     response.on_hover_text(token);
                                 }
                             });

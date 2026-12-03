@@ -475,12 +475,16 @@ async fn read_video_lane_scoped(
             .await
             .map_err(|_| "Se cerró el canal de vídeo.")?;
         let header = decode_header(&bytes)?;
-        let allowed = header.subscription_id>>32==video_namespace>>32 && frames
-            .lock()
-            .unwrap()
-            .active_ids()
-            .contains(&header.subscription_id);
-        if !allowed {
+        let len = header.len as usize;
+        let target = if header.subscription_id >> 32 == video_namespace >> 32 {
+            let mut store = frames.lock().unwrap();
+            store
+                .key(header.subscription_id)
+                .map(|key| (key, store.take_buffer(key, len)))
+        } else {
+            None
+        };
+        let Some((key, recycled)) = target else {
             let copied = tokio::io::copy(
                 &mut (&mut server).take(header.len as u64),
                 &mut tokio::io::sink(),
@@ -491,19 +495,22 @@ async fn read_video_lane_scoped(
                 return Err("Fotograma incompleto.".into());
             }
             continue;
-        }
-        let mut rgba = vec![0; header.len as usize];
+        };
+        let mut rgba = recycled.unwrap_or_else(|| vec![0; len]);
         server
             .read_exact(&mut rgba)
             .await
             .map_err(|_| "Fotograma incompleto.")?;
-        let accepted = frames.lock().unwrap().publish(VideoFrame {
-            subscription_id: header.subscription_id,
-            sequence: header.sequence,
-            width: header.width,
-            height: header.height,
-            rgba,
-        });
+        let accepted = frames.lock().unwrap().publish_for_slot(
+            key,
+            VideoFrame {
+                subscription_id: header.subscription_id,
+                sequence: header.sequence,
+                width: header.width,
+                height: header.height,
+                rgba,
+            },
+        );
         if accepted {
             ctx.request_repaint();
         }
@@ -864,7 +871,7 @@ struct ExtendedLimit {
     peak_job_memory: usize,
 }
 struct ProcessJob {
-    _handle: OwnedHandle,
+    _handle: crate::performance_process::MediaJob,
 }
 impl ProcessJob {
     fn attach(pid: u32) -> Result<Self, String> {
@@ -893,7 +900,9 @@ impl ProcessJob {
             if AssignProcessToJobObject(job.as_raw_handle(), process.as_raw_handle()) == 0 {
                 return Err("No se pudo asociar el proceso multimedia a su sesión.".into());
             }
-            Ok(Self { _handle: job })
+            Ok(Self {
+                _handle: crate::performance_process::MediaJob::register(job),
+            })
         }
     }
 }

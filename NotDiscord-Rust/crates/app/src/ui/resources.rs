@@ -1171,6 +1171,36 @@ impl Pictures {
         };
         self.texture_source(image_key(url, width), source, side_bucket(width))
     }
+    pub(super) fn emoji_poster(&mut self, url: &str, width: super::EmojiRasterWidth) -> Option<TextureHandle> {
+        let max = super::CALL_EMOJI_MAX_SIDE;
+        if width.full <= max {
+            return self.texture_sized(url, width.requested);
+        }
+        let key = image_key(url, width.requested);
+        if let Some(texture) = self.cached_texture(&key) {
+            return Some(texture);
+        }
+        let reduced = width.requested < width.full;
+        let alternate = image_key(url, if reduced { width.full } else { max });
+        let fallback = self.cached_texture(&alternate);
+        // Keep one poster when the source was already smaller than the ceiling.
+        // Leave one pixel of margin for rounding in the WIC scaler. Custom
+        // emoji sources usually supply 32 or 48 px.
+        let already_full = fallback.as_ref().is_some_and(|texture| {
+            texture.size().into_iter().all(|side| side < max as usize - 1)
+        });
+        if already_full || (reduced && fallback.is_some()) || self.pending.contains(&alternate)
+            || self.image_error(url, if reduced { width.full } else { max }).is_some()
+        {
+            return fallback;
+        }
+        self.texture_sized(url, width.requested).or(fallback)
+    }
+    pub(super) fn emoji_poster_failed(&self, url: &str, width: super::EmojiRasterWidth) -> bool {
+        self.image_error(url, width.requested).is_some()
+            || (width.full > super::CALL_EMOJI_MAX_SIDE && self.image_error(url,
+                if width.requested < width.full { width.full } else { super::CALL_EMOJI_MAX_SIDE }).is_some())
+    }
     pub(super) fn sticker_preview(&mut self, sticker: &notdiscord_core::models::ChatSticker) -> Option<TextureHandle> {
         let url = sticker.preview_url_sized(64)?;
         const SUFFIX: &str = "\tsticker-preview";
@@ -1214,15 +1244,8 @@ impl Pictures {
         source: PictureSource,
         side: u32,
     ) -> Option<TextureHandle> {
-        self.clock += 1;
-        if let Some((key_large, texture)) = &self.large {
-            if *key_large == key {
-                return Some(texture.clone());
-            }
-        }
-        if let Some((t, _, at)) = self.textures.get_mut(&key) {
-            *at = self.clock;
-            return Some(t.clone());
+        if let Some(texture) = self.cached_texture(&key) {
+            return Some(texture);
         }
         // Failures remain explicit until Retry; silently re-fetching an expired URL forever is misleading.
         if !self.failed.contains_key(&key)
@@ -1241,6 +1264,19 @@ impl Pictures {
                 self.failures.admitted(&key);
                 self.pending.insert(key);
             }
+        }
+        None
+    }
+    fn cached_texture(&mut self, key: &str) -> Option<TextureHandle> {
+        self.clock += 1;
+        if let Some((key_large, texture)) = &self.large {
+            if key_large == key {
+                return Some(texture.clone());
+            }
+        }
+        if let Some((t, _, at)) = self.textures.get_mut(key) {
+            *at = self.clock;
+            return Some(t.clone());
         }
         None
     }
@@ -1319,21 +1355,15 @@ impl Pictures {
                     .sense(egui::Sense::click()),
             )
         } else {
-            let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
-            ui.painter().rect_filled(
-                rect,
-                if round { size.x / 2. } else { 5. },
-                ui.visuals().faint_bg_color,
-            );
-            ui.painter().text(
-                rect.center(),
-                egui::Align2::CENTER_CENTER,
-                "◌",
-                egui::FontId::proportional(size.y * 0.45),
-                ui.visuals().weak_text_color(),
-            );
-            response
+            Self::pending_image(ui, size, round)
         }
+    }
+    pub(super) fn pending_image(ui: &mut egui::Ui, size: Vec2, round: bool) -> egui::Response {
+        let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
+        ui.painter().rect_filled(rect, if round { size.x / 2. } else { 5. }, ui.visuals().faint_bg_color);
+        ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, "◌",
+            egui::FontId::proportional(size.y * 0.45), ui.visuals().weak_text_color());
+        response
     }
     pub fn stop(&mut self) {
         self.image_generation.fetch_add(1, Ordering::AcqRel);
@@ -1640,6 +1670,35 @@ mod tests {
         assert_ne!(pictures.failures.state(&super::image_key("https://cdn.discordapp.com/synthetic-1.png",384),false,false,false),super::admission::State::Fresh);
     }
     use super::*;
+    #[test]
+    fn call_emoji_poster_reuses_cached_pixels_and_admits_only_one_size() {
+        use crate::ui::EmojiRasterWidth;
+        let ctx = egui::Context::default();
+        let mut pictures = Pictures::new(ctx.clone());
+        let (request, queued) = mpsc::sync_channel(8);
+        pictures.request = request;
+        let url = "https://cdn.discordapp.com/emojis/401.webp?size=48";
+        let reduced = EmojiRasterWidth { requested: 64, full: 100 };
+        let normal = EmojiRasterWidth { requested: 100, full: 100 };
+
+        assert!(pictures.emoji_poster(url, reduced).is_none());
+        let first = queued.try_recv().unwrap();
+        assert_eq!(first.side, 64);
+        assert!(pictures.emoji_poster(url, normal).is_none());
+        assert!(queued.try_recv().is_err());
+        pictures.pending.remove(&first.key);
+        let id = pictures.seed_sized_fixture(&ctx, url, 64);
+        assert_eq!(pictures.emoji_poster(url, normal).unwrap().id(), id);
+        assert_eq!(pictures.emoji_poster(url, reduced).unwrap().id(), id);
+        assert!(queued.try_recv().is_err(), "A small completed source needs no second download");
+        assert_eq!(pictures.textures.len(), 1);
+
+        let failed = "https://cdn.discordapp.com/emojis/402.webp?size=32";
+        pictures.record_failure(image_key(failed, 64), "Synthetic failure".into());
+        assert!(pictures.emoji_poster(failed, normal).is_none());
+        assert!(pictures.emoji_poster_failed(failed, normal));
+        assert!(queued.try_recv().is_err(), "Changing quality cannot retry a failed source");
+    }
     #[test]
     fn closing_viewer_releases_full_texture_and_local_source_but_keeps_chat_thumbnail() {
         let ctx = egui::Context::default();

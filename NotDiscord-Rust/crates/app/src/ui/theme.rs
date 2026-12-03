@@ -165,7 +165,9 @@ pub struct Preferences {
     pub compact: bool,
     pub close_to_tray: bool,
     pub tray_hint_seen: bool,
+    pub save_local_call_metrics: bool,
     pub color_name_emojis: bool,
+    pub lightweight_call_emojis: bool,
     pub show_server_tags: bool,
     pub highlight_profiles: bool,
     pub reduce_motion: bool,
@@ -194,7 +196,9 @@ impl Default for Preferences {
             compact: false,
             close_to_tray: false,
             tray_hint_seen: false,
+            save_local_call_metrics: false,
             color_name_emojis: true,
+            lightweight_call_emojis: true,
             show_server_tags: true,
             highlight_profiles: true,
             reduce_motion: false,
@@ -598,6 +602,17 @@ impl Theme {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn lightweight_call_emojis_defaults_on_and_persists_opt_out() {
+        let old: Preferences = serde_json::from_value(serde_json::json!({"Compact":true})).unwrap();
+        assert!(old.lightweight_call_emojis);
+        let mut prefs = old;
+        prefs.lightweight_call_emojis = false;
+        let data = serde_json::to_value(prefs).unwrap();
+        assert_eq!(data["LightweightCallEmojis"], false);
+        let loaded: Preferences = serde_json::from_value(data).unwrap();
+        assert!(!loaded.lightweight_call_emojis);
+    }
     #[test]
     fn migration_changes_only_the_old_stock_triplet() {
         let dir = std::env::temp_dir().join(format!("notdiscord-colors-{}", uuid::Uuid::new_v4()));

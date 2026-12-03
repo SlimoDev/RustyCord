@@ -27,6 +27,7 @@ mod group_members;
 mod notification_activation;
 mod resources;
 mod game_mentions;
+mod performance;
 mod profile_editor;
 mod shell;
 mod self_presence;
@@ -301,6 +302,19 @@ struct NotificationPolicy {
 }
 const EMOJI_TEXTURE_BUDGET: usize = 2 * 1024 * 1024;
 const EMOJI_TEXTURE_LIMIT: usize = 256;
+const CALL_EMOJI_MAX_SIDE: u32 = 64;
+
+#[derive(Clone, Copy)]
+enum EmojiQuality {
+    Ordinary,
+    Preview,
+}
+
+#[derive(Clone, Copy)]
+struct EmojiRasterWidth {
+    requested: u32,
+    full: u32,
+}
 
 struct EmojiTexture {
     handle: egui::TextureHandle,
@@ -416,8 +430,8 @@ pub struct NotDiscordUi {
     mention_index: usize,
     mention_closed: bool,
     game_mentions: game_mentions::State,
+    performance: performance::Panel,
     composer_cursor: usize,
-    row_heights: HashMap<String, f32>,
     nav_heights: HashMap<String, (u64, f32)>,
     // Search metadata borrows the bundled TSV; opening the picker does not
     // duplicate thousands of labels into separate heap allocations.
@@ -610,8 +624,8 @@ impl NotDiscordUi {
             mention_index: 0,
             mention_closed: false,
             game_mentions: game_mentions::State::default(),
+            performance: performance::Panel::default(),
             composer_cursor: 0,
-            row_heights: HashMap::new(),
             nav_heights: HashMap::new(),
             emojis,
             emoji_textures: HashMap::new(),
@@ -862,6 +876,7 @@ impl NotDiscordUi {
                         || snapshot.signed_in != self.state.signed_in
                         || snapshot.current_user.as_ref().map(|person| &person.id)
                             != self.state.current_user.as_ref().map(|person| &person.id) {
+                        self.performance.retire_scope();
                         chat::clear_reaction_users(ctx);
                         chat::clear_history_page_request(ctx);
                         markdown_cache::clear(ctx);
@@ -1014,7 +1029,6 @@ impl NotDiscordUi {
                         self.composer_mention_history.clear(ctx);
                         self.draft_order.clear();
                         self.positions.clear();
-                        self.row_heights.clear();
                         self.nav_heights.clear();
                         self.submissions.clear();
                         self.submitted_paths.clear();
@@ -1058,7 +1072,10 @@ impl NotDiscordUi {
         if self.pictures.visuals_suspended() {
             self.video_textures.clear();
             if let Some(frames) = &self.video_frames {
-                frames.lock().unwrap_or_else(|error| error.into_inner()).drain();
+                frames
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .discard_buffered();
             }
             self.emoji_pending.clear();
             while self.emoji_ready.try_recv().is_ok() {}
@@ -1540,27 +1557,52 @@ impl NotDiscordUi {
         self.emoji_at_resolution(ui,emoji,size,32)
     }
     fn emoji_at_resolution(&mut self, ui: &mut egui::Ui, emoji: &StatusEmoji, size: f32, source_side: u32) -> egui::Response {
-        let response=self.emoji_at_resolution_inner(ui,emoji,size,source_side);
+        self.draw_emoji(ui, emoji, size, source_side, EmojiQuality::Ordinary)
+    }
+    fn draw_emoji(&mut self, ui: &mut egui::Ui, emoji: &StatusEmoji, size: f32, source_side: u32, quality: EmojiQuality) -> egui::Response {
+        let response = self.emoji_at_resolution_inner(ui, emoji, size, source_side, quality);
         autoscroll::exclude(ui,response.rect);
         response
+    }
+    fn emoji_raster_width(&self, ui: &egui::Ui, rect: egui::Rect, size: f32, quality: EmojiQuality) -> EmojiRasterWidth {
+        let full = (size * ui.ctx().pixels_per_point()).ceil() as u32;
+        let limited = full > CALL_EMOJI_MAX_SIDE
+            && self.prefs.lightweight_call_emojis
+            && self.paint_scope.voice_active
+            && matches!(quality, EmojiQuality::Ordinary)
+            && !(ui.is_enabled() && ui.rect_contains_pointer(rect.intersect(ui.clip_rect())));
+        let requested = if limited { full.min(CALL_EMOJI_MAX_SIDE) } else { full };
+        EmojiRasterWidth { requested, full }
+    }
+    fn cached_unicode_emoji(&mut self, ctx: &egui::Context, key: &(String, u32)) -> Option<egui::TextureHandle> {
+        let texture = self.emoji_textures.get_mut(key)?;
+        self.emoji_clock += 1;
+        texture.used = self.emoji_clock;
+        texture.frame = ctx.cumulative_frame_nr();
+        Some(texture.handle.clone())
     }
     fn unicode_emoji_texture(
         &mut self,
         ctx: &egui::Context,
         value: &str,
-        size: f32,
+        width: EmojiRasterWidth,
     ) -> (Option<egui::TextureHandle>, bool) {
-        let pixels = (size * ctx.pixels_per_point()).ceil() as u32;
-        let side = [16, 24, 32, 48, 64, 96, 128, 192]
-            .into_iter()
-            .find(|side| *side >= pixels)
-            .unwrap_or(192);
-        let key = (value.to_owned(), side);
-        if let Some(texture) = self.emoji_textures.get_mut(&key) {
-            self.emoji_clock += 1;
-            texture.used = self.emoji_clock;
-            texture.frame = ctx.cumulative_frame_nr();
-            return (Some(texture.handle.clone()), false);
+        let bucket = |pixels| [16, 24, 32, 48, CALL_EMOJI_MAX_SIDE, 96, 128, 192]
+            .into_iter().find(|side| *side >= pixels).unwrap_or(192);
+        let key = (value.to_owned(), bucket(width.requested));
+        if let Some(texture) = self.cached_unicode_emoji(ctx, &key) {
+            return (Some(texture), false);
+        }
+        let mut fallback = None;
+        if width.full > CALL_EMOJI_MAX_SIDE {
+            let reduced = width.requested < width.full;
+            let alternate = (value.to_owned(), if reduced { bucket(width.full) } else { CALL_EMOJI_MAX_SIDE });
+            fallback = self.cached_unicode_emoji(ctx, &alternate);
+            // Keep previously prepared pixels. A mode change must not queue a
+            // second rasterization while the other size is still in flight.
+            if (reduced && fallback.is_some()) || self.emoji_pending.contains_key(&alternate) {
+                return (fallback, false);
+            }
         }
         let pending = self.emoji_pending.contains_key(&key);
         let failed = self.emoji_failed.get(&key);
@@ -1577,18 +1619,18 @@ impl NotDiscordUi {
                 .is_ok()
             {
                 self.emoji_pending.insert(key, generation);
-                return (None, false);
+                return (fallback, false);
             }
         }
-        (None, failed.is_some() && !pending)
+        (fallback, failed.is_some() && !pending)
     }
-    fn emoji_at_resolution_inner(&mut self, ui: &mut egui::Ui, emoji: &StatusEmoji, size: f32, source_side: u32) -> egui::Response {
-        if !ui.is_rect_visible(egui::Rect::from_min_size(
-            ui.cursor().min,
-            egui::Vec2::splat(size),
-        )) {
-            return ui.allocate_exact_size(egui::Vec2::splat(size), egui::Sense::hover()).1;
+    fn emoji_at_resolution_inner(&mut self, ui: &mut egui::Ui, emoji: &StatusEmoji, size: f32, source_side: u32, quality: EmojiQuality) -> egui::Response {
+        let slot = egui::Vec2::splat(size);
+        let rect = egui::Rect::from_min_size(ui.cursor().min, slot);
+        if !ui.is_rect_visible(rect) {
+            return ui.allocate_exact_size(slot, egui::Sense::hover()).1;
         }
+        let width = self.emoji_raster_width(ui, rect, size, quality);
         if let Some(url) = emoji.image_url() {
             let url=if source_side==32 {url}else{url.replace("?size=32",&format!("?size={source_side}"))};
             let deferred=self.pictures.has_emoji_section();
@@ -1602,18 +1644,18 @@ impl NotDiscordUi {
             let static_url = if emoji.animated { url.replace("&animated=true", "") } else { url.clone() };
             let response=if let Some(texture) = animated {
                 ui.add(egui::Image::new(&texture).fit_to_exact_size(egui::vec2(size, size))).on_hover_text(format!(":{}:", emoji.name))
-            } else if let Some(texture)=self.pictures.texture_sized(&static_url,(size*ui.ctx().pixels_per_point()).ceil() as u32) {
-                let (rect,response)=ui.allocate_exact_size(egui::Vec2::splat(size),egui::Sense::hover());
+            } else if let Some(texture) = self.pictures.emoji_poster(&static_url, width) {
+                let (rect,response)=ui.allocate_exact_size(slot,egui::Sense::hover());
                 let shape=ui.painter().add(egui::Shape::image(texture.id(),rect,
                     egui::Rect::from_min_max(egui::Pos2::ZERO,egui::pos2(1.,1.)),Color32::WHITE));
                 if deferred && emoji.animated && self.prefs.animate_visuals() {
                     self.pictures.stage_emoji(ui.painter().clone(),shape,rect,url.clone());
                 }
                 response.on_hover_text(format!(":{}:",emoji.name))
-            } else if self.pictures.image_error(&static_url, (size * ui.ctx().pixels_per_point()).ceil() as u32).is_some() {
+            } else if self.pictures.emoji_poster_failed(&static_url, width) {
                 ui.label(RichText::new(format!(":{}:", emoji.name)).size(size.min(self.prefs.chat_size))).on_hover_text("No se pudo cargar el emoji personalizado.")
             } else {
-                self.pictures.image(ui, &static_url, egui::vec2(size, size), false).on_hover_text(format!(":{}:", emoji.name))
+                Pictures::pending_image(ui, slot, false).on_hover_text(format!(":{}:", emoji.name))
             };
             if emoji.animated && self.pictures.custom_emoji_deferred(&url) {
                 response.on_hover_ui(|ui| {
@@ -1622,7 +1664,7 @@ impl NotDiscordUi {
                 })
             } else {response}
         } else {
-            let (texture, failed) = self.unicode_emoji_texture(ui.ctx(), &emoji.name, size);
+            let (texture, failed) = self.unicode_emoji_texture(ui.ctx(), &emoji.name, width);
             if let Some(t) = texture {
                 ui.add(egui::Image::new(&t).fit_to_exact_size(egui::vec2(size, size)))
             } else if failed {
@@ -1708,6 +1750,7 @@ impl NotDiscordUi {
     }
 
     pub fn update_desktop(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame, hidden: bool) {
+        let draw_start = Instant::now();
         // Reap completed text loads even after their window closes/minimizes;
         // cancellation alone cannot release an active worker's resource lease.
         self.poll_text_jobs();
@@ -1766,6 +1809,7 @@ impl NotDiscordUi {
             }
         }
         self.process_updates(ctx);
+        self.update_performance(ctx, minimized);
         if !matches!(self.dialog, Some(Dialog::GameProfile(_))) {
             self.game_mentions.close_profile();
         }
@@ -1929,6 +1973,7 @@ impl NotDiscordUi {
             .finish_frame(minimized);
         if !minimized { theme::apply_interactive_cursor(ctx); }
         self.state = state;
+        if !minimized { self.performance.drew(draw_start.elapsed()); }
         if let Some((_, frame, started)) = &mut self.preview {
             if *frame != u8::MAX {
                 *frame = frame.saturating_add(1).min(u8::MAX - 1);
@@ -2375,6 +2420,67 @@ mod tests {
             }
         }
         assert!(catalog.capacity() * std::mem::size_of::<(&str, &str, &str)>() < source.len());
+    }
+    #[test]
+    fn call_emoji_raster_sizes_follow_dpi_hover_preview_and_call_state() {
+        let (mut app, _, _) = harness();
+        let ctx = app.ctx.clone();
+        let emoji = StatusEmoji { name: "😀".into(), ..Default::default() };
+        let mut state = signed_in("100");
+        state.call_channel_id = "200".into();
+        state.voice_connected = true;
+        app.paint_scope = dialogs::PaintScope::of(&state);
+        let draw = |app: &mut NotDiscordUi, dpi, pointer: Option<egui::Pos2>, quality, clipped| {
+            let mut input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO, egui::vec2(640., 480.))), ..Default::default() };
+            input.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point = Some(dpi);
+            input.events.push(pointer.map_or(egui::Event::PointerGone, egui::Event::PointerMoved));
+            let mut rect = egui::Rect::NOTHING;
+            let _ = ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    if clipped {
+                        ui.set_clip_rect(ui.clip_rect().intersect(egui::Rect::from_min_size(
+                            egui::Pos2::ZERO, egui::vec2(640., 25.))));
+                        ui.add_space(80.);
+                    }
+                    rect = app.draw_emoji(ui, &emoji, 48., 32, quality).rect;
+                });
+            });
+            rect
+        };
+        let (send, receive) = std::sync::mpsc::sync_channel(8);
+        app.emoji_request = send;
+        for dpi in [1.5, 2.] {
+            let rect = draw(&mut app, dpi, None, EmojiQuality::Ordinary, false);
+            assert_eq!(rect.size(), egui::Vec2::splat(48.));
+            let (_, low) = receive.try_recv().unwrap();
+            assert_eq!(low.1, 64);
+            draw(&mut app, dpi, Some(rect.center()), EmojiQuality::Ordinary, false);
+            assert!(receive.try_recv().is_err(), "Hover waits for the existing request");
+            app.emoji_pending.remove(&low);
+            draw(&mut app, dpi, Some(rect.center()), EmojiQuality::Ordinary, false);
+            let (_, high) = receive.try_recv().unwrap();
+            assert_eq!(high.1, 96);
+            app.emoji_pending.remove(&high);
+            draw(&mut app, dpi, None, EmojiQuality::Preview, false);
+            let (_, preview) = receive.try_recv().unwrap();
+            assert_eq!(preview.1, 96);
+            app.emoji_pending.remove(&preview);
+            draw(&mut app, dpi, None, EmojiQuality::Ordinary, true);
+            assert!(receive.try_recv().is_err(), "Clipped emoji admits no request");
+        }
+        app.prefs.lightweight_call_emojis = false;
+        draw(&mut app, 2., None, EmojiQuality::Ordinary, false);
+        let (_, opt_out) = receive.try_recv().unwrap();
+        assert_eq!(opt_out.1, 96);
+        app.emoji_pending.remove(&opt_out);
+        app.prefs.lightweight_call_emojis = true;
+        state.voice_connected = false;
+        app.paint_scope = dialogs::PaintScope::of(&state);
+        assert!(receive.try_recv().is_err(), "Hangup alone starts no work");
+        draw(&mut app, 2., None, EmojiQuality::Ordinary, false);
+        let (_, after_call) = receive.try_recv().unwrap();
+        assert_eq!(after_call.1, 96);
     }
     #[test]
     fn pending_unicode_emoji_uses_geometry_without_adding_a_fallback_font_glyph() {

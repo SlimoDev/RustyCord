@@ -162,6 +162,14 @@ impl NotDiscordUi {
         state: &AppSnapshot,
         open: &mut bool,
     ) {
+        // Avoid cloning and reinstalling the global style for unchanged controls.
+        let palette = |p: &Preferences| (
+            theme::parse_color(&p.background), theme::parse_color(&p.separator),
+            theme::parse_color(&p.accent_color), p.opacity.to_bits(), p.zoom.to_bits(),
+            p.compact, p.reduce_motion,
+        );
+        type Palette = (Option<Color32>, Option<Color32>, Option<Color32>, u32, u32, bool, bool);
+        let paint_key = egui::Id::new("settings-palette");
         let key = egui::Id::new("settings-opening-zoom");
         let current_zoom = ctx.zoom_factor();
         let opening_zoom =
@@ -183,7 +191,7 @@ impl NotDiscordUi {
             .default_pos(bounds.center() - (initial + egui::vec2(32., 80.)) * 0.5)
             .constrain_to(bounds.shrink(8.)).resizable(true).collapsible(false)
             .show(ctx, |ui| {
-                let pages = ["Interfaz", "Colores", "Multimedia", "Actividad"];
+                let pages = ["Interfaz", "Colores", "Multimedia", "Actividad", "Rendimiento"];
                 let section_id = egui::Id::new("appearance-section");
                 let mut page = ctx.data(|d| {
                     if d.get_temp::<bool>(egui::Id::new("settings-focus-image-limit")).unwrap_or(false) {
@@ -225,6 +233,9 @@ impl NotDiscordUi {
                             "Al cerrar con X o Alt+F4 siguen activos la llamada, el micrófono, la cámara y la pantalla que compartas. Para terminar, elige Salir de NotDiscord.", &mut self.prefs.close_to_tray);
                         theme::toggle_row(ui, &self.theme, "Emojis en color",
                             "Usa los emojis de Windows en nombres y estados.", &mut self.prefs.color_name_emojis);
+                        theme::toggle_row(ui, &self.theme, "Emojis ligeros durante llamadas",
+                            "Prepara los emojis nuevos de las listas y del historial en hasta 64 píxeles. El cursor y las vistas previas conservan la nitidez habitual.",
+                            &mut self.prefs.lightweight_call_emojis);
                         theme::toggle_row(ui, &self.theme, "Etiquetas de servidor",
                             "Muestra la etiqueta junto al nombre cuando hay espacio.", &mut self.prefs.show_server_tags);
                         theme::toggle_row(ui, &self.theme, "Resaltar perfiles",
@@ -271,6 +282,7 @@ impl NotDiscordUi {
                         }
                         ui.separator();
                     }
+                    performance::PAGE => self.draw_performance(ui),
                     _ => {
                         theme::toggle_row(ui,&self.theme,"Notificaciones de Windows",
                             "Respeta No molestar y los chats silenciados. Abrir un aviso no responde la llamada.",&mut self.prefs.windows_notifications);
@@ -300,7 +312,9 @@ impl NotDiscordUi {
                 });
             });
         self.draw_color_editor(ctx, settings_transform(opening_zoom, current_zoom));
-        if theme::parse_color(&self.prefs.background).is_some() {
+        let current = palette(&self.prefs);
+        if current.0.is_some() && ctx.data(|data| data.get_temp::<Palette>(paint_key)) != Some(current) {
+            ctx.data_mut(|data| data.insert_temp(paint_key, current));
             self.theme = Theme::from_preferences(&self.prefs);
             self.theme.apply(ctx, &self.prefs);
         }
@@ -310,7 +324,10 @@ impl NotDiscordUi {
         if close || !*open || !matches!(self.dialog, Some(Dialog::Settings)) {
             self.cancel_color_editor();
             ctx.set_transform_layer(egui::LayerId::new(egui::Order::Foreground, egui::Id::new("color-editor")), egui::emath::TSTransform::IDENTITY);
-            ctx.data_mut(|data| data.remove::<f32>(key));
+            ctx.data_mut(|data| {
+                data.remove::<f32>(key);
+                data.remove::<Palette>(paint_key);
+            });
             ctx.set_transform_layer(layer, egui::emath::TSTransform::IDENTITY);
         }
     }
@@ -382,7 +399,7 @@ mod tests {
             let state = AppSnapshot::welcome();
             app.dialog = Some(Dialog::Settings);
             let bounds = egui::Rect::from_min_size(egui::Pos2::ZERO,egui::vec2(width,height)/zoom);
-            for page in 0usize..4 {
+            for page in 0usize..5 {
                 ctx.data_mut(|d|d.insert_temp(egui::Id::new("appearance-section"), page));
                 let mut frame = None;
                 for _ in 0..6 {

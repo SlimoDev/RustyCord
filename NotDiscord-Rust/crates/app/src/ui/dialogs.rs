@@ -3418,10 +3418,11 @@ fn gif_value_descriptor(value:&Value)->notdiscord_core::parsing::MediaDescriptor
 pub(super) enum GifFavorites{#[default]Unknown,Loading,Ready,Failed,Uncertain}
 pub(super) struct GifFavorite{pub(super) saved:bool,pub(super) remote:Option<String>,local:Option<PickerValue>}
 #[derive(Clone,Default)]
-pub(super) struct PaintScope{owner:String,generation:u64,suspended:bool}
+pub(super) struct PaintScope{owner:String,generation:u64,suspended:bool,pub(super) voice_active:bool}
 impl PaintScope{
     pub(super) fn of(state:&AppSnapshot)->Self{
         Self{owner:state.current_user.as_ref().map_or(String::new(),|person|person.id.clone()),
-            generation:state.notification_generation,suspended:state.connection_phase.suspended()}
+            generation:state.notification_generation,suspended:state.connection_phase.suspended(),
+            voice_active: !state.call_channel_id.is_empty() && (state.voice_connected || state.voice_connecting)}
     }
 }
