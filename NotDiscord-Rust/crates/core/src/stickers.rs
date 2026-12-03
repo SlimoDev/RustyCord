@@ -135,7 +135,7 @@ pub(crate) fn send_body(sticker: &str, nonce: &str) -> Option<Value> {
                 "sticker_ids": [sticker],
                 "nonce": nonce,
                 "enforce_nonce": true,
-                "allowed_mentions": crate::mentions::allowed_mentions("", false),
+                "allowed_mentions": { "parse": [], "replied_user": false },
             })
         },
     )

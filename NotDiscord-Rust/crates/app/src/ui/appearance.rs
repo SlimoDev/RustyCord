@@ -174,7 +174,7 @@ impl NotDiscordUi {
         let bounds = egui::Rect::from_min_max(ctx.content_rect().min * scale, ctx.content_rect().max * scale);
         let available = bounds.size();
         let maximum = (available - egui::vec2(64., 128.)).max(egui::vec2(264., 160.));
-        let initial = egui::vec2(712., 576.).min(maximum);
+        let initial = egui::vec2(712., 616.).min(maximum);
         let mut close = false;
         egui::Window::new(format!("Ajustes  ·  {}", crate::updates::installed_label()))
             .order(egui::Order::Foreground)
@@ -202,7 +202,7 @@ impl NotDiscordUi {
                 let footer = if ui.available_width() < 380. { 104. } else { 60. };
                 // Account for wrapped tabs and the window title in the same logical
                 // coordinate space as the opening zoom.
-                let body_height = (ui.available_height() - footer).clamp(36., 476.);
+                let body_height = (ui.available_height() - footer).clamp(36., 516.);
                 theme::vertical_scroll(ui).id_salt(("appearance-settings-scroll",page))
                     .auto_shrink([false,false]).max_height(body_height).show(ui, |ui| {
                     match page {

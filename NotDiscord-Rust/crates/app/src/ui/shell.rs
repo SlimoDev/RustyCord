@@ -851,17 +851,22 @@ impl NotDiscordUi {
         let Some(tint) = tint else {
             return egui::Shape::rect_filled(rect, 8., surface);
         };
+        // Use the same radius as plain rows. Paired vertices avoid
+        // overlapping translucent edges and need no texture.
+        let radius = rect.size().min_elem().clamp(0., 16.) * 0.5;
         let mut mesh = egui::Mesh::default();
-        for (pos, color) in [
-            (rect.left_top(), surface),
-            (rect.right_top(), tint),
-            (rect.right_bottom(), tint),
-            (rect.left_bottom(), surface),
-        ] {
-            mesh.colored_vertex(pos, color);
+        let arc = [(0., 1.), (0.08, 0.62), (0.29, 0.29), (0.62, 0.08), (1., 0.)];
+        let left = arc.iter().map(|(x, y)| (rect.left() + radius*x, radius*y, surface));
+        let right = arc.iter().rev().map(|(x, y)| (rect.right() - radius*x, radius*y, tint));
+        for (i, (x, inset, color)) in left.chain(right).enumerate() {
+            mesh.colored_vertex(egui::pos2(x, rect.top()+inset), color);
+            mesh.colored_vertex(egui::pos2(x, rect.bottom()-inset), color);
+            if i > 0 {
+                let n = 2 * i as u32;
+                mesh.add_triangle(n-2, n, n+1);
+                mesh.add_triangle(n-2, n+1, n-1);
+            }
         }
-        mesh.add_triangle(0, 1, 2);
-        mesh.add_triangle(0, 2, 3);
         egui::Shape::mesh(mesh)
     }
 
