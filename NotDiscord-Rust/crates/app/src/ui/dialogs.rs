@@ -49,6 +49,7 @@ pub(super) struct GifPickerView {
     reset_scroll: bool,
     focus_search: bool,
     playback: Option<GifPickerPlayback>,
+    anchor: Option<egui::Rect>,
 }
 
 struct GifPickerPlayback {
@@ -127,6 +128,17 @@ fn centered_rect(area: egui::Rect, desired: Vec2) -> egui::Rect {
         available.center(),
         desired.min(available.size().max(Vec2::splat(1.))),
     )
+}
+
+fn gif_popup_rect(area: egui::Rect, anchor: egui::Rect, desired: Vec2) -> Option<egui::Rect> {
+    let bounds = area.shrink(8.);
+    let room_above = anchor.top() - bounds.top() - 8.;
+    if bounds.width() < 520. || room_above < 380. || !bounds.intersects(anchor) {
+        return None;
+    }
+    let size = egui::vec2(desired.x.min(bounds.width()), desired.y.min(room_above));
+    let left = (anchor.right() - size.x).clamp(bounds.left(), bounds.right() - size.x);
+    Some(egui::Rect::from_min_size(egui::pos2(left, anchor.top() - 8. - size.y), size))
 }
 
 /// Reserve the action footer before laying out unbounded text/lists. Both
@@ -253,8 +265,18 @@ pub(super) fn centered_dialog<'a>(
     id: impl std::hash::Hash,
     size: Vec2,
 ) -> DialogWindow<'a> {
-    let rect = centered_rect(ctx.content_rect(), size);
-    let inner = (rect.size() - egui::vec2(32., 68.)).max(Vec2::splat(1.));
+    let size = centered_rect(ctx.content_rect(), size).size();
+    sized_dialog(ctx, title, id, size, None)
+}
+
+fn sized_dialog<'a>(
+    ctx: &egui::Context,
+    title: impl Into<egui::WidgetText>,
+    id: impl std::hash::Hash,
+    size: Vec2,
+    bottom_right: Option<egui::Pos2>,
+) -> DialogWindow<'a> {
+    let inner = (size - egui::vec2(32., 68.)).max(Vec2::splat(1.));
     let mut frame = egui::Frame::window(&ctx.style());
     // The shared content scroll area already owns its right-hand gutter.
     // Avoid another right padding outside that scrollbar.
@@ -264,13 +286,17 @@ pub(super) fn centered_dialog<'a>(
         .order(egui::Order::Foreground)
         .frame(frame)
         .id(id)
-        .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
         .constrain_to(ctx.content_rect().shrink(8.))
         .default_size(inner)
         .max_size(inner)
         .min_size(inner.min(egui::vec2(280., 140.)))
         .collapsible(false)
         .vscroll(false);
+    let window = if let Some(position) = bottom_right {
+        window.pivot(egui::Align2::RIGHT_BOTTOM).fixed_pos(position)
+    } else {
+        window.anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+    };
     DialogWindow { window, scroll: true, scroll_id: id.with("dialog-content-scroll") }
 }
 fn search_popup_rect(screen: egui::Rect, search: egui::Rect) -> egui::Rect {
@@ -647,24 +673,47 @@ mod tests {
         assert!(commands.try_recv().is_err());
     }
     #[test]
+    fn gif_gallery_keeps_columns_inside_narrow_and_expanded_widths() {
+        for width in [1., 86., 278., 450., 720., 1520.] {
+            for compact in [true, false] {
+                let (columns, tile, height) = gif_gallery_grid(width, compact, true);
+                assert!((1..=3).contains(&columns));
+                assert!(tile * columns as f32 + (columns - 1) as f32 * 8. <= width);
+                assert!((68. ..=148.).contains(&height));
+            }
+        }
+        assert_eq!(gif_gallery_grid(450., false, true).0, 2);
+    }
+    #[test]
+    fn gif_popup_anchors_above_the_composer_and_falls_back_on_narrow_screens() {
+        let window = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1200., 800.));
+        let desired = egui::vec2(514., 618.);
+        let button = egui::Rect::from_min_size(egui::pos2(980., 742.), egui::Vec2::splat(32.));
+        let popup = gif_popup_rect(window, button, desired).unwrap();
+        assert!(window.shrink(8.).contains_rect(popup));
+        assert_eq!(popup.right(), button.right());
+        assert_eq!(popup.bottom(), button.top() - 8.);
+        let narrow = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(420., 800.));
+        assert!(gif_popup_rect(narrow, button.translate(egui::vec2(-700., 0.)), desired).is_none());
+    }
+    #[test]
     fn closing_or_switching_the_selector_releases_only_its_animation() {
         let (mut app, _, _) = super::super::tests::harness();
         let state = super::super::tests::signed_in("synthetic-gif-owner");
-        let ctx = app.ctx.clone();
         // Suspended playback reserves the same player without running a decoder or making a request.
         app.pictures.set_visual_suspended(true);
         let outside = "https://media.tenor.com/other.gif";
-        app.pictures.play(&ctx, outside.into());
+        app.pictures.play_gif(outside, resources::GifSurface::Chat);
         app.set_fixture_gif_picker(&state);
         app.close_content_picker();
         assert!(app.pictures.animation_occupied());
-        app.pictures.stop_animation_for(outside);
+        app.pictures.stop_animation_for(outside, resources::GifSurface::Chat);
 
         app.set_fixture_gif_picker(&state);
         let mut picker = app.picker.take().unwrap();
         let item = &picker.gif_view.items[0];
         let source = gif_picker_animation(item).unwrap().to_owned();
-        app.pictures.play(&ctx, source.clone());
+        app.pictures.play_gif(&source, resources::GifSurface::Picker);
         picker.gif_view.playback = Some(GifPickerPlayback { value: item.value.clone(), source });
         assert!(app.pictures.animation_occupied());
         app.apply_gif_picker_action(&mut picker, GifPickerAction::Navigate(GifMode::Recent));
@@ -2327,22 +2376,24 @@ impl NotDiscordUi {
 
     fn stop_gif_picker_playback(&mut self, view: &mut GifPickerView) {
         if let Some(playback) = view.playback.take() {
-            self.pictures.stop_animation_for(&playback.source);
+            self.pictures.stop_animation_for(&playback.source, resources::GifSurface::Picker);
         }
+        self.pictures.stop_picker_hover();
     }
 
     fn toggle_gif_picker_playback(&mut self, view: &mut GifPickerView, next: GifPickerPlayback) {
         let stop = view.playback.as_ref().is_some_and(|playing| {
-            playing.value == next.value && self.pictures.animation_occupied()
-                && self.pictures.animation_error(&playing.source).is_none()
+            playing.value == next.value
+                && self.pictures.animation_active(&playing.source, resources::GifSurface::Picker)
         });
         self.stop_gif_picker_playback(view);
+        self.ctx.request_repaint();
         if stop || !self.prefs.allow_gif_playback || self.pictures.visuals_suspended()
             || self.pictures.animation_occupied()
         {
             return;
         }
-        self.pictures.play(&self.ctx, next.source.clone());
+        self.pictures.play_gif(&next.source, resources::GifSurface::Picker);
         view.playback = Some(next);
     }
 
@@ -2367,6 +2418,12 @@ impl NotDiscordUi {
             self.request_gif_catalog(&mut picker);
         }
         self.picker = Some(picker);
+    }
+
+    pub(super) fn anchor_gif_picker(&mut self, rect: egui::Rect) {
+        if let Some(picker) = self.picker.as_mut().filter(|picker| picker.gif) {
+            picker.gif_view.anchor = Some(rect);
+        }
     }
 
     #[cfg(test)]
@@ -2477,15 +2534,27 @@ impl NotDiscordUi {
         }) {
             self.stop_gif_picker_playback(view);
         }
+        let discord_layout = self.prefs.discord_layout;
+        let hover_preview = self.prefs.gif_hover_preview && self.prefs.animate_visuals()
+            && !scope.suspended && self.viewer.is_none();
+        if !hover_preview { self.pictures.stop_picker_hover(); }
         if open {
-            centered_dialog(ctx, "Insertar GIF", "content-picker", egui::vec2(712., 584.))
+            let size = if discord_layout { egui::vec2(514., 618.) } else { egui::vec2(712., 584.) };
+            let attached = discord_layout.then_some(view.anchor).flatten()
+                .and_then(|anchor| gif_popup_rect(ctx.content_rect(), anchor, size));
+            let window = if let Some(rect) = attached {
+                sized_dialog(ctx, "Insertar GIF", "anchored-gif-picker", rect.size(), Some(rect.right_bottom()))
+            } else {
+                centered_dialog(ctx, "Insertar GIF", "content-picker", size)
+            };
+            window
                 .open(&mut open)
                 .vscroll(false)
-                .resizable(true)
+                .resizable(attached.is_none())
                 .show(ctx, |ui| {
                     ui.spacing_mut().item_spacing = egui::vec2(8., 8.);
                     ui.horizontal(|ui| {
-                        let width = (ui.available_width() - 88.).max(96.);
+                        let width = (ui.available_width() - 88.).max(1.);
                         let response = ui.add(bordered(
                             egui::TextEdit::singleline(&mut picker.query)
                                 .hint_text("Buscar GIF")
@@ -2528,11 +2597,13 @@ impl NotDiscordUi {
                             GifMode::Favorites => (String::from("GIF guardados"), view.items.len()),
                             GifMode::Search => (format!("Resultados para «{}»", view.submitted_query), view.items.len()),
                         };
-                        ui.add(egui::Label::new(RichText::new(label).strong()).truncate());
+                        if !discord_layout || view.mode == GifMode::Search {
+                            ui.add(egui::Label::new(RichText::new(label).strong()).truncate());
+                        }
                         if view.pending {
                             ui.spinner();
                             ui.label(RichText::new("Cargando…").color(self.theme.muted));
-                        } else if count > 0 {
+                        } else if count > 0 && !discord_layout {
                             ui.label(RichText::new(count.to_string()).color(self.theme.muted));
                         }
                         if !matches!(view.mode, GifMode::Favorites | GifMode::Categories)
@@ -2558,12 +2629,12 @@ impl NotDiscordUi {
                         });
                     }
                     if let Some(failure) = view.playback.as_ref()
-                        .and_then(|playback| self.pictures.animation_error(&playback.source))
+                        .and_then(|playback| self.pictures.gif_error(&playback.source, resources::GifSurface::Picker))
                     {
                         ui.add(egui::Label::new(failure).truncate()).on_hover_text(failure);
                     }
                     let footer = if view.has_more { 40. } else { 0. };
-                    let height = (ui.available_height() - footer).clamp(72., 432.);
+                    let height = (ui.available_height() - footer).clamp(1., if discord_layout { 478. } else { 432. });
                     let count = if view.mode == GifMode::Categories { view.categories.len() } else { view.items.len() };
                     if count == 0 {
                         let text = if view.error.is_some() {
@@ -2587,11 +2658,10 @@ impl NotDiscordUi {
                             );
                         });
                     } else {
-                        let width = ui.available_width().max(64.);
-                        let target = if self.prefs.compact { 128. } else { 148. };
-                        let columns = (((width + 8.) / (target + 8.)).floor() as usize).clamp(1, 5);
-                        let tile_width = ((width - (columns.saturating_sub(1) as f32) * 8.) / columns as f32).floor();
-                        let preview_height = if self.prefs.compact { 80. } else { 104. };
+                        let scroll_style = &ui.spacing().scroll;
+                        let gutter = scroll_style.bar_width + scroll_style.bar_inner_margin + scroll_style.bar_outer_margin;
+                        let width = (ui.available_width() - gutter).max(1.);
+                        let (columns, tile_width, preview_height) = gif_gallery_grid(width, self.prefs.compact, discord_layout);
                         let mut scroll = theme::vertical_scroll(ui).id_salt("gif-gallery")
                             .max_height(height).auto_shrink([false, false]);
                         if std::mem::take(&mut view.reset_scroll) {
@@ -2612,7 +2682,7 @@ impl NotDiscordUi {
                                                     if view.mode == GifMode::Categories {
                                                         let category = &view.categories[index];
                                                         let source = crate::pickers::thumbnail(&category.thumbnail_url);
-                                                        let (selected, failed) = self.draw_gif_thumbnail(ui, source, None, &category.name, size, "Explorar categoría");
+                                                        let (selected, failed) = self.draw_gif_thumbnail(ui, source, None, None, &category.name, size, "Explorar categoría");
                                                         ui.horizontal(|ui| {
                                                             self.draw_gif_preview_retry(ui, source, failed);
                                                             ui.add(egui::Label::new(&category.name).truncate());
@@ -2626,16 +2696,19 @@ impl NotDiscordUi {
                                                         let source = gif_thumbnail_source(item);
                                                         let title = if item.name.is_empty() { "GIF" } else { &item.name };
                                                         let playback_source = view.playback.as_ref()
-                                                            .filter(|playing| playing.value == item.value)
+                                                            .filter(|playing| playing.value == item.value && self.viewer.is_none())
                                                             .map(|playing| playing.source.as_str());
-                                                        let (selected, failed) = self.draw_gif_thumbnail(ui, source, playback_source, title, size, "Vista previa no disponible");
+                                                        let playable = gif_picker_animation(item);
+                                                        let hover_source = hover_preview.then_some(playable).flatten();
+                                                        let (selected, failed) = self.draw_gif_thumbnail(ui, source, playback_source, hover_source, title, size, "Vista previa no disponible");
                                                         ui.horizontal(|ui| {
-                                                            if let Some(playable) = gif_picker_animation(item) {
+                                                            if let Some(playable) = playable {
                                                                 let occupied = self.pictures.animation_occupied();
                                                                 let playing = playback_source.is_some_and(|source| {
-                                                                    occupied && self.pictures.animation_error(source).is_none()
+                                                                    self.pictures.animation_active(source, resources::GifSurface::Picker)
                                                                 });
-                                                                let locked = occupied && view.playback.is_none();
+                                                                let locked = occupied && !view.playback.as_ref().is_some_and(|current|
+                                                                    self.pictures.animation_active(&current.source, resources::GifSurface::Picker));
                                                                 let label = if playing { "Detener vista previa" } else { "Reproducir vista previa" };
                                                                 let disabled_reason = if !self.prefs.allow_gif_playback {
                                                                     resources::GIF_PLAYBACK_DISABLED
@@ -2708,18 +2781,25 @@ impl NotDiscordUi {
         ui: &mut egui::Ui,
         source: Option<&str>,
         playback: Option<&str>,
+        hover_source: Option<&str>,
         title: &str,
         size: Vec2,
         unavailable: &str,
     ) -> (bool, bool) {
         let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
         response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), title));
-        if !ui.is_rect_visible(rect) || ui.is_sizing_pass() {
+        if !ui.is_rect_visible(rect) || !rect.intersect(ui.clip_rect()).is_positive() || ui.is_sizing_pass() {
             return (false, false);
         }
         let painter = ui.painter_at(rect);
         painter.rect_filled(rect, 8, if response.hovered() { self.theme.hover } else { self.theme.surface });
-        let texture = playback.and_then(|url| self.pictures.animated(ui.ctx(), url))
+        let hover = hover_source.filter(|_| response.hovered()
+            && ui.input(|input| input.focused) && !self.pictures.animation_occupied());
+        if let Some(url) = hover {
+            self.pictures.play_gif(url, resources::GifSurface::PickerHover);
+        }
+        let texture = playback.and_then(|url| self.pictures.visible_gif(ui.ctx(), url, resources::GifSurface::Picker))
+            .or_else(|| hover.and_then(|url| self.pictures.visible_gif(ui.ctx(), url, resources::GifSurface::PickerHover)))
             .or_else(|| source.and_then(|url| self.pictures.texture_sized(url, GIF_PREVIEW_SIDE)));
         let error = source.and_then(|url| self.pictures.image_error(url, GIF_PREVIEW_SIDE));
         let failed = error.is_some();
@@ -2746,7 +2826,8 @@ impl NotDiscordUi {
             painter.rect_stroke(rect, 8, egui::Stroke::new(2_f32, self.theme.accent), egui::StrokeKind::Inside);
         }
         let clicked = response.clicked();
-        let tip = playback.and_then(|url| self.pictures.animation_error(url))
+        let tip = playback.and_then(|url| self.pictures.gif_error(url, resources::GifSurface::Picker))
+            .or_else(|| hover.and_then(|url| self.pictures.gif_error(url, resources::GifSurface::PickerHover)))
             .or(error).unwrap_or(title);
         response.on_hover_text(tip);
         (clicked, failed)
@@ -3049,14 +3130,24 @@ impl NotDiscordUi {
     fn viewer_content(&mut self, ui: &mut egui::Ui, viewer: &mut Viewer) {
         let ctx = ui.ctx().clone();
         let gif = viewer.local_path.is_none() && self.pictures.is_gif(&viewer.url);
+        let surface = resources::GifSurface::Viewer;
+        let visible = !ui.is_sizing_pass() && ui.available_rect_before_wrap().intersect(ui.clip_rect()).is_positive();
+        let allow_play = gif && self.prefs.allow_gif_playback && visible;
+        if allow_play {
+            self.pictures.promote_animation_to_viewer(&viewer.url);
+        }
+        let active = allow_play && self.pictures.animation_active(&viewer.url, surface);
         let poster = if gif { self.pictures.gif_poster(&viewer.url).map(str::to_owned) } else { None };
         let preview = poster.as_deref().unwrap_or(&viewer.url);
-        let texture = if let Some(path) = &viewer.local_path {
+        let texture = if !visible {
+            None
+        } else if let Some(path) = &viewer.local_path {
             self.pictures.texture_path(path, 1600)
         } else {
-            (gif && self.prefs.allow_gif_playback)
-                .then(|| self.pictures.animated(&ctx, &viewer.url)).flatten()
+            allow_play.then(|| self.pictures.visible_gif(&ctx, &viewer.url, surface)).flatten()
+                .or_else(|| active.then(|| self.pictures.cached_preview(preview, 384)).flatten())
                 .or_else(|| self.pictures.texture_sized(preview, 1600))
+                .or_else(|| gif.then(|| self.pictures.cached_preview(preview, 384)).flatten())
                 .or_else(|| (poster.is_some() && self.pictures.image_error(preview, 1600).is_some())
                     .then(|| self.pictures.texture_sized(&viewer.url, 1600)).flatten())
         };
@@ -3124,19 +3215,15 @@ impl NotDiscordUi {
                 }
             }
             if gif {
-                let playing = self
-                    .pictures
-                    .animation
-                    .as_ref()
-                    .is_some_and(|a| a.url == viewer.url);
+                let playing = self.pictures.animation_playing(&viewer.url, surface);
                 let playback = ui
                     .add_enabled(
-                        self.prefs.allow_gif_playback && !self.pictures.animation_loading(&viewer.url),
+                        self.prefs.allow_gif_playback,
                         egui::Button::new(if playing {
                             "Ⅱ Pausar GIF"
-                        } else if self.pictures.animation_loading(&viewer.url) {
-                            "Cargando GIF…"
-                        } else if self.pictures.animation_error(&viewer.url).is_some() {
+                        } else if active {
+                            "Cancelar carga GIF"
+                        } else if self.pictures.gif_error(&viewer.url, surface).is_some() {
                             "Reintentar GIF"
                         } else {
                             "▶ Reproducir GIF"
@@ -3145,16 +3232,17 @@ impl NotDiscordUi {
                 let playback = if self.prefs.allow_gif_playback { playback }
                     else { playback.on_disabled_hover_text(resources::GIF_PLAYBACK_DISABLED) };
                 if playback.clicked() {
-                    if playing {
-                        self.pictures.stop_animation();
+                    ctx.request_repaint();
+                    if active {
+                        self.pictures.stop_animation_for(&viewer.url, surface);
                     } else {
-                        self.pictures.play(&ctx, viewer.url.clone());
+                        self.pictures.play_gif(&viewer.url, surface);
                     }
                 }
             }
             }
         });
-        if let Some(error)=viewer.local_path.is_none().then(|| self.pictures.animation_error(&viewer.url)).flatten().map(str::to_owned) {
+        if let Some(error)=gif.then(|| self.pictures.gif_error(&viewer.url, surface)).flatten().map(str::to_owned) {
             if self.media_error_link(ui, &error) {
                 ctx.data_mut(|data| data.insert_temp(egui::Id::new("close-viewer-for-image-settings"), true));
             }
@@ -3378,6 +3466,26 @@ fn gif_item_value(item: GifItem) -> PickerValue {
         width: item.width,
         height: item.height,
     }
+}
+
+fn gif_gallery_grid(width: f32, compact: bool, discord_layout: bool) -> (usize, f32, f32) {
+    let target = match (discord_layout, compact) {
+        (true, true) => 156.,
+        (true, false) => 184.,
+        (false, true) => 128.,
+        (false, false) => 148.,
+    };
+    let columns = (((width + 8.) / (target + 8.)).floor() as usize)
+        .clamp(1, if discord_layout { 3 } else { 5 });
+    let tile = ((width - (columns - 1) as f32 * 8.) / columns as f32).floor().max(1.);
+    let height = if discord_layout {
+        (tile * 0.68).clamp(68., if compact { 106. } else { 148. })
+    } else if compact {
+        80.
+    } else {
+        104.
+    };
+    (columns, tile, height)
 }
 
 fn gif_thumbnail_source(value: &PickerValue) -> Option<&str> {

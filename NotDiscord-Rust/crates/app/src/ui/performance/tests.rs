@@ -146,6 +146,11 @@ fn worker_records_this_test_process_and_writes_only_a_requested_summary() {
 fn performance_bench_offline_chat() {
     use notdiscord_core::models::{ChannelAccess, ChatLoad, ChatMessage, ConnectionPhase, Person};
     let (mut app, _, _rx) = crate::ui::tests::harness();
+    if std::env::var("NOTDISCORD_BENCH_DISCORD").as_deref() == Ok("1") {
+        app.prefs.discord_layout = true;
+        app.theme = crate::ui::Theme::from_preferences(&app.prefs);
+        app.theme.apply(&app.ctx, &app.prefs);
+    }
     let mut state = crate::ui::tests::signed_in("100");
     state.selected_channel_id = "200".into();
     state.selected_channel_kind = "dm".into();

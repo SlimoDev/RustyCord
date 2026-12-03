@@ -79,7 +79,9 @@ impl Pictures {
     pub(in crate::ui) fn end_message_preview(&mut self) { self.deleted_previews.scopes.pop(); }
     pub(in crate::ui) fn remember_message_preview(&mut self, ctx: &egui::Context, url: &str, poster: &str, texture: &TextureHandle) {
         self.deleted_previews.remember(url, poster, texture.size(), || {
-            if let Some(animation) = self.animation.as_ref().filter(|animation| animation.texture.id() == texture.id()) {
+            if let Some(animation) = self.animation.as_ref().filter(|animation| {
+                animation.texture.as_ref().is_some_and(|current| current.id() == texture.id())
+            }) {
                 let (w, h, pixels, _) = &animation.frames[animation.index];
                 return ctx.load_texture("frozen-gif-preview",
                     ColorImage::from_rgba_unmultiplied([*w as usize, *h as usize], pixels),

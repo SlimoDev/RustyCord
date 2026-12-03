@@ -38,8 +38,8 @@ pub(super) fn emoji_token(text:&str,state:&AppSnapshot)->Option<StatusEmoji> {
     (capture.get(0)?.as_str()==text).then(||parsed_emoji(&capture,state)).flatten()
 }
 impl NotDiscordUi {
-    /// Inline custom emoji rendering for text surfaces outside message bodies.
-    /// Keeps unknown/ambiguous tokens readable and never opens media or links.
+    /// Inline mentions and emoji for text surfaces outside message bodies.
+    /// Keeps unknown and ambiguous tokens readable.
     pub(super) fn rich_custom_text(
         &mut self,
         ui: &mut egui::Ui,
@@ -81,10 +81,7 @@ impl NotDiscordUi {
                     let emoji = parsed_emoji(&capture, state);
                     if user.is_none() && emoji.is_none() { continue; }
                     if whole.start() > end {
-                        ui.add(
-                            egui::Label::new(RichText::new(&line[end..whole.start()]).size(size))
-                                .wrap(),
-                        );
+                        self.rich_plain_run(ui, &line[end..whole.start()], size, quality);
                     }
                     if let Some(id) = user {
                         if mentions::label(ui, mentions::name(id.as_str(), &[], state), size).clicked() {
@@ -96,13 +93,33 @@ impl NotDiscordUi {
                     end = whole.end();
                 }
                 if end < line.len() {
-                    ui.add(egui::Label::new(RichText::new(&line[end..]).size(size)).wrap());
+                    self.rich_plain_run(ui, &line[end..], size, quality);
                 }
                 if line.is_empty() {
                     ui.add_space(size);
                 }
             });
             line_start += line.len() + 1;
+        }
+    }
+
+    fn rich_plain_run(&mut self, ui: &mut egui::Ui, text: &str, size: f32, quality: EmojiQuality) {
+        use unicode_segmentation::UnicodeSegmentation;
+
+        let mut offset = 0;
+        for (start, grapheme) in text.grapheme_indices(true) {
+            if !is_color_emoji(grapheme) {
+                continue;
+            }
+            if start > offset {
+                ui.add(egui::Label::new(RichText::new(&text[offset..start]).size(size)).wrap());
+            }
+            let emoji = StatusEmoji { name: grapheme.into(), ..Default::default() };
+            self.draw_emoji(ui, &emoji, size * 1.2, 32, quality);
+            offset = start + grapheme.len();
+        }
+        if offset < text.len() {
+            ui.add(egui::Label::new(RichText::new(&text[offset..]).size(size)).wrap());
         }
     }
 }

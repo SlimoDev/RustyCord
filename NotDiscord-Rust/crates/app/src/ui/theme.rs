@@ -163,6 +163,13 @@ pub struct Preferences {
     pub zoom: f32,
     pub chat_size: f32,
     pub compact: bool,
+    pub spacious: bool,
+    pub discord_layout: bool,
+    pub compact_messages: bool,
+    pub message_spacing: Option<u8>,
+    /// 0 follows the saved colors. Presets never overwrite those colors.
+    pub palette_id: u8,
+    pub gif_hover_preview: bool,
     pub close_to_tray: bool,
     pub tray_hint_seen: bool,
     pub save_local_call_metrics: bool,
@@ -194,6 +201,12 @@ impl Default for Preferences {
             zoom: 1.,
             chat_size: 16.,
             compact: false,
+            spacious: false,
+            discord_layout: false,
+            compact_messages: false,
+            message_spacing: None,
+            palette_id: 0,
+            gif_hover_preview: false,
             close_to_tray: false,
             tray_hint_seen: false,
             save_local_call_metrics: false,
@@ -215,6 +228,20 @@ impl Default for Preferences {
     }
 }
 impl Preferences {
+    /// Automatically follow the layout only for the original stock background
+    /// and divider. Preserve custom backdrops and the accent in either style.
+    pub(super) fn colors(&self) -> (&str, &str) {
+        match self.palette_id {
+            1 => ("#313338", "#45474D"),
+            2 => ("#202024", "#36363B"),
+            3 => ("#0A0A0C", "#313135"),
+            4 => ("#FFFFFF", "#D3D6DD"),
+            _ if self.discord_layout && self.background.eq_ignore_ascii_case("#232733")
+                && self.separator.eq_ignore_ascii_case("#393F50") => ("#202024", "#36363B"),
+            _ => (&self.background, &self.separator),
+        }
+    }
+
     pub(super) fn animate_visuals(&self) -> bool {
         self.allow_gif_playback && !self.reduce_motion
     }
@@ -245,6 +272,9 @@ impl Preferences {
         preferences
     }
     fn normalize(&mut self) {
+        self.spacious &= !self.compact;
+        self.message_spacing = self.message_spacing.filter(|n| [0, 4, 8, 16, 24].contains(n));
+        if self.palette_id > 4 { self.palette_id = 0; }
         self.image_download_limit_mib = self.image_download_limit_mib.clamp(1, super::media_limit::MAX_MIB);
         self.blur = if self.blur.is_finite() {
             self.blur.clamp(0., 100.)
@@ -442,7 +472,8 @@ fn readable(c: Color32, surfaces: &[Color32], min: f64, toward: Color32) -> Colo
 }
 impl Theme {
     pub fn from_preferences(p: &Preferences) -> Self {
-        let base = parse_color(&p.background).unwrap_or(Color32::from_rgb(35, 39, 51));
+        let (background, divider) = p.colors();
+        let base = parse_color(background).unwrap_or(Color32::from_rgb(35, 39, 51));
         let light = luminance(base) > 0.35;
         let toward = if light {
             Color32::BLACK
@@ -467,6 +498,17 @@ impl Theme {
             mix(base, Color32::BLACK, if light { 0.12 } else { 0.48 }),
             mix(base, Color32::BLACK, if light { 0.02 } else { 0.09 }),
         ];
+        if p.discord_layout {
+            // Keep selection neutral. Reserve the accent for primary actions,
+            // mentions and keyboard focus. Contrast adjustment follows below.
+            all[2] = mix(base, Color32::BLACK, if light { 0.09 } else { 0.44 });
+            all[3] = mix(base, toward, 0.070);
+            all[4] = mix(base, toward, 0.085);
+            all[5] = mix(base, toward, 0.123);
+            all[7] = mix(base, near, 0.29);
+            all[8] = all[2];
+            all[9] = base;
+        }
         for surface in &mut all {
             let a = luminance(*surface);
             let b = luminance(toward);
@@ -485,7 +527,7 @@ impl Theme {
             selected: surface_alpha(all[5], p.opacity),
             input: surface_alpha(all[7], p.opacity),
             line: readable(
-                parse_color(&p.separator).unwrap_or(all[1]),
+                parse_color(divider).unwrap_or(all[1]),
                 &all[..2],
                 1.35,
                 toward,
@@ -503,6 +545,8 @@ impl Theme {
             muted: readable(
                 if light {
                     Color32::from_rgb(80, 83, 91)
+                } else if p.discord_layout {
+                    Color32::from_rgb(176, 178, 187)
                 } else {
                     Color32::from_rgb(190, 199, 219)
                 },
@@ -525,7 +569,7 @@ impl Theme {
             egui::Visuals::dark()
         };
         style.visuals.panel_fill = self.base;
-        style.visuals.window_fill = self.base;
+        style.visuals.window_fill = if p.discord_layout { self.base.to_opaque() } else { self.base };
         style.visuals.extreme_bg_color = self.input;
         style.visuals.faint_bg_color = self.surface;
         style.visuals.override_text_color = Some(self.ink);
@@ -543,13 +587,12 @@ impl Theme {
         style.visuals.widgets.inactive.bg_stroke = egui::Stroke::NONE;
         style.visuals.widgets.hovered.bg_stroke = egui::Stroke::NONE;
         style.visuals.widgets.active.bg_stroke = egui::Stroke::new(1.5_f32, self.accent);
-        style.visuals.window_corner_radius = egui::CornerRadius::same(16);
         style.visuals.menu_corner_radius = egui::CornerRadius::same(10);
         for widget in [
             &mut style.visuals.widgets.inactive, &mut style.visuals.widgets.hovered,
             &mut style.visuals.widgets.active, &mut style.visuals.widgets.open,
         ] {
-            widget.corner_radius = egui::CornerRadius::same(8);
+            widget.corner_radius = egui::CornerRadius::same(if p.discord_layout { 10 } else { 8 });
             widget.expansion = 0.;
         }
         style.visuals.widgets.open.bg_stroke = egui::Stroke::NONE;
@@ -565,6 +608,7 @@ impl Theme {
         style.animation_time = if p.reduce_motion { 0. } else { egui::Style::default().animation_time };
         style.spacing.item_spacing = egui::vec2(8., 4.);
         style.spacing.button_padding = egui::vec2(8., if p.compact { 6. } else { 8. });
+        style.visuals.window_corner_radius = egui::CornerRadius::same(if p.discord_layout { 12 } else { 16 });
         style.spacing.window_margin = egui::Margin::same(16);
         style.spacing.menu_margin = egui::Margin::same(8);
         style.spacing.interact_size.y = 24.;
@@ -574,17 +618,20 @@ impl Theme {
         // changes either the track width or the handle width. Equal floating
         // widths also preserve that contract in a locally floated ScrollArea.
         style.spacing.scroll = egui::style::ScrollStyle {
+            // egui honors handle opacity only with floating bars. Reserve
+            // the full gutter anyway so hover cannot move the messages.
+            floating: p.discord_layout,
             bar_width: 8.,
             floating_width: 8.,
-            floating_allocated_width: 8.,
+            floating_allocated_width: if p.discord_layout { 14. } else { 8. },
             bar_inner_margin: 3.,
             bar_outer_margin: 3.,
             foreground_color: true,
             dormant_background_opacity: 1.,
             active_background_opacity: 1.,
             interact_background_opacity: 1.,
-            dormant_handle_opacity: 1.,
-            active_handle_opacity: 1.,
+            dormant_handle_opacity: if p.discord_layout { 0.32 } else { 1. },
+            active_handle_opacity: if p.discord_layout { 0.57 } else { 1. },
             interact_handle_opacity: 1.,
             ..egui::style::ScrollStyle::solid()
         };
@@ -602,6 +649,31 @@ impl Theme {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn style_migration_and_round_trip_keep_original_palette_and_layout_choices() {
+        let mut p: Preferences = serde_json::from_str(r##"{"Background":"#300B48","Compact":true}"##).unwrap();
+        assert!(p.compact && !p.discord_layout && !p.gif_hover_preview);
+        assert_eq!(p.message_spacing, None);
+        p.discord_layout = true;
+        assert_eq!(p.colors().0, "#300B48");
+        p.palette_id = 2;
+        p.message_spacing = Some(0);
+        p.compact_messages = true;
+        p.gif_hover_preview = true;
+        let dir = std::env::temp_dir().join(format!("nd-style-{}",uuid::Uuid::new_v4()));
+        p.save(&dir).unwrap();
+        let mut restored = Preferences::load(&dir);
+        assert!(restored.discord_layout && restored.compact_messages && restored.gif_hover_preview);
+        assert_eq!(restored.message_spacing, Some(0));
+        assert_eq!(restored.colors().0, "#202024");
+        restored.palette_id = 200;
+        restored.spacious = true;
+        restored.message_spacing = Some(253);
+        restored.normalize();
+        assert!(!restored.spacious && restored.message_spacing.is_none());
+        assert_eq!(restored.colors().0, "#300B48");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
     #[test]
     fn lightweight_call_emojis_defaults_on_and_persists_opt_out() {
         let old: Preferences = serde_json::from_value(serde_json::json!({"Compact":true})).unwrap();

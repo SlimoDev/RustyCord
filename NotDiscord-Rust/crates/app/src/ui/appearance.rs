@@ -1,5 +1,7 @@
 use super::*;
 
+mod display;
+
 fn settings_transform(open_zoom: f32, current_zoom: f32) -> egui::emath::TSTransform {
     let scale = if open_zoom.is_finite() && current_zoom.is_finite() && current_zoom > 0. {
         open_zoom / current_zoom
@@ -166,9 +168,9 @@ impl NotDiscordUi {
         let palette = |p: &Preferences| (
             theme::parse_color(&p.background), theme::parse_color(&p.separator),
             theme::parse_color(&p.accent_color), p.opacity.to_bits(), p.zoom.to_bits(),
-            p.compact, p.reduce_motion,
+            p.compact, p.reduce_motion, p.discord_layout, p.palette_id,
         );
-        type Palette = (Option<Color32>, Option<Color32>, Option<Color32>, u32, u32, bool, bool);
+        type Palette = (Option<Color32>, Option<Color32>, Option<Color32>, u32, u32, bool, bool, bool, u8);
         let paint_key = egui::Id::new("settings-palette");
         let key = egui::Id::new("settings-opening-zoom");
         let current_zoom = ctx.zoom_factor();
@@ -200,34 +202,49 @@ impl NotDiscordUi {
                         d.get_temp::<usize>(section_id).unwrap_or(0).min(pages.len()-1)
                     }
                 });
-                ui.horizontal_wrapped(|ui| {
+                let sidebar = self.prefs.discord_layout && ui.available_width() >= 630. && ui.available_height() >= 340.;
+                if !sidebar { ui.horizontal_wrapped(|ui| {
                     for (i, title) in pages.into_iter().enumerate() {
                         if theme::tab(ui, &self.theme, title, page == i).clicked() { page = i; }
                     }
-                });
+                }); }
+                let area_height = (ui.available_height() - 68.).clamp(36., 548.);
+                ui.horizontal_top(|ui| {
+                if sidebar {
+                    egui::Frame::new().fill(self.theme.panel.to_opaque()).inner_margin(10).corner_radius(10).show(ui, |ui| {
+                        ui.vertical(|ui| {
+                            ui.set_width(138.);
+                            ui.set_min_height((area_height - 20.).max(0.));
+                            ui.label(theme::author_text("APLICACIÓN", 12.).color(self.theme.muted));
+                            ui.add_space(8.);
+                            for (i, name) in pages.into_iter().enumerate() {
+                                let (rect, response) = ui.allocate_exact_size(egui::vec2(138., 34.), egui::Sense::click());
+                                response.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, true, page == i, name));
+                                if response.clicked() { page = i; }
+                                if page == i || response.hovered() || response.has_focus() {
+                                    ui.painter().rect_filled(rect, 6, if page == i { self.theme.selected } else { self.theme.hover });
+                                }
+                                ui.painter().text(rect.left_center() + egui::vec2(10., 0.), egui::Align2::LEFT_CENTER,
+                                    name, egui::FontId::proportional(15.), if page == i { self.theme.ink } else { self.theme.muted });
+                            }
+                        });
+                    });
+                    ui.add_space(8.);
+                }
+                ui.vertical(|ui| {
+                ui.set_width(ui.available_width());
                 ctx.data_mut(|d| d.insert_temp(section_id, page));
                 ui.add_space(8.);
                 let footer = if ui.available_width() < 380. { 104. } else { 60. };
                 // Account for wrapped tabs and the window title in the same logical
                 // coordinate space as the opening zoom.
-                let body_height = (ui.available_height() - footer).clamp(36., 516.);
+                let body_height = (area_height + 60. - footer).clamp(36., if sidebar { 540. } else { 516. });
                 theme::vertical_scroll(ui).id_salt(("appearance-settings-scroll",page))
                     .auto_shrink([false,false]).max_height(body_height).show(ui, |ui| {
                     match page {
                     0 => {
-                        ui.horizontal_wrapped(|ui| {
-                            ui.label(theme::author_text("Densidad", 14.));
-                            for (compact,label) in [(false,"Cómoda"),(true,"Compacta")] {
-                                if theme::tab(ui,&self.theme,label,self.prefs.compact==compact).clicked() {
-                                    self.prefs.compact = compact;
-                                }
-                            }
-                        });
-                        let zoom_control = ui.add(egui::Slider::new(&mut self.prefs.zoom, 0.8..=1.5).step_by(0.05).text("Escala de interfaz"));
-                        #[cfg(test)]
-                        ctx.data_mut(|data| data.insert_temp(egui::Id::new("settings-test-slider"), zoom_control.rect));
-                        let _ = zoom_control;
-                        ui.add(egui::Slider::new(&mut self.prefs.chat_size, 14.0..=22.0).step_by(1.).text("Texto de mensajes"));
+                        self.display_options(ui);
+
                         ui.add_space(4.);
                         theme::toggle_row(ui, &self.theme, "Cerrar a la bandeja de Windows",
                             "Al cerrar con X o Alt+F4 siguen activos la llamada, el micrófono, la cámara y la pantalla que compartas. Para terminar, elige Salir de NotDiscord.", &mut self.prefs.close_to_tray);
@@ -247,11 +264,14 @@ impl NotDiscordUi {
                     }
                     1 => {
                         ui.label(RichText::new("Vista previa de colores").strong());
-                        ui.label("Cancelar recupera el tema anterior.");
-                        for field in [ColorField::Background, ColorField::Separator, ColorField::Accent] { self.color_row(ui, field); }
+                        self.palette_choices(ui);
+                        ui.label("Propio conserva tus colores. Cancelar recupera el tema anterior.");
+                        for field in [ColorField::Background, ColorField::Separator, ColorField::Accent] {
+                            ui.add_enabled_ui(self.prefs.palette_id == 0 || field == ColorField::Accent, |ui| self.color_row(ui, field));
+                        }
                         ui.horizontal_wrapped(|ui| {
                             for (name, bg, line, accent) in [("NotDiscord", "#232733", "#393F50", "#5865F2"), ("Discord", "#313338", "#45474D", "#5865F2"), ("Noche azul", "#13263A", "#36516A", "#54BDFF"), ("Bosque", "#142B25", "#386652", "#60D49A"), ("Claro", "#F1F3F6", "#ABB4C1", "#4055CB")] {
-                                if ui.button(name).clicked() { self.prefs.background = bg.into(); self.prefs.separator = line.into(); self.prefs.accent_color = accent.into(); }
+                                if ui.button(name).clicked() { self.prefs.palette_id = 0; self.prefs.background = bg.into(); self.prefs.separator = line.into(); self.prefs.accent_color = accent.into(); }
                             }
                         });
                         ui.add(egui::Slider::new(&mut self.prefs.opacity, 0.2..=1.).step_by(0.01).text("Opacidad de fondos"));
@@ -270,6 +290,8 @@ impl NotDiscordUi {
                         ui.separator();
                         theme::toggle_row(ui, &self.theme, "Permitir animaciones GIF y emojis personalizados",
                             "Un solo GIF se reproduce a la vez. Los emojis animados se activan al pasar el cursor.", &mut self.prefs.allow_gif_playback);
+                        theme::toggle_row(ui, &self.theme, "Previsualizar GIF al pasar el cursor",
+                            "Anima la tarjeta del selector mientras la señalas. Requiere permitir animaciones y desactivar Reducir movimiento.", &mut self.prefs.gif_hover_preview);
                         let limit_setting = ui.group(|ui| {
                             ui.label("Descarga de imágenes y GIFs");
                             ui.add(egui::Slider::new(&mut self.prefs.image_download_limit_mib, 1..=super::media_limit::MAX_MIB).suffix(" MiB").text("Límite por archivo"));
@@ -298,6 +320,8 @@ impl NotDiscordUi {
                         if ui.button("Quitar actividad personalizada").clicked() { self.simple("custom-activity"); }
                     }
                     }
+                });
+                });
                 });
                 ui.separator();
                 ui.horizontal_wrapped(|ui| {
@@ -391,10 +415,13 @@ mod tests {
     }
     #[test]
     fn settings_footer_remains_visible_at_minimum_size_and_high_zoom() {
-        for (width,height,zoom) in [(1280.,800.,1.), (760.,650.,1.), (760.,650.,1.25), (760.,650.,1.5)] {
+        let sizes = [(1280.,800.,1.), (760.,650.,1.), (760.,650.,1.25), (760.,650.,1.5)];
+        for (desktop, (width,height,zoom)) in [false, true].into_iter().flat_map(|d| sizes.map(|s| (d,s))) {
             let (mut app,_,_commands) = super::super::tests::harness();
             let ctx = app.ctx.clone();
             app.prefs.zoom = zoom;
+            app.prefs.discord_layout = desktop;
+            app.theme = Theme::from_preferences(&app.prefs);
             app.theme.apply(&ctx,&app.prefs);
             let state = AppSnapshot::welcome();
             app.dialog = Some(Dialog::Settings);

@@ -50,6 +50,38 @@ mod p2_emoji_cold;
 type Pixels = (u32, u32, Vec<u8>);
 type PictureResult = Result<Pixels, String>;
 type AnimationFrames = Vec<(u32, u32, Vec<u8>, Duration)>;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum GifSurface {
+    Chat,
+    Picker,
+    PickerHover,
+    Viewer,
+}
+
+impl GifSurface {
+    fn frame_size(self, width: u32, height: u32, count: usize) -> (u32, u32) {
+        let (max_width, max_height, budget) = match self {
+            Self::Chat => (360., 220., BUDGET),
+            Self::Picker => (192., 192., BUDGET),
+            Self::PickerHover => (192., 192., BUDGET / 4),
+            Self::Viewer => (f64::INFINITY, f64::INFINITY, BUDGET),
+        };
+        let (width, height) = (f64::from(width), f64::from(height));
+        let scale = (budget as f64 / (4. * width * height * count as f64))
+            .sqrt()
+            .min(1.)
+            .min(max_width / width)
+            .min(max_height / height);
+        (((width * scale) as u32).max(1), ((height * scale) as u32).max(1))
+    }
+}
+
+struct GifIntent {
+    url: String,
+    surface: GifSurface,
+    start_after: Instant,
+}
 /// The validated source canvas is independent of the bounded playback bitmap.
 /// Keeping it outside each frame adds no per-frame image allocation.
 #[derive(Debug, Default)]
@@ -137,7 +169,7 @@ struct EmojiSection {
 pub struct Pictures {
     download_limit: Arc<AtomicU64>,
     visual_suspended: Arc<AtomicBool>,
-    suspended_animation: Option<String>,
+    animation_intent: Option<GifIntent>,
     custom_animations: custom_animation::Cache,
     message_animation: Option<bool>,
     emoji_sections: Vec<EmojiSection>,
@@ -154,8 +186,8 @@ pub struct Pictures {
     image_generation: Arc<AtomicU64>,
     clock: u64,
     used: usize,
-    pub animation: Option<Animation>,
-    animation_request: mpsc::SyncSender<(u64, String)>,
+    animation: Option<Animation>,
+    animation_request: mpsc::SyncSender<(u64, String, GifSurface)>,
     animation_ready: mpsc::Receiver<(u64, String, Result<DecodedAnimation, String>)>,
     animation_pending: Option<(u64, String)>,
     animation_failed: Option<(String, String)>,
@@ -218,11 +250,12 @@ fn avatar_color(id: &str) -> egui::Color32 {
     let (r, g, b) = colors[hash as usize % colors.len()];
     egui::Color32::from_rgb(r, g, b)
 }
-pub struct Animation {
-    pub url: String,
-    pub canvas: (u32, u32),
+struct Animation {
+    url: String,
+    canvas: (u32, u32),
     frames: AnimationFrames,
-    texture: TextureHandle,
+    texture: Option<TextureHandle>,
+    timeline: animation_clock::Timeline,
     index: usize,
     next: Instant,
     started: Instant,
@@ -810,20 +843,20 @@ impl Pictures {
                 }
             });
         }
-        let (animation_request, rx) = mpsc::sync_channel::<(u64, String)>(1);
+        let (animation_request, rx) = mpsc::sync_channel::<(u64, String, GifSurface)>(1);
         let (done, animation_ready) = mpsc::sync_channel(1);
         let wake = ctx.clone();
         let animation_generation = Arc::new(AtomicU64::new(0));
         let epoch = animation_generation.clone();
         let animation_limit = download_limit.clone();
         std::thread::spawn(move || {
-            while let Ok((generation, url)) = rx.recv() {
+            while let Ok((generation, url, surface)) = rx.recv() {
                 if epoch.load(Ordering::Acquire) != generation {
                     continue;
                 }
                 let frames = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| download_bytes_cancellable(&url, animation_limit.load(Ordering::Acquire), || epoch.load(Ordering::Acquire) != generation)
                     .and_then(|bytes| {
-                        decode_animation_checked(&bytes, || {
+                        decode_animation_for(&bytes, surface, || {
                             epoch.load(Ordering::Acquire) != generation
                         })
                     }).and_then(|animation| {
@@ -862,7 +895,7 @@ impl Pictures {
         Self {
             download_limit,
             visual_suspended: Arc::new(AtomicBool::new(false)),
-            suspended_animation: None,
+            animation_intent: None,
             custom_animations: custom_animation::Cache::default(),
             message_animation: None,
             emoji_sections: Vec::new(),
@@ -946,7 +979,9 @@ impl Pictures {
             }
         }
         while let Ok((generation, url, decoded)) = self.animation_ready.try_recv() {
-            if self.animation_pending.as_ref() != Some(&(generation, url.clone())) {
+            if !self.animation_pending.as_ref().is_some_and(|(epoch, pending)| {
+                *epoch == generation && pending == &url
+            }) {
                 continue;
             }
             self.animation_pending = None;
@@ -959,19 +994,16 @@ impl Pictures {
             };
             let canvas = decoded.canvas;
             let frames = decoded.frames;
-            if let Some((w, h, pixels, _)) = frames.first() {
-                let texture = ctx.load_texture(
-                    "gif-playback",
-                    ColorImage::from_rgba_unmultiplied([*w as usize, *h as usize], pixels),
-                    TextureOptions::LINEAR,
-                );
+            if !frames.is_empty() {
+                let timeline = animation_clock::Timeline::new(frames.iter().map(|frame| frame.3));
                 if url.len() <= 4096 { self.geometry_entry(&url).canvas = Some(canvas); }
                 let next = Instant::now();
                 self.animation = Some(Animation {
                     url,
                     canvas,
                     frames,
-                    texture,
+                    texture: None,
+                    timeline,
                     index: 0,
                     next,
                     started: next,
@@ -1280,6 +1312,9 @@ impl Pictures {
         }
         None
     }
+    pub(super) fn cached_preview(&mut self, url: &str, width: u32) -> Option<TextureHandle> {
+        self.cached_texture(&image_key(url, width))
+    }
     pub fn image_error(&self, url: &str, width: u32) -> Option<&str> {
         if !allowed(url) && !notdiscord_core::parsing::gif_page(url) {
             return Some("Origen de imagen no permitido o no disponible.");
@@ -1378,30 +1413,39 @@ impl Pictures {
         self.animation = None;
         self.animation_pending = None;
         self.animation_failed = None;
-        self.suspended_animation = None;
+        self.animation_intent = None;
+        while self.animation_ready.try_recv().is_ok() {}
     }
-    pub(super) fn stop_animation_for(&mut self, url: &str) {
-        if self.animation.as_ref().is_some_and(|playing| playing.url == url)
-            || self.animation_loading(url) || self.suspended_animation.as_deref() == Some(url)
-        {
+    pub(super) fn stop_animation_for(&mut self, url: &str, surface: GifSurface) {
+        if self.animation_matches(url, surface) {
             self.stop_animation();
-        } else if self.animation_error(url).is_some() {
-            self.animation_failed = None;
         }
     }
+    pub(super) fn stop_picker_hover(&mut self) {
+        if self.animation_intent.as_ref().is_some_and(|intent| intent.surface == GifSurface::PickerHover) {
+            self.stop_animation();
+        }
+    }
+    fn animation_matches(&self, url: &str, surface: GifSurface) -> bool {
+        self.animation_intent.as_ref().is_some_and(|intent| {
+            intent.url == url && intent.surface == surface
+        })
+    }
     pub(super) fn animation_occupied(&self) -> bool {
-        self.animation.is_some() || self.animation_pending.is_some() || self.suspended_animation.is_some()
+        self.animation_intent.as_ref().is_some_and(|intent| {
+            intent.surface != GifSurface::PickerHover && self.animation_error(&intent.url).is_none()
+        })
     }
     pub(super) fn visual_suspension(&self) -> Arc<AtomicBool> { self.visual_suspended.clone() }
     pub(super) fn visuals_suspended(&self) -> bool { self.visual_suspended.load(Ordering::Acquire) }
     pub(super) fn set_visual_suspended(&mut self, suspended: bool) {
         if self.visual_suspended.swap(suspended, Ordering::AcqRel) == suspended { return; }
         if suspended {
-            let resume = self.animation.as_ref().map(|animation| animation.url.clone())
-                .or_else(|| self.animation_pending.as_ref().map(|(_, url)| url.clone()))
-                .or_else(|| self.suspended_animation.clone());
+            let resume = self.animation_intent.take().filter(|intent| {
+                intent.surface != GifSurface::PickerHover && self.animation_error(&intent.url).is_none()
+            });
             self.stop();
-            self.suspended_animation = resume;
+            self.animation_intent = resume;
             self.custom_animations.clear();
         }
     }
@@ -1437,29 +1481,31 @@ impl Pictures {
         let cache = AvatarCache::open(base, account).ok().map(Arc::new);
         *self.avatar_cache.lock().unwrap_or_else(|e| e.into_inner()) = cache;
     }
-    pub fn play(&mut self, _ctx: &egui::Context, url: String) {
-        if self.animation_loading(&url) { return; }
-        gif_source::retry(&url);
-        self.stop_animation();
-        if self.visuals_suspended() { self.suspended_animation = Some(url); return; }
-        let generation = self.animation_generation.load(Ordering::Acquire);
-        if self
-            .animation_request
-            .try_send((generation, url.clone()))
-            .is_ok()
-        {
-            self.animation_pending = Some((generation, url));
+    pub(super) fn play_gif(&mut self, url: &str, surface: GifSurface) {
+        if self.animation_matches(url, surface)
+            && (surface == GifSurface::PickerHover || self.animation_error(url).is_none())
+        { return; }
+        let start_after = if surface == GifSurface::PickerHover {
+            if self.animation_occupied() { return; }
+            Instant::now() + Duration::from_millis(250)
         } else {
-            self.animation_failed = Some((
-                url,
-                "Otra animación se está cancelando. Vuelve a pulsar Reproducir.".into(),
-            ));
+            gif_source::retry(url);
+            Instant::now()
+        };
+        self.stop_animation();
+        self.animation_seen = true;
+        self.animation_intent = Some(GifIntent { url: url.into(), surface, start_after });
+    }
+    pub(super) fn promote_animation_to_viewer(&mut self, url: &str) {
+        if self.animation_active(url, GifSurface::Chat) {
+            self.play_gif(url, GifSurface::Viewer);
         }
     }
-    pub fn animation_loading(&self, url: &str) -> bool {
-        self.animation_pending
-            .as_ref()
-            .is_some_and(|(_, pending)| pending == url)
+    pub(super) fn animation_active(&self, url: &str, surface: GifSurface) -> bool {
+        self.animation_matches(url, surface) && self.animation_error(url).is_none()
+    }
+    pub(super) fn animation_playing(&self, url: &str, surface: GifSurface) -> bool {
+        self.animation_active(url, surface) && self.animation.is_some()
     }
     pub fn animation_error(&self, url: &str) -> Option<&str> {
         self.animation_failed
@@ -1467,37 +1513,52 @@ impl Pictures {
             .filter(|(failed, _)| failed == url)
             .map(|(_, error)| error.as_str())
     }
-    pub fn animated(&mut self, ctx: &egui::Context, url: &str) -> Option<TextureHandle> {
-        if self.visuals_suspended() { return None; }
-        // Only resume a user-selected GIF when its surface is visible again.
-        // A removed message or closed viewer must not restart a hidden decode.
-        if self.suspended_animation.as_deref() == Some(url) {
+    pub(super) fn gif_error(&self, url: &str, surface: GifSurface) -> Option<&str> {
+        self.animation_matches(url, surface).then(|| self.animation_error(url)).flatten()
+    }
+    pub(super) fn visible_gif(&mut self, ctx: &egui::Context, url: &str, surface: GifSurface) -> Option<TextureHandle> {
+        if self.visuals_suspended() || !self.animation_matches(url, surface) { return None; }
+        self.animation_seen = true;
+        if self.animation_pending.is_none() && self.animation.is_none() && self.animation_error(url).is_none() {
+            let wait = self.animation_intent.as_ref()?.start_after.saturating_duration_since(Instant::now());
+            if !wait.is_zero() {
+                ctx.request_repaint_after(wait);
+                return None;
+            }
             let generation = self.animation_generation.load(Ordering::Acquire);
-            match self.animation_request.try_send((generation, url.to_owned())) {
+            match self.animation_request.try_send((generation, url.to_owned(), surface)) {
                 Ok(()) => {
-                    self.suspended_animation = None;
                     self.animation_pending = Some((generation, url.to_owned()));
                 }
-                Err(mpsc::TrySendError::Full(_)) => ctx.request_repaint_after(Duration::from_millis(100)),
+                Err(mpsc::TrySendError::Full(_)) => ctx.request_repaint_after(Duration::from_millis(50)),
                 Err(mpsc::TrySendError::Disconnected(_)) => {
-                    self.suspended_animation = None;
-                    self.animation_failed = Some((url.to_owned(), "No se pudo reanudar el GIF.".into()));
+                    self.animation_failed = Some((url.to_owned(), "No se pudo iniciar la reproducción del GIF.".into()));
                 }
             }
         }
+        self.animated(ctx, url)
+    }
+    fn animated(&mut self, ctx: &egui::Context, url: &str) -> Option<TextureHandle> {
         let a = self.animation.as_mut()?;
         if a.url != url {
             return None;
         }
         self.animation_seen = true;
-        let now=Instant::now();
-        if now >= a.next {
-            let (index, remaining) = animation_clock::source_frame(
-                a.frames.iter().map(|(_, _, _, delay)| *delay), now.saturating_duration_since(a.started),
-            );
+        let now = Instant::now();
+        if a.texture.is_none() {
+            let (w, h, pixels, _) = &a.frames[0];
+            a.texture = Some(ctx.load_texture(
+                "gif-playback",
+                ColorImage::from_rgba_unmultiplied([*w as usize, *h as usize], pixels),
+                TextureOptions::LINEAR,
+            ));
+            a.started = now;
+            a.next = now + a.frames[0].3.max(Duration::from_nanos(1_000_000_000 / 30));
+        } else if now >= a.next {
+            let (index, remaining) = a.timeline.frame_at(now.saturating_duration_since(a.started));
             if a.index != index {
                 let (w, h, pixels, _) = &a.frames[index];
-                a.texture.set_partial(
+                a.texture.as_mut()?.set_partial(
                     [0, 0], ColorImage::from_rgba_unmultiplied([*w as usize, *h as usize], pixels),
                     TextureOptions::LINEAR,
                 );
@@ -1506,7 +1567,7 @@ impl Pictures {
             a.next=now+remaining.max(Duration::from_nanos(1_000_000_000/30));
         }
         ctx.request_repaint_after(a.next.saturating_duration_since(Instant::now()));
-        Some(a.texture.clone())
+        a.texture.clone()
     }
     pub fn animated_emoji(&mut self, ctx: &egui::Context, url: &str) -> Option<TextureHandle> {
         if self.visuals_suspended() { return None; }
@@ -1555,7 +1616,11 @@ impl Pictures {
     pub fn finish_frame(&mut self, minimized: bool) {
         self.set_visual_suspended(minimized);
         self.custom_animations.finish_frame(minimized);
-        if !minimized && self.animation.is_some() && !self.animation_seen {
+        let release_invisible = self.animation_failed.is_none()
+            || self.animation_intent.as_ref().is_some_and(|intent| intent.surface == GifSurface::PickerHover);
+        if !minimized && !self.animation_seen && release_invisible
+            && (self.animation_intent.is_some() || self.animation.is_some())
+        {
             self.stop_animation();
         }
     }
@@ -1564,11 +1629,19 @@ impl Pictures {
 fn decode_animation_bytes(bytes: &[u8], cancelled: impl Fn() -> bool) -> DecodedAnimation {
     decode_animation_checked(bytes, cancelled).unwrap_or_default()
 }
+#[cfg(test)]
 fn decode_animation_checked(
     bytes: &[u8],
     cancelled: impl Fn() -> bool,
 ) -> Result<DecodedAnimation, String> {
-    if bytes.starts_with(b"RIFF"){return webp_animation::decode(bytes,cancelled);}
+    decode_animation_for(bytes, GifSurface::Chat, cancelled)
+}
+fn decode_animation_for(
+    bytes: &[u8],
+    surface: GifSurface,
+    cancelled: impl Fn() -> bool,
+) -> Result<DecodedAnimation, String> {
+    if bytes.starts_with(b"RIFF"){return webp_animation::decode(bytes,surface,cancelled);}
     let Ok(mut scan) = gif::DecodeOptions::new().read_info(Cursor::new(bytes)) else {
         return Err("Decodificación GIF: cabecera no válida o archivo incompatible.".into());
     };
@@ -1604,13 +1677,7 @@ fn decode_animation_checked(
     if count == 0 {
         return Err("Decodificación GIF: no contiene fotogramas.".into());
     }
-    let memory_scale = (BUDGET as f64 / (4. * w as f64 * h as f64 * count as f64)).sqrt();
-    let scale = memory_scale
-        .min(1.)
-        .min(360. / w as f64)
-        .min(220. / h as f64);
-    let target_w = ((w as f64 * scale) as u32).max(1);
-    let target_h = ((h as f64 * scale) as u32).max(1);
+    let (target_w, target_h) = surface.frame_size(w, h, count);
     if target_w as usize * target_h as usize * 4 * count > BUDGET {
         return Err("Presupuesto local GIF: máximo 8 MiB de fotogramas reducidos.".into());
     }
@@ -1618,8 +1685,13 @@ fn decode_animation_checked(
         return Err("Decodificación GIF: no se pudo iniciar el decodificador.".into());
     };
     let mut frames = Vec::with_capacity(count);
-    for frame in dec.into_frames() {
-        if cancelled() || frames.len() >= count {
+    let mut decoded_frames = dec.into_frames();
+    loop {
+        if cancelled() {
+            return Err("Carga del GIF cancelada.".into());
+        }
+        let Some(frame) = decoded_frames.next() else { break; };
+        if frames.len() >= count {
             return Err("Carga del GIF cancelada o fotogramas inesperados.".into());
         }
         let Ok(f) = frame else { return Err("Decodificación GIF: datos de imagen dañados.".into()) };
@@ -1629,16 +1701,21 @@ fn decode_animation_checked(
         if image.width() != w || image.height() != h {
             return Err("Decodificación GIF: dimensiones inconsistentes.".into());
         }
-        let mut thumbnail = vec![0; target_w as usize * target_h as usize * 4];
-        for y in 0..target_h {
-            for x in 0..target_w {
-                let source = (((y * h / target_h) * w + x * w / target_w) * 4) as usize;
-                let destination = ((y * target_w + x) * 4) as usize;
-                thumbnail[destination..destination + 4]
-                    .copy_from_slice(&image.as_raw()[source..source + 4]);
+        let pixels = if (target_w, target_h) == (w, h) {
+            image.into_raw()
+        } else {
+            let mut thumbnail = vec![0; target_w as usize * target_h as usize * 4];
+            for y in 0..target_h {
+                for x in 0..target_w {
+                    let source = (((y * h / target_h) * w + x * w / target_w) * 4) as usize;
+                    let destination = ((y * target_w + x) * 4) as usize;
+                    thumbnail[destination..destination + 4]
+                        .copy_from_slice(&image.as_raw()[source..source + 4]);
+                }
             }
-        }
-        frames.push((target_w, target_h, thumbnail, delay));
+            thumbnail
+        };
+        frames.push((target_w, target_h, pixels, delay));
     }
     if frames.len() != count {
         Err("Decodificación GIF: secuencia incompleta.".into())
@@ -1813,12 +1890,97 @@ mod tests {
             pictures.animation_error("fixture"),
             Some("Fixture GIF failure")
         );
-        assert!(!pictures.animation_loading("fixture"));
+        assert!(pictures.animation_pending.is_none());
         pictures.stop();
         send.send((0, "fixture".into(), Err("Stale failure".into())))
             .unwrap();
         pictures.poll(&ctx);
         assert!(pictures.animation_error("fixture").is_none());
+    }
+    #[test]
+    fn only_visible_surfaces_start_or_keep_a_decode_and_full_view_supersedes_chat() {
+        let ctx = egui::Context::default();
+        let mut pictures = Pictures::new(ctx.clone());
+        let (request, queued) = mpsc::sync_channel(1);
+        pictures.animation_request = request;
+        let (done, ready) = mpsc::channel();
+        pictures.animation_ready = ready;
+        let url = "https://cdn.discordapp.com/synthetic.gif";
+
+        pictures.play_gif(url, GifSurface::Chat);
+        assert!(queued.try_recv().is_err());
+        pictures.begin_frame();
+        assert!(pictures.visible_gif(&ctx, url, GifSurface::Picker).is_none());
+        assert!(pictures.visible_gif(&ctx, url, GifSurface::Chat).is_none());
+        let (old, _, surface) = queued.try_recv().unwrap();
+        assert_eq!(surface, GifSurface::Chat);
+        pictures.finish_frame(false);
+
+        pictures.begin_frame();
+        pictures.promote_animation_to_viewer(url);
+        assert!(pictures.visible_gif(&ctx, url, GifSurface::Viewer).is_none());
+        let (full, _, surface) = queued.try_recv().unwrap();
+        assert_eq!(surface, GifSurface::Viewer);
+        assert_ne!(old, full);
+        pictures.finish_frame(false);
+
+        pictures.begin_frame();
+        pictures.finish_frame(false);
+        assert!(pictures.animation_pending.is_none());
+        assert!(!pictures.animation_occupied());
+        done.send((full, url.into(), Ok(decode_animation_bytes(&gif_frames(2, 10), || false)))).unwrap();
+        pictures.poll(&ctx);
+        assert!(pictures.animation.is_none());
+    }
+    #[test]
+    fn rapid_hover_reuses_a_busy_queue_and_cannot_evict_manual_playback() {
+        let ctx = egui::Context::default();
+        let mut pictures = Pictures::new(ctx.clone());
+        let (request, queued) = mpsc::sync_channel(1);
+        pictures.animation_request = request;
+        let old_url = "https://cdn.discordapp.com/synthetic-1.gif";
+        let new_url = "https://cdn.discordapp.com/synthetic-2.gif";
+        pictures.play_gif(old_url, GifSurface::PickerHover);
+        assert!(pictures.visible_gif(&ctx, old_url, GifSurface::PickerHover).is_none());
+        assert!(queued.try_recv().is_err(), "A passing pointer does not admit a download");
+        pictures.animation_intent.as_mut().unwrap().start_after = Instant::now();
+        pictures.visible_gif(&ctx, old_url, GifSurface::PickerHover);
+        pictures.play_gif(new_url, GifSurface::Picker);
+        pictures.visible_gif(&ctx, new_url, GifSurface::Picker);
+        assert!(pictures.animation_active(new_url, GifSurface::Picker));
+        assert!(pictures.gif_error(new_url, GifSurface::Picker).is_none());
+        let (old, _, _) = queued.try_recv().unwrap();
+        pictures.play_gif(old_url, GifSurface::PickerHover);
+        pictures.visible_gif(&ctx, new_url, GifSurface::Picker);
+        let (new, url, surface) = queued.try_recv().unwrap();
+        assert_ne!(old, new);
+        assert_eq!(url, new_url);
+        assert_eq!(surface, GifSurface::Picker);
+    }
+    #[test]
+    fn viewer_decodes_original_pixels_when_possible_and_stays_within_the_frame_budget() {
+        let mut bytes = Vec::new();
+        {
+            let mut encoder = gif::Encoder::new(&mut bytes, 640, 480, &[255, 0, 0, 0, 0, 255]).unwrap();
+            for index in 0..2 {
+                encoder.write_frame(&gif::Frame {
+                    width: 640, height: 480, buffer: Cow::Owned(vec![index; 640 * 480]),
+                    ..Default::default()
+                }).unwrap();
+            }
+        }
+        let viewer = decode_animation_for(&bytes, GifSurface::Viewer, || false).unwrap();
+        let chat = decode_animation_for(&bytes, GifSurface::Chat, || false).unwrap();
+        assert_eq!(viewer.canvas, chat.canvas);
+        assert_eq!((viewer[0].0, viewer[0].1), (640, 480));
+        assert!(chat[0].2.len() < viewer[0].2.len());
+        for (surface, budget) in [(GifSurface::Viewer, BUDGET), (GifSurface::PickerHover, BUDGET / 4)] {
+            for (width, height, count) in [(400, 400, 400), (1024, 1024, 60), (1, 1024, 400), (1024, 1, 400)] {
+                let (w, h) = surface.frame_size(width, height, count);
+                assert!(w > 0 && w <= width && h > 0 && h <= height);
+                assert!(w as usize * h as usize * 4 * count <= budget);
+            }
+        }
     }
     #[test]
     fn avatar_sources_share_size_variants_and_keep_signatures() {

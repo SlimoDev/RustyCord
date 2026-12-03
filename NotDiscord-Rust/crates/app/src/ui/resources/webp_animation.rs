@@ -2,6 +2,7 @@
 use super::*;
 pub(super) fn decode(
     bytes: &[u8],
+    surface: GifSurface,
     cancelled: impl Fn() -> bool,
 ) -> Result<DecodedAnimation, String> {
     use image::ImageDecoder;
@@ -84,13 +85,7 @@ pub(super) fn decode(
     if count == 0 {
         return Err(invalid());
     }
-    let scale = (BUDGET as f64 / (4. * f64::from(width) * f64::from(height) * count as f64))
-        .sqrt()
-        .min(1.)
-        .min(360. / f64::from(width))
-        .min(220. / f64::from(height));
-    let target_w = ((f64::from(width) * scale) as u32).max(1);
-    let target_h = ((f64::from(height) * scale) as u32).max(1);
+    let (target_w, target_h) = surface.frame_size(width, height, count);
     if target_w as usize * target_h as usize * 4 * count > BUDGET {
         return Err("Presupuesto local WebP: máximo 8 MiB de fotogramas reducidos.".into());
     }
@@ -100,8 +95,13 @@ pub(super) fn decode(
         return Err(invalid());
     }
     let mut frames = Vec::with_capacity(count);
-    for frame in decoder.into_frames() {
-        if cancelled() || frames.len() >= count {
+    let mut decoded_frames = decoder.into_frames();
+    loop {
+        if cancelled() {
+            return Err("Carga de animación cancelada.".into());
+        }
+        let Some(frame) = decoded_frames.next() else { break; };
+        if frames.len() >= count {
             return Err("Carga de animación cancelada o secuencia no válida.".into());
         }
         let frame = frame.map_err(|_| invalid())?;
@@ -111,13 +111,14 @@ pub(super) fn decode(
         if image.dimensions() != (width, height) {
             return Err(invalid());
         }
-        let thumbnail = image::imageops::resize(
-            &image,
-            target_w,
-            target_h,
-            image::imageops::FilterType::Nearest,
-        );
-        frames.push((target_w, target_h, thumbnail.into_raw(), duration));
+        let pixels = if (target_w, target_h) == (width, height) {
+            image.into_raw()
+        } else {
+            image::imageops::resize(
+                &image, target_w, target_h, image::imageops::FilterType::Nearest,
+            ).into_raw()
+        };
+        frames.push((target_w, target_h, pixels, duration));
     }
     if frames.len() != count {
         Err(invalid())

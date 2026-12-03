@@ -85,10 +85,12 @@ impl NotDiscordUi {
             .data(|data| data.get_temp::<Value>(egui::Id::new("mic-test-state")))
             .unwrap_or(Value::Null);
         let testing = mic["active"] == true || mic["pending"] == true;
-        let background = call_background(self.theme.base);
+        let discord = self.prefs.discord_layout;
+        let background = if discord { Color32::from_rgb(15,15,17) } else { call_background(self.theme.base) };
         let ink = call_ink(background);
         let budget = max_height.max(28.);
         let compact = budget < 230.;
+        let single_header = compact || discord;
         egui::Frame::new().fill(background).corner_radius(12).inner_margin(egui::Margin::same(14)).show(ui,|ui| {
             ui.set_width(ui.available_width());
             let width=ui.available_width();
@@ -111,7 +113,7 @@ impl NotDiscordUi {
             let title_height=(if compact {ui.fonts_mut(|fonts|fonts.row_height(&egui::FontId::proportional(14.)))}
                 else {ui.text_style_height(&egui::TextStyle::Heading)}).max(if chat_scope.is_some(){26.}else{0.});
             let mut header_height=title_height+gap;
-            if !compact {header_height+=ui.text_style_height(&egui::TextStyle::Body)+gap;}
+            if !single_header {header_height+=ui.text_style_height(&egui::TextStyle::Body)+gap;}
             if expanded.is_none() && state.call_guild_id.is_empty()&&!state.call_invite_candidates.is_empty() {
                 header_height+=call_tile_button_height(ui,width,"Miembros de la conversación")+gap;
             }
@@ -138,8 +140,11 @@ impl NotDiscordUi {
                     ui.ctx().request_repaint_after(Duration::from_secs(1));
                     format!(" · {:02}:{:02}",duration.num_minutes().max(0),duration.num_seconds().max(0)%60)
                 }).unwrap_or_default();
-                let title=RichText::new(format!("Llamada · {}{}",state.call_channel_name,if compact {duration.as_str()}else{""})).color(ink);
-                let title=if compact {title.size(14.).strong()}else{title.heading()};
+                let title=if discord {
+                    let status = if state.call_status_label.is_empty() { "Llamada" } else { &state.call_status_label };
+                    theme::author_text(format!("{status}{duration}"), 14.).color(ink)
+                } else {RichText::new(format!("Llamada · {}{}",state.call_channel_name,if compact {duration.as_str()}else{""})).color(ink)};
+                let title=if single_header {title.size(14.).strong()}else{title.heading()};
                 ui.horizontal(|ui| {
                     let label_width=(ui.available_width()-if chat_scope.is_some(){26.+ui.spacing().item_spacing.x}else{0.}).max(1.);
                     ui.add_sized([label_width,title_height],egui::Label::new(title).truncate()).on_hover_text(format!("{}{duration}",state.call_status_label));
@@ -158,7 +163,7 @@ impl NotDiscordUi {
                         }
                     }
                 });
-                if !compact {ui.add(egui::Label::new(RichText::new(format!("{}{duration}",state.call_status_label)).color(ink)).truncate());}
+                if !single_header {ui.add(egui::Label::new(RichText::new(format!("{}{duration}",state.call_status_label)).color(ink)).truncate());}
                 if expanded.is_none() { self.draw_call_invite_menu(ui, state); }
                 if testing {ui.add(egui::Label::new(RichText::new(testing_notice).color(ink)).wrap());}
                 if preparing {ui.add(egui::Label::new(RichText::new(preparing_notice).color(ink)).wrap());}
@@ -304,12 +309,18 @@ impl NotDiscordUi {
         let scope = ui.make_persistent_id(("call-controls", state.notification_generation,
             &state.call_guild_id, &state.call_channel_id, state.call_instance_id));
         for (row, controls) in controls.chunks(layout.columns).enumerate() {
-            let left = rect.center().x - layout.span(controls.len()) / 2.;
+            let wide = self.prefs.discord_layout && layout.columns == 5 && controls.len() == 5
+                && matches!(controls[4].icon, Icon::HangUp)
+                && rect.width() >= layout.span(5) + 48.;
+            let span = layout.span(controls.len()) + if wide { 36. } else { 0. };
+            let left = rect.center().x - span / 2.;
             let top = rect.top() + row as f32 * (layout.size + CallControlsLayout::GAP);
             for (index, control) in controls.iter().enumerate() {
                 let x = left + index as f32 * (layout.size + CallControlsLayout::GAP);
-                let target = egui::Rect::from_min_size(egui::pos2(x, top), egui::Vec2::splat(layout.size));
-                if control.icon_button(ui, target, scope.with(control.action), &self.theme).clicked() {
+                let target = if wide && index == 4 {
+                    egui::Rect::from_min_size(egui::pos2(x+8.,top),egui::vec2(layout.size+28.,layout.size))
+                } else {egui::Rect::from_min_size(egui::pos2(x, top), egui::Vec2::splat(layout.size))};
+                if control.icon_button(ui, target, scope.with(control.action), &self.theme, self.prefs.discord_layout).clicked() {
                     self.simple(control.action);
                 }
             }
@@ -1347,7 +1358,12 @@ impl NotDiscordUi {
                         }
                     }
                     if video.is_some_and(|video|video.status=="error")||selection_error.is_some() {footer+=ui.text_style_height(&egui::TextStyle::Small)+gap;}
-                    let image_height=call_tile_image_height(width,max_image_height,row_height,footer);
+                    let initial=call_tile_image_height(width,max_image_height,row_height,footer);
+                    let badge=self.prefs.discord_layout && selected=="avatar" && initial>=90. && width>=128.;
+                    let image_height=if badge {
+                        call_tile_image_height(width,max_image_height,row_height,
+                            footer-call_tile_text_height(ui,width,display_name,&egui::TextStyle::Body)-gap)
+                    }else{initial};
                     // Grid centers requested cell sizes vertically. A zero-
                     // height allocation would start halfway down its cached
                     // row before growing; anchor the child at the row top.
@@ -1365,8 +1381,14 @@ impl NotDiscordUi {
                                 egui::vec2(width, height),
                                 if selected=="screen" {egui::Sense::click_and_drag()}else{egui::Sense::click()},
                             );
-                            ui.painter()
-                                .rect_filled(rect, 6, call_background(self.theme.base));
+                            let surface = if badge {
+                                let colors = [(54,60,96),(66,48,89),(37,72,76),(86,52,63),(49,65,83)];
+                                let key = egui::Id::new(&participant.user.id).value();
+                                let (r,g,b) = colors[key as usize % colors.len()];
+                                Color32::from_rgb(r,g,b)
+                            } else if self.prefs.discord_layout && !incoming { Color32::from_gray(27) }
+                            else { call_background(self.theme.base) };
+                            ui.painter().rect_filled(rect, if badge {12} else {6}, surface);
                             let texture = video.filter(|video|video.active)
                                 .and_then(|video| self.video_texture(video.id, ui.ctx()));
                             if let Some(texture) = texture {
@@ -1404,8 +1426,8 @@ impl NotDiscordUi {
                                 ui.ctx().request_repaint_after(Duration::from_millis(100));
                             } else {
                                 let avatar = egui::Rect::from_center_size(
-                                    rect.center(),
-                                    egui::Vec2::splat(height.min(54.)),
+                                    rect.center()-egui::vec2(0.,if badge {5.}else{0.}),
+                                    egui::Vec2::splat(if badge {(height-58.).min(82.)}else{height.min(54.)}),
                                 );
                                 self.pictures.paint_avatar(ui, avatar, &participant.user);
                                 if participant_speaking(state,participant,channel_id,instance_id,incoming) {
@@ -1418,9 +1440,16 @@ impl NotDiscordUi {
                                 if response.secondary_clicked() {super::menus::requested(ui.ctx(),popup_id);}
                                 egui::Popup::context_menu(&response).id(popup_id).show(|ui|self.draw_call_participant_menu(ui,participant,state,channel_id,instance_id,incoming));
                             }
-                            ui.add(
-                                egui::Label::new(RichText::new(display_name).color(ink)).wrap(),
-                            ).on_hover_text(display_name);
+                            if badge {
+                                let w = ui.painter().layout_no_wrap(display_name.to_owned(),theme::author_font_id(13.),Color32::WHITE).size().x;
+                                let name = egui::Rect::from_min_size(rect.left_bottom()+egui::vec2(8.,-33.),
+                                    egui::vec2((w+24.).min(rect.width()-16.),25.));
+                                ui.painter().rect_filled(name,6,Color32::from_black_alpha(120));
+                                self.paint_identity_emojis(ui,name.shrink2(egui::vec2(8.,0.)),display_name,13.,Color32::WHITE);
+                                response.on_hover_text(display_name);
+                            } else {
+                                ui.add(egui::Label::new(RichText::new(display_name).color(ink)).wrap()).on_hover_text(display_name);
+                            }
                             if !flags.is_empty() {
                                 ui.add(
                                     egui::Label::new(
@@ -1661,7 +1690,7 @@ pub(super) struct CallControl {
     active: bool,
 }
 impl CallControl {
-    fn icon_button(self, ui: &mut egui::Ui, rect: egui::Rect, id: egui::Id, theme: &Theme) -> egui::Response {
+    fn icon_button(self, ui: &mut egui::Ui, rect: egui::Rect, id: egui::Id, theme: &Theme, discord: bool) -> egui::Response {
         let enabled = self.disabled_reason.is_none() && ui.is_enabled();
         let response = ui.interact(rect, id, if enabled { egui::Sense::click() } else { egui::Sense::hover() });
         let hang_up = matches!(self.icon, Icon::HangUp);
@@ -1674,9 +1703,11 @@ impl CallControl {
         });
         let slash = self.active && matches!(self.icon, Icon::Mic | Icon::Headphones);
         let mut fill = match self.icon {
+            Icon::HangUp if discord => Color32::from_rgb(214,56,68),
             Icon::HangUp => CALL_HANG_UP_FILL,
             Icon::Screen | Icon::Video if self.active => Color32::from_rgb(24, 103, 76),
             Icon::Mic | Icon::Headphones if self.active => Color32::from_rgb(107, 35, 55),
+            _ if discord => Color32::from_rgb(52,52,58),
             _ => theme.surface.to_opaque(),
         };
         if enabled && response.hovered() {
@@ -1689,7 +1720,7 @@ impl CallControl {
         if enabled && response.has_focus() {
             ui.painter().rect_stroke(rect, radius, egui::Stroke::new(2_f32, ink), egui::StrokeKind::Inside);
         }
-        paint_icon(ui.painter(), rect, self.icon, if enabled { ink } else { ink.lerp_to_gamma(fill, 0.45) }, slash);
+        paint_icon(ui.painter(), egui::Rect::from_center_size(rect.center(), egui::Vec2::splat(rect.height())), self.icon, if enabled { ink } else { ink.lerp_to_gamma(fill, 0.45) }, slash);
         if enabled {
             response.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(self.tooltip)
         } else if let Some(reason) = self.disabled_reason {

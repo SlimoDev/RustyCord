@@ -27,6 +27,7 @@ pub(super) fn button(
     tool: Tool,
     size: egui::Vec2,
     enabled: bool,
+    discord: bool,
 ) -> egui::Response {
     ui.add_enabled(enabled, |ui: &mut egui::Ui| {
         let (r, response) = ui.allocate_exact_size(size, egui::Sense::click());
@@ -38,7 +39,7 @@ pub(super) fn button(
         }
         let paint = ui.painter();
         let active = response.hovered() || response.has_focus();
-        let primary = tool == Tool::Send && enabled;
+        let primary = tool == Tool::Send && enabled && (!discord || active);
         if active || primary {
             paint.rect_filled(
                 r,
@@ -60,7 +61,7 @@ pub(super) fn button(
         }
         let ink = if primary {
             egui::Color32::WHITE
-        } else if active {
+        } else if active || discord && tool == Tool::Send && enabled {
             theme.ink
         } else {
             theme.muted
@@ -74,15 +75,21 @@ pub(super) fn button(
         };
         match tool {
             Tool::Attach => {
-                line(&[(-9., 0.), (9., 0.)]);
-                line(&[(0., -9.), (0., 9.)]);
+                let radius = if discord { 4.5 } else { 9. };
+                if discord { paint.circle_stroke(r.center(), 9., s); }
+                line(&[(-radius, 0.), (radius, 0.)]);
+                line(&[(0., -radius), (0., radius)]);
             }
             Tool::Gif => {
+                if discord {
+                    paint.rect_stroke(egui::Rect::from_center_size(r.center(), egui::vec2(23., 17.)),
+                        4, s, egui::StrokeKind::Inside);
+                }
                 paint.text(
                     r.center(),
                     egui::Align2::CENTER_CENTER,
                     "GIF",
-                    theme::author_font_id(13.),
+                    theme::author_font_id(if discord { 10. } else { 13. }),
                     ink,
                 );
             }

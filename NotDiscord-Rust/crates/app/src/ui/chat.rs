@@ -15,6 +15,7 @@ mod context_menu;
 mod markdown;
 #[path = "chat/scroll_follow.rs"]
 mod scroll_follow;
+mod row_layout;
 pub(super) use reaction_tooltip::{clear_reaction_users, reaction_panel_open, reaction_panel_rect, reaction_users_result, read_revoked};
 
 pub(super) fn same_message_storage(previous: &AppSnapshot, next: &AppSnapshot) -> bool {
@@ -31,6 +32,7 @@ pub(super) fn suspend_interactions(ctx: &egui::Context) {
     interaction::suspend(ctx);
     context_menu::clear(ctx);
     clear_reaction_users(ctx);
+    row_layout::RowCache::take(ctx);
     ctx.data_mut(|data| {
         data.remove::<HistorySelection>(egui::Id::new("history-selection"));
         data.remove::<HistoryFrame>(egui::Id::new("history-frame"));
@@ -155,6 +157,13 @@ impl NotDiscordUi {
             suspend_interactions(ui.ctx());
             return;
         }
+        let show_older = chat && !state.busy && !history_pending && state.has_older_messages
+            && !state.messages.is_empty() && self.positions.get(&state.selected_channel_id)
+            .is_some_and(|position| position.offset <= 1.)
+            && self.pending_scroll.is_none_or(|offset| offset <= 1.)
+            && self.restore_anchor.is_none() && !self.focus_scroll_pending;
+        if !self.prefs.discord_layout || (chat && !state.busy && !at_latest)
+            || show_older || !state.new_message_notice.is_empty() {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 6.;
             ui.spacing_mut().button_padding = egui::vec2(7., 3.);
@@ -170,11 +179,7 @@ impl NotDiscordUi {
                 {
                     self.go_to_latest_for(&state.selected_channel_id, latest_window);
                 }
-                if !state.busy && !history_pending && state.has_older_messages
-                            && !state.messages.is_empty() && self.positions.get(&state.selected_channel_id)
-                                .is_some_and(|position| position.offset <= 1.)
-                            && self.pending_scroll.is_none_or(|offset| offset <= 1.)
-                            && self.restore_anchor.is_none() && !self.focus_scroll_pending && ui
+                if show_older && ui
                     .add(
                         egui::Button::new(RichText::new("↑ Mensajes anteriores").size(12.))
                             .min_size(egui::vec2(0., 22.)),
@@ -190,45 +195,11 @@ impl NotDiscordUi {
                 }
             }
             ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                let menu = ui.menu_button(RichText::new("···").size(12.), |ui| {
-                    if ui
-                        .add_enabled(
-                            state.signed_in && !state.selected_channel_id.is_empty()
-                                && state.channel_access.can_view && state.channel_access.can_read_history,
-                            egui::Button::new("Ver registro de esta sesión (RAM)"),
-                        )
-                        .on_hover_text("Ediciones y borrados observados en este canal; no se guardan en disco.")
-                        .on_hover_cursor(egui::CursorIcon::PointingHand)
-                        .clicked()
-                    {
-                        if self.command.send(chat_navigation_action("history",state)).is_ok() {
-                            remember_session_log_selection(ui.ctx(),state,true);
-                        } else {self.error="El servicio de la aplicación se cerró.".into();}
-                        ui.close();
-                    }
-                    if ui
-                        .add_enabled(
-                            !state.selected_guild_id.is_empty(),
-                            egui::Button::new("Crear invitación al canal (24 h)"),
-                        )
-                        .on_hover_cursor(egui::CursorIcon::PointingHand)
-                        .clicked()
-                    {
-                        self.confirm(
-                        "Crear invitación",
-                        "¿Crear una invitación a este canal válida durante 24 horas y copiarla?",
-                        UiAction::new("create-invite"),
-                    );
-                        ui.close();
-                    }
-                });
-                // Keep the chat selection before the menu's opening click can
-                // transfer pointer ownership away from its text surface.
-                let opening_press=ui.input(|input|input.pointer.primary_pressed()
-                    && input.pointer.interact_pos().is_some_and(|position|menu.response.rect.contains(position)));
-                let keyboard_open=menu.response.clicked() && !ui.input(|input|input.pointer.primary_released());
-                if opening_press || keyboard_open {remember_session_log_selection(ui.ctx(),state,false);}
-                menu.response.on_hover_cursor(egui::CursorIcon::PointingHand);
+                if !self.prefs.discord_layout {
+                    let menu = ui.menu_button(RichText::new("···").size(12.), |ui| self.history_menu(ui, state));
+                    remember_menu_selection(&menu.response, state);
+                    menu.response.on_hover_cursor(egui::CursorIcon::PointingHand);
+                }
                 if !state.new_message_notice.is_empty() {
                     ui.add(
                         egui::Label::new(
@@ -241,6 +212,7 @@ impl NotDiscordUi {
                 }
             });
         });
+        }
         let list = if state.view == "pins" {
             &state.pinned_messages
         } else {
@@ -308,14 +280,23 @@ impl NotDiscordUi {
             self.scroll_bottom = false;
         }
         let layout_key = egui::Id::new(("chat-layout", &state.selected_channel_id, &state.view));
-        let layout = (
-            ui.available_width(),
-            self.prefs.chat_size,
-            self.prefs.compact,
-        );
+        let layout = row_layout::Layout {
+            width: ui.available_width(),
+            zoom: ui.ctx().pixels_per_point(),
+            item_spacing: ui.spacing().item_spacing,
+            chat_size: self.prefs.chat_size,
+            compact: self.prefs.compact,
+            discord: self.prefs.discord_layout,
+            compact_messages: self.prefs.compact_messages,
+            message_spacing: self.prefs.message_spacing,
+            color_name_emojis: self.prefs.color_name_emojis,
+            show_server_tags: self.prefs.show_server_tags,
+            lightweight: self.prefs.lightweight_appearance,
+            fonts: row_layout::font_identity(ui),
+        };
         let previous_layout = ui
             .ctx()
-            .data(|data| data.get_temp::<(f32, f32, bool)>(layout_key));
+            .data(|data| data.get_temp::<row_layout::Layout>(layout_key));
         if chat
             && !manual_history
             && previous_layout.is_some_and(|old| old != layout)
@@ -395,78 +376,76 @@ impl NotDiscordUi {
         let mut visible_rows = Vec::with_capacity(list.len());
         let mut anchor_top = 0.;
         let mut rendered_offset = 0.;
+        let mut measurements = row_layout::RowCache::take(ui.ctx());
+        let owner = row_layout::owner(scroll_salt, state);
         // visible_rows already owns the measured geometry for scroll following.
         let out = area.show_viewport(ui, |ui, viewport| {
             if cancel_history_gesture { ui.disable(); }
             rendered_offset = viewport.min.y;
             history_selection_begin(ui.ctx(), scroll_salt);
             ui.set_width(ui.available_width());
+            let pass = ui.ctx().cumulative_pass_nr();
+            measurements.update(owner, row_layout::Layout { width: ui.available_width(), ..layout });
+            // Keep the original label traversal for an existing selection: copy
+            // includes every intervening row even when both endpoints are out
+            // of view. Unselected text can use its last exact measurement.
+            let keep_labels = ui.ctx().data(|data| data.get_temp::<HistorySelection>(egui::Id::new("history-selection")))
+                .is_some_and(|selection| selection.anchor.is_some() || selection.focus.is_some())
+                || egui::Popup::is_any_open(ui.ctx());
             let content_top = ui.cursor().top();
             for (index, message) in list.iter().enumerate() {
                 let previous = index.checked_sub(1).and_then(|i| list.get(i));
-                let date = previous
-                    .is_none_or(|p| local_date(&p.timestamp) != local_date(&message.timestamp));
-                let continuation = chat && previous.is_some_and(|p| can_group(p, message));
-                // MessageCache bounds this page. Measure every retained row so
-                // dragging the thumb never substitutes guessed media heights.
-                {
-                    let begin = ui.cursor().top();
-                    let content_y = begin - content_top;
-                    if let Some((id, top)) = &restore_request {
-                        if message.id == *id {
-                            restore_offset = Some((content_y - *top).max(0.));
-                        }
+                let day = local_date(&message.timestamp);
+                let separator = previous.is_none_or(|p| local_date(&p.timestamp) != day).then_some(day);
+                let continuation = chat && separator.is_none() && previous.is_some_and(|p| can_group(p, message));
+                let begin = ui.cursor().top();
+                let content_y = begin - content_top;
+                if let Some((id, top)) = &restore_request {
+                    if message.id == *id {
+                        restore_offset = Some((content_y - *top).max(0.));
                     }
-                    if date {
-                        ui.add_space(12.);
-                        let date = spanish_date(local_date(&message.timestamp), true);
-                        let galley = ui.painter().layout_no_wrap(
-                            date,
-                            egui::FontId::proportional(13.),
-                            self.theme.muted,
-                        );
-                        let (rect, _) = ui.allocate_exact_size(
-                            egui::vec2(ui.available_width(), galley.size().y.max(18.)),
-                            egui::Sense::hover(),
-                        );
-                        let center = rect.center();
-                        let half = galley.size().x / 2. + 9.;
-                        let stroke = egui::Stroke::new(1.0_f32, self.theme.line);
-                        if center.x - half > rect.left() {
-                            ui.painter().line_segment(
-                                [
-                                    egui::pos2(rect.left(), center.y),
-                                    egui::pos2(center.x - half, center.y),
-                                ],
-                                stroke,
-                            );
-                            ui.painter().line_segment(
-                                [
-                                    egui::pos2(center.x + half, center.y),
-                                    egui::pos2(rect.right(), center.y),
-                                ],
-                                stroke,
-                            );
-                        }
-                        ui.painter()
-                            .galley(center - galley.size() / 2., galley, self.theme.muted);
-                        ui.add_space(7.);
-                    }
-                    let response = if state.view == "history" {
-                        ui.push_id(("history-log-entry", index), |ui| self.draw_message(ui, message, state, continuation)).inner
-                    } else { self.draw_message(ui, message, state, continuation) };
-                    let height = (ui.cursor().top() - begin).max(1.);
-                    visible_rows.push((index, content_y, content_y + height));
-                    if first_visible.is_empty() && content_y + height > viewport.min.y {
-                        first_visible = message.id.clone();
-                        anchor_top = content_y - viewport.min.y;
-                    }
-                    if message.id == self.focus_id && self.focus_until.is_some() {
-                        if self.focus_scroll_pending {
-                            response.scroll_to_me(Some(Align::Center));
+                }
+                let focused = message.id == self.focus_id && self.focus_until.is_some();
+                if chat && !message.id.is_empty() {
+                    let tag = (!continuation && self.prefs.show_server_tags)
+                        .then(|| message_server_tag(message, state)).flatten();
+                    let key = row_layout::signature(message, state, continuation, separator, tag, ui.available_width());
+                    let reused = key.and_then(|key| measurements.reused_size(key, pass, content_y, viewport, keep_labels || focused));
+                    if let Some(size) = reused {
+                        ui.advance_cursor_after_rect(egui::Rect::from_min_size(ui.cursor().min, size));
+                    } else {
+                        // Child auto-IDs derive from this message identity, so
+                        // prepending rows or replacing them with spacers cannot
+                        // reassign an existing selection or link response.
+                        // A reconnect invalidates measurements and tooltip results,
+                        // but the same account's hovered control stays in place.
+                        let row_id = ui.id().with((state.current_user.as_ref().map(|user| &user.id),
+                            &message.channel_id, &message.id));
+                        let row = ui.scope_builder(egui::UiBuilder::new().id(row_id), |ui| {
+                            if let Some(day) = separator { self.draw_history_day(ui, day); }
+                            self.draw_message(ui, message, state, continuation)
+                        });
+                        if let Some(key) = key { measurements.measure(key, pass, row.response.rect.size()); }
+                        if focused && self.focus_scroll_pending {
+                            row.inner.scroll_to_me(Some(Align::Center));
                             self.focus_scroll_pending = false;
                         }
                     }
+                } else {
+                    if let Some(day) = separator { self.draw_history_day(ui, day); }
+                    let response = if state.view == "history" {
+                        ui.push_id(("history-log-entry", index), |ui| self.draw_message(ui, message, state, continuation)).inner
+                    } else { self.draw_message(ui, message, state, continuation) };
+                    if focused && self.focus_scroll_pending {
+                        response.scroll_to_me(Some(Align::Center));
+                        self.focus_scroll_pending = false;
+                    }
+                }
+                let height = (ui.cursor().top() - begin).max(1.);
+                visible_rows.push((index, content_y, content_y + height));
+                if first_visible.is_empty() && content_y + height > viewport.min.y {
+                    first_visible = message.id.clone();
+                    anchor_top = content_y - viewport.min.y;
                 }
             }
             if chat {
@@ -476,6 +455,7 @@ impl NotDiscordUi {
             // keeping stick-to-bottom and the measured scrollbar end consistent.
             ui.add_space(CHAT_COMPOSER_GAP);
         });
+        if chat { measurements.store(ui.ctx(), ui.ctx().cumulative_pass_nr()); }
         let selecting = history_selection_finish(ui.ctx(), out.inner_rect, scroll_salt,
             !ui.is_enabled() || self.background_blocked());
         let advance_motion = ui.ctx().current_pass_index() == 0;
@@ -604,8 +584,56 @@ impl NotDiscordUi {
             self.draw_composer(ui, state);
         }
     }
+    fn draw_history_day(&self, ui: &mut egui::Ui, day: chrono::NaiveDate) {
+        ui.add_space(12.);
+        let galley = ui.painter().layout_no_wrap(spanish_date(day, true),
+            egui::FontId::proportional(13.), self.theme.muted);
+        let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), galley.size().y.max(18.)), egui::Sense::hover());
+        let center = rect.center();
+        let half = galley.size().x / 2. + 9.;
+        if center.x - half > rect.left() {
+            let stroke = egui::Stroke::new(1_f32, self.theme.line);
+            ui.painter().hline(rect.left()..=center.x - half, center.y, stroke);
+            ui.painter().hline(center.x + half..=rect.right(), center.y, stroke);
+        }
+        ui.painter().galley(center - galley.size() / 2., galley, self.theme.muted);
+        ui.add_space(7.);
+    }
     /// A view's back navigation lives outside its scrolled content, including
     /// while a call panel occupies part of the available height.
+    pub(super) fn history_menu(&mut self, ui: &mut egui::Ui, state: &AppSnapshot) {
+        if ui
+            .add_enabled(
+                state.signed_in && !state.selected_channel_id.is_empty()
+                    && state.channel_access.can_view && state.channel_access.can_read_history,
+                egui::Button::new("Ver registro de esta sesión (RAM)"),
+            )
+            .on_hover_text("Ediciones y borrados observados en este canal; no se guardan en disco.")
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .clicked()
+        {
+            if self.command.send(chat_navigation_action("history",state)).is_ok() {
+                remember_session_log_selection(ui.ctx(),state,true);
+            } else {self.error="El servicio de la aplicación se cerró.".into();}
+            ui.close();
+        }
+        if ui
+            .add_enabled(
+                !state.selected_guild_id.is_empty(),
+                egui::Button::new("Crear invitación al canal (24 h)"),
+            )
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .clicked()
+        {
+            self.confirm(
+            "Crear invitación",
+            "¿Crear una invitación a este canal válida durante 24 horas y copiarla?",
+            UiAction::new("create-invite"),
+        );
+            ui.close();
+        }
+    }
+
     pub(super) fn draw_chat_return_header(&mut self, ui:&mut egui::Ui, action:&str, state:&AppSnapshot) {
         ui.horizontal(|ui| {
             if ui.button("← Volver al chat").on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
@@ -647,6 +675,15 @@ impl NotDiscordUi {
             || super::mentions::highlights_current_user(m, state);
         let shortcuts_allowed = !local && ui.is_enabled() && !ui.ctx().wants_keyboard_input()
             && !egui::Popup::is_any_open(ui.ctx()) && !self.background_blocked();
+        let discord = self.prefs.discord_layout;
+        let compact_messages = self.prefs.compact_messages;
+        let gutter = if compact_messages { 48. } else if discord { 46. } else { 56. };
+        let avatar_size = if discord { 32. } else { 40. };
+        let group_space = self.prefs.message_spacing.map(|space| space.min(24) as i8)
+            .unwrap_or(if compact_messages { 5 } else if !discord && self.prefs.compact { 4 } else { 12 });
+        let inline_author = compact_messages && !continuation && !m.deleted && !m.edited
+            && m.reply_preview.is_none() && !m.forwarded && !m.content.is_empty()
+            && !m.content.contains('\n');
         let mut continuation_time = None;
         let action_key = egui::Id::new(("message-actions", &m.channel_id, &m.id));
         let action_key = if state.view == "history" { action_key.with(ui.id()) } else { action_key };
@@ -667,32 +704,37 @@ impl NotDiscordUi {
                         } else {
                             Color32::TRANSPARENT
                         })
-                        .corner_radius(8)
+                        .corner_radius(if discord { 4 } else { 8 })
                         .inner_margin(egui::Margin {
-                            left: 8,
-                            right: 8,
-                            top: if continuation { 2 } else if self.prefs.compact { 4 } else { 12 },
-                            bottom: if continuation { 2 } else { 4 },
+                            left: if discord { 12 } else { 8 },
+                            right: if discord { 12 } else { 8 },
+                            top: if continuation { if discord { 1 } else { 2 } } else { group_space },
+                            bottom: if discord { 1 } else if continuation { 2 } else { 4 },
                         })
                         .show(ui, |ui| {
                             ui.horizontal_top(|ui| {
                                 let spacing = ui.spacing().item_spacing.x;
                                 ui.spacing_mut().item_spacing.x = 0.;
-                                if continuation {
+                                if compact_messages {
+                                    let (time, _) = ui.allocate_exact_size(
+                                        egui::vec2(gutter, self.prefs.chat_size * 1.45), egui::Sense::hover());
+                                    ui.painter().text(time.left_center(), egui::Align2::LEFT_CENTER,
+                                        local_time(&m.timestamp), egui::FontId::proportional(11.), self.theme.muted);
+                                } else if continuation {
                                     continuation_time = Some(
                                         ui.allocate_exact_size(
-                                            egui::vec2(56., self.prefs.chat_size * 1.45),
+                                            egui::vec2(gutter, self.prefs.chat_size * 1.45),
                                             egui::Sense::hover(),
                                         )
                                         .0,
                                     );
                                 } else {
                                     ui.allocate_ui_with_layout(
-                                        egui::vec2(56., 40.),
+                                        egui::vec2(gutter, avatar_size),
                                         egui::Layout::top_down(Align::Min),
                                         |ui| {
-                                            ui.set_min_size(egui::vec2(56., 40.));
-                                            let image = self.avatar(ui, &m.author, "", 40.)
+                                            ui.set_min_size(egui::vec2(gutter, avatar_size));
+                                            let image = self.avatar(ui, &m.author, "", avatar_size)
                                                 .on_hover_cursor(egui::CursorIcon::PointingHand);
                                             if image.clicked() {
                                                 self.send(
@@ -711,43 +753,11 @@ impl NotDiscordUi {
                                 }
                                 ui.vertical(|ui| {
                                     ui.spacing_mut().item_spacing.x = spacing;
-                                    ui.spacing_mut().item_spacing.y = if self.prefs.compact { 2. } else { 4. };
+                                    ui.spacing_mut().item_spacing.y = if discord || self.prefs.compact { 2. } else { 4. };
                                     ui.set_width((ui.available_width() - 4.).max(1.));
                                     ui.set_max_width(ui.available_width());
-                                    if !continuation {
-                                        ui.horizontal(|ui| {
-                                            let author = self.identity_button(ui, message_display_name(m, state), 16.);
-                                            theme::bare_text_link_feedback(ui, &author, author.rect, self.theme.ink);
-                                            context_menu::capture(ui, &author, || context_menu::Target::Person(m.author.clone()));
-                                            if author.clicked() {
-                                                self.send(
-                                                    "profile",
-                                                    &m.author.id,
-                                                    "",
-                                                    "",
-                                                    &m.channel_id,
-                                                );
-                                            }
-                                            if m.webhook_id.is_empty() && !m.forwarded {
-                                                let tag = state.search_people.iter()
-                                                    .find(|person| person.id == m.author.id
-                                                        && (person.server_tag.is_some() || person.server_tag_removed))
-                                                    .unwrap_or(&m.author).server_tag.as_deref();
-                                                self.server_tag_inline(ui, tag);
-                                            }
-                                            ui.label(
-                                                RichText::new(local_time(&m.timestamp))
-                                                    .size(12.)
-                                                    .color(self.theme.muted),
-                                            );
-                                            if m.author.is_bot || !m.webhook_id.is_empty() {
-                                                ui.label(RichText::new(if m.webhook_id.is_empty() { "BOT" } else { "WEBHOOK" })
-                                                    .size(10.).strong().color(self.theme.ink).background_color(self.theme.selected));
-                                            }
-                                            if m.edited {
-                                                ui.small("(editado)");
-                                            }
-                                        });
+                                    if !continuation && !inline_author {
+                                        ui.horizontal(|ui| self.draw_message_author(ui, m, state, discord, compact_messages));
                                     }
                                     if m.forwarded {
                                         ui.label(
@@ -811,7 +821,18 @@ impl NotDiscordUi {
                                         }
                                         self.draw_deleted_text_previews(ui,&m.content,m);
                                     } else {
-                                        self.message_text(ui, &m.content, m, state);
+                                        if inline_author {
+                                            ui.horizontal_top(|ui| {
+                                                let mut author = ui.available_rect_before_wrap();
+                                                author.max.x = author.left() + (author.width() * 0.38).min(210.);
+                                                ui.scope_builder(egui::UiBuilder::new().max_rect(author), |ui| {
+                                                    self.draw_message_author(ui, m, state, discord, true);
+                                                });
+                                                ui.vertical(|ui| self.message_text(ui, &m.content, m, state));
+                                            });
+                                        } else {
+                                            self.message_text(ui, &m.content, m, state);
+                                        }
                                         self.draw_message_rich(ui, m, state);
                                         for (index, sticker) in m.stickers.iter().enumerate() {
                                             self.draw_sticker(ui, sticker, index < 3);
@@ -1005,10 +1026,16 @@ impl NotDiscordUi {
                 .constrain_to(ui.clip_rect())
                 .order(egui::Order::Foreground)
                 .show(ui.ctx(), |ui| {
-                    ui.spacing_mut().item_spacing.x = 4.;
+                    ui.spacing_mut().item_spacing.x = if discord { 2. } else { 4. };
+                    if discord {
+                        let widgets = &mut ui.visuals_mut().widgets;
+                        widgets.inactive.weak_bg_fill = Color32::TRANSPARENT;
+                        widgets.inactive.bg_stroke = egui::Stroke::NONE;
+                    }
                     egui::Frame::new()
-                        .fill(self.theme.panel)
+                        .fill(if discord { self.theme.surface } else { self.theme.panel })
                         .corner_radius(5)
+                        .stroke(if discord { egui::Stroke::new(1_f32, self.theme.line) } else { egui::Stroke::NONE })
                         .show(ui, |ui| {
                             ui.horizontal(|ui| {
                                 if m.deleted {
@@ -1134,6 +1161,26 @@ impl NotDiscordUi {
                 MessageActionRegion { id: action_key, rect: actions.response.rect, row_origin: response.rect.min, more: more_rect }));
         }
         response
+    }
+    fn draw_message_author(&mut self, ui: &mut egui::Ui, message: &ChatMessage,
+        state: &AppSnapshot, discord: bool, compact_messages: bool) {
+        let size = if compact_messages { self.prefs.chat_size.clamp(13., 17.) }
+            else if discord { 15. } else { 16. };
+        let author = self.identity_button(ui, message_display_name(message, state), size);
+        theme::bare_text_link_feedback(ui, &author, author.rect, self.theme.ink);
+        context_menu::capture(ui, &author, || context_menu::Target::Person(message.author.clone()));
+        if author.clicked() {
+            self.send("profile", &message.author.id, "", "", &message.channel_id);
+        }
+        self.server_tag_inline(ui, message_server_tag(message, state));
+        if !compact_messages {
+            ui.label(RichText::new(local_time(&message.timestamp)).size(12.).color(self.theme.muted));
+        }
+        if message.author.is_bot || !message.webhook_id.is_empty() {
+            ui.label(RichText::new(if message.webhook_id.is_empty() { "BOT" } else { "WEBHOOK" })
+                .size(10.).strong().color(self.theme.ink).background_color(self.theme.selected));
+        }
+        if message.edited { ui.small("(editado)"); }
     }
     fn draw_sticker(&mut self, ui: &mut egui::Ui, sticker: &ChatSticker, show_image: bool) {
         let code = sticker.code();
@@ -1759,10 +1806,10 @@ impl NotDiscordUi {
         let size = media_slot_size(max, dimensions);
         let (rect, slot_response) = ui.allocate_exact_size(size, egui::Sense::hover());
         let mut painted_rect=rect;
-        if ui.is_rect_visible(rect) {
+        if ui.is_rect_visible(rect) && rect.intersect(ui.clip_rect()).is_positive() && !ui.is_sizing_pass() {
             if gif { self.pictures.remember_gif_poster(url, poster); }
-            let texture = (gif && self.prefs.allow_gif_playback)
-                .then(|| self.pictures.animated(ui.ctx(), url)).flatten()
+            let texture = (gif && self.prefs.allow_gif_playback && self.viewer.is_none())
+                .then(|| self.pictures.visible_gif(ui.ctx(), url, resources::GifSurface::Chat)).flatten()
                 .or_else(|| self.pictures.texture(poster))
                 .or_else(|| (poster != url && self.pictures.image_error(poster, 384).is_some())
                     .then(|| self.pictures.texture(url)).flatten());
@@ -1838,40 +1885,29 @@ impl NotDiscordUi {
             self.media_error_link(ui, &error);
         }
         if gif {
+            let surface = resources::GifSurface::Chat;
             ui.horizontal(|ui| {
+                let active = self.pictures.animation_active(url, surface);
+                let label = if self.pictures.animation_playing(url, surface) {
+                    "Ⅱ Detener"
+                } else if active {
+                    "Cancelar carga GIF"
+                } else if self.pictures.gif_error(url, surface).is_some() {
+                    "Reintentar GIF"
+                } else {
+                    "▶ GIF"
+                };
                 let playback = ui
-                    .add_enabled(
-                        self.prefs.allow_gif_playback && !self.pictures.animation_loading(url),
-                        egui::Button::new(
-                            if self
-                                .pictures
-                                .animation
-                                .as_ref()
-                                .is_some_and(|a| a.url == url)
-                            {
-                                "Ⅱ Detener"
-                            } else if self.pictures.animation_loading(url) {
-                                "Cargando GIF…"
-                            } else if self.pictures.animation_error(url).is_some() {
-                                "Reintentar GIF"
-                            } else {
-                                "▶ GIF"
-                            },
-                        ),
-                    )
+                    .add_enabled(self.prefs.allow_gif_playback, egui::Button::new(label))
                     .on_hover_cursor(egui::CursorIcon::PointingHand);
                 let playback = if self.prefs.allow_gif_playback { playback }
                     else { playback.on_disabled_hover_text(resources::GIF_PLAYBACK_DISABLED) };
                 if playback.clicked() {
-                    if self
-                        .pictures
-                        .animation
-                        .as_ref()
-                        .is_some_and(|a| a.url == url)
-                    {
-                        self.pictures.stop_animation();
+                    ui.ctx().request_repaint();
+                    if active {
+                        self.pictures.stop_animation_for(url, surface);
                     } else {
-                        self.pictures.play(ui.ctx(), url.into());
+                        self.pictures.play_gif(url, surface);
                     }
                 }
                 if ui.small_button("Ampliar").on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
@@ -1883,7 +1919,7 @@ impl NotDiscordUi {
                     });
                 }
             });
-            if let Some(error) = self.pictures.animation_error(url).map(str::to_owned) {
+            if let Some(error) = self.pictures.gif_error(url, surface).map(str::to_owned) {
                 self.media_error_link(ui, &error);
             }
         }
@@ -2138,12 +2174,15 @@ impl NotDiscordUi {
         let mut rejected_edit = false;
         let mut discard = false;
         let mut reply_jump = None;
+        let discord = self.prefs.discord_layout;
         let editor_height = composer_text_height(ui, &draft.text, &draft.mentions, self.prefs.chat_size,
             super::mentions::everyone_allowed(state));
         egui::Frame::new()
-            .fill(self.theme.surface)
-            .corner_radius(12)
-            .stroke(egui::Stroke::new(1_f32, if ui.memory(|m| m.has_focus(editor_id)) { self.theme.accent } else { self.theme.line }))
+            .fill(if discord { self.theme.panel } else { self.theme.surface })
+            .corner_radius(if discord { 10 } else { 12 })
+            .stroke(egui::Stroke::new(1_f32, if ui.memory(|m| m.has_focus(editor_id)) {
+                if discord { self.theme.accent.gamma_multiply(0.72) } else { self.theme.accent }
+            } else { self.theme.line }))
             .inner_margin(egui::Margin::same(7))
             .show(ui, |ui| {
                 ui.set_max_width(ui.available_width());
@@ -2294,7 +2333,7 @@ impl NotDiscordUi {
                         ui.spacing_mut().item_spacing.x = COMPOSER_SPACING;
                         let gaps = COMPOSER_SPACING * controls.len() as f32;
                         let width = (ui.available_width() - controls.iter().map(|size|size.x).sum::<f32>() - gaps).max(30.);
-                        if button(ui, &self.theme, Tool::Attach, controls[0], allowed && state.channel_access.can_attach)
+                        if button(ui, &self.theme, Tool::Attach, controls[0], allowed && state.channel_access.can_attach, discord)
                             .on_hover_text(format!("Adjuntar archivos\n{}\n{} caracteres por mensaje\nDiscord valida el límite definitivo; no se reintenta un rechazo de tamaño.",state.upload_limit.label(),state.upload_limit.message_char_limit()))
                             .on_hover_cursor(egui::CursorIcon::PointingHand)
                             .clicked()
@@ -2337,28 +2376,32 @@ impl NotDiscordUi {
                                         .desired_width(width)
                                         .desired_rows(1)
                                         .layouter(&mut layouter)
-                                        .hint_text(RichText::new(composer_hint(state, allowed, width)).color(self.theme.muted)),
+                                        .hint_text(RichText::new(composer_hint(state, allowed, width, discord)).color(self.theme.muted)),
                                 );
                                 edit_outcome = Some(buffer.finish());
                                 response
                             })
                             .inner;
-                        if button(ui, &self.theme, Tool::Gif, controls[1], allowed)
-                            .on_hover_text("Buscar GIF").clicked() {
+                        let gif_button = button(ui, &self.theme, Tool::Gif, controls[1], allowed, discord)
+                            .on_hover_text("Buscar GIF");
+                        if gif_button.clicked() {
                             self.open_picker(true, state);
                         }
-                        if button(ui, &self.theme, Tool::Sticker, controls[2], allowed && self.can_open_sticker_picker(state))
+                        if discord {
+                            self.anchor_gif_picker(gif_button.rect);
+                        }
+                        if button(ui, &self.theme, Tool::Sticker, controls[2], allowed && self.can_open_sticker_picker(state), discord)
                             .on_hover_text("Elegir sticker")
                             .on_disabled_hover_text("No puedes enviar stickers en este chat o con los permisos actuales.")
                             .clicked() {
                             self.open_sticker_picker(state);
                         }
-                        if button(ui, &self.theme, Tool::Emoji, controls[3], allowed)
+                        if button(ui, &self.theme, Tool::Emoji, controls[3], allowed, discord)
                             .on_hover_text("Emojis").clicked() {
                             self.open_picker(false, state);
                         }
                         if button(ui, &self.theme, Tool::Send, controls[4],
-                            allowed && (!draft.text.trim().is_empty() || !draft.paths.is_empty()))
+                            allowed && (!draft.text.trim().is_empty() || !draft.paths.is_empty()), discord)
                             .on_hover_text("Enviar mensaje").clicked() {
                             send = true;
                         }
@@ -3005,6 +3048,14 @@ fn session_log_owner(state:&AppSnapshot)->egui::Id {
     egui::Id::new(("session-log-return",state.notification_generation,
         state.current_user.as_ref().map(|user|user.id.as_str()),&state.selected_guild_id,&state.selected_channel_id))
 }
+// Preserve the text selection before opening the menu shifts pointer ownership.
+pub(super) fn remember_menu_selection(response: &egui::Response, state: &AppSnapshot) {
+    let pressed = response.ctx.input(|input| input.pointer.primary_pressed()
+        && input.pointer.interact_pos().is_some_and(|p| response.rect.contains(p)));
+    let keyboard = response.clicked() && !response.ctx.input(|input| input.pointer.primary_released());
+    if pressed || keyboard { remember_session_log_selection(&response.ctx, state, false); }
+}
+
 fn remember_session_log_selection(ctx:&egui::Context,state:&AppSnapshot,requested:bool) {
     if state.view!="chat" {return;}
     let owner=session_log_owner(state);
@@ -3368,6 +3419,12 @@ fn message_display_name<'a>(message: &'a ChatMessage, state: &'a AppSnapshot) ->
     if !state.selected_guild_id.is_empty() && message.webhook_id.is_empty() && !message.forwarded {
         state.guild_display_name(&message.author)
     } else { &message.author.name }
+}
+fn message_server_tag<'a>(message: &'a ChatMessage, state: &'a AppSnapshot) -> Option<&'a ServerTag> {
+    if !message.webhook_id.is_empty() || message.forwarded { return None; }
+    state.search_people.iter().find(|person| person.id == message.author.id
+        && (person.server_tag.is_some() || person.server_tag_removed))
+        .unwrap_or(&message.author).server_tag.as_deref()
 }
 fn reply_display_name<'a>(reply: &MessageReplyPreview, person: &'a Person, state: &'a AppSnapshot) -> &'a str {
     if let Some(original)=state.messages.iter().find(|message|message.id==reply.message_id&&message.channel_id==reply.channel_id){
@@ -3773,7 +3830,7 @@ fn prepared_file_size(ctx: &egui::Context, path: &std::path::Path) -> String {
         None => "Tamaño no disponible".into(),
     }
 }
-fn composer_hint(state: &AppSnapshot, allowed: bool, width: f32) -> std::borrow::Cow<'_, str> {
+fn composer_hint(state: &AppSnapshot, allowed: bool, width: f32, discord: bool) -> std::borrow::Cow<'_, str> {
     use std::borrow::Cow;
     use unicode_segmentation::UnicodeSegmentation;
     if !allowed { return Cow::Borrowed(&state.channel_access.reason); }
@@ -3785,6 +3842,11 @@ fn composer_hint(state: &AppSnapshot, allowed: bool, width: f32) -> std::borrow:
         .filter(|g| !super::is_color_emoji(g) && !g.contains(['\r', '\n']))
         .collect::<String>();
     if name.trim().is_empty() { return Cow::Borrowed("Escribe un mensaje…"); }
+    if discord {
+        let name = name.trim();
+        let symbol = if state.selected_channel_kind == "dm" { "@" } else { "#" };
+        return Cow::Owned(format!("Mensaje a {symbol}{}", name.trim_start_matches(['@', '#'])));
+    }
     let prefix = if state.selected_channel_kind == "dm" { "Escribe a" } else { "Escribe en" };
     Cow::Owned(format!("{prefix} {}…", name.trim()))
 }
@@ -4754,9 +4816,9 @@ mod tests {
         for pressed in [true, false] { chat_frame(&mut app, &ctx, &state, pointer(origin, pressed, egui::PointerButton::Middle)); }
         chat_frame(&mut app, &ctx, &state, vec![egui::Event::PointerMoved(origin - egui::vec2(0., 100.))]);
         let before = chat_frame(&mut app, &ctx, &state, vec![]);
-        let (target, rect) = (0..80).map(|index| {
+        let (target, rect) = (0..80).filter_map(|index| {
             let text = format!("Motion row {index:02} alpha beta");
-            let rect = painted_text(&before, &text); (text, rect)
+            maybe_painted_text(&before, &text).map(|rect| (text, rect))
         }).find(|(_, rect)| viewport.shrink(35.).contains_rect(*rect)).unwrap();
         let mut changed:Vec<_> = (0..10).map(|index| ChatMessage {
             id:(900 + index).to_string(), content:format!("Prepended row {index}"), ..template.clone()
@@ -4870,7 +4932,7 @@ mod tests {
         let mut frame = chat_frame(&mut app, &ctx, &state, vec![]);
         for _ in 0..4 { frame = chat_frame(&mut app, &ctx, &state, vec![]); }
         let viewport = ctx.data(|data| data.get_temp::<egui::Rect>(egui::Id::new("history-viewport"))).unwrap();
-        let text = (0..80).map(|index| painted_text(&frame, &format!("Toolbar row {index:02}")))
+        let text = (0..80).filter_map(|index| maybe_painted_text(&frame, &format!("Toolbar row {index:02}")))
             .find(|rect| viewport.contains_rect(*rect)).unwrap();
         for _ in 0..2 { chat_frame(&mut app, &ctx, &state, vec![egui::Event::PointerMoved(text.center())]); }
         let region = ctx.data(|data| data.get_temp::<MessageActionRegion>(egui::Id::new("message-actions-region"))).unwrap();
@@ -4883,7 +4945,7 @@ mod tests {
         assert!(app.positions["200"].offset > start + 120.);
         let frame = chat_frame(&mut app, &ctx, &state, vec![]);
         let viewport = ctx.data(|data| data.get_temp::<egui::Rect>(egui::Id::new("history-viewport"))).unwrap();
-        let text = (0..80).map(|index| painted_text(&frame, &format!("Toolbar row {index:02}")))
+        let text = (0..80).filter_map(|index| maybe_painted_text(&frame, &format!("Toolbar row {index:02}")))
             .find(|rect| viewport.contains_rect(*rect)).unwrap();
         for _ in 0..2 { chat_frame(&mut app, &ctx, &state, vec![egui::Event::PointerMoved(text.center())]); }
         let region = ctx.data(|data| data.get_temp::<MessageActionRegion>(egui::Id::new("message-actions-region"))).unwrap();
@@ -5713,6 +5775,44 @@ mod tests {
                 egui::CentralPanel::default().show(ctx, |ui| app.draw_chat(ui, state));
             },
         )
+    }
+    #[test]
+    fn measured_text_history_skips_offscreen_widgets_and_preserves_prepend_geometry() {
+        let (mut app, ctx, _) = ui_harness();
+        let (template, mut state) = message_fixture();
+        state.messages = (0..120).map(|index| ChatMessage {
+            id: (300 + index).to_string(),
+            content: format!("Texto {index} con **énfasis** y acentos.\nSegunda línea {index}."),
+            ..template.clone()
+        }).collect::<Vec<_>>().into();
+        app.scroll_bottom = false;
+        app.pending_scroll = Some(1400.);
+        let render_count = || ctx.data(|data| data
+            .get_temp::<Vec<egui::Id>>(egui::Id::new("history-middle-allowed"))
+            .map_or(0, |widgets| widgets.len()));
+        chat_frame(&mut app, &ctx, &state, vec![]);
+        let full_count = render_count();
+        assert!(full_count >= 120);
+        // Wait for the scrollbar to settle at its final width. Measuring
+        // again when the gutter first appears is intentional.
+        for _ in 0..5 { chat_frame(&mut app, &ctx, &state, vec![]); }
+        let distance_to_bottom = app.positions["200"].distance_to_bottom.unwrap();
+        let current = chat_frame(&mut app, &ctx, &state, vec![]);
+        assert!(render_count() < full_count / 2);
+        assert!((app.positions["200"].distance_to_bottom.unwrap() - distance_to_bottom).abs() < 1.);
+        assert!(maybe_painted_text(&current, "Segunda línea 119.").is_none());
+        let anchor = app.positions["200"].anchor.clone();
+        let anchor_top = app.positions["200"].anchor_top;
+        let previous_offset = app.positions["200"].offset;
+        let mut older = template;
+        older.id = "299".into();
+        older.content = "Anterior\nVarias líneas\nÚltima línea".into();
+        state.messages.insert(0, older);
+        for _ in 0..3 { chat_frame(&mut app, &ctx, &state, vec![]); }
+        assert_eq!(app.positions["200"].anchor, anchor);
+        assert!((app.positions["200"].anchor_top - anchor_top).abs() < 1.);
+        assert!(app.positions["200"].offset > previous_offset + 10.);
+        assert!(render_count() < full_count / 2);
     }
     #[test]
     fn return_navigation_stays_above_long_results_at_each_zoom_and_preserves_chat_position() {
