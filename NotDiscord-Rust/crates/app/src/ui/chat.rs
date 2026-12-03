@@ -4071,6 +4071,64 @@ fn replies_to_current_user(message: &ChatMessage, state: &AppSnapshot) -> bool {
 mod tests {
     use super::*;
     include!("chat/interaction_tests.rs");
+
+    #[test]
+    fn old_compact_preferences_restore_the_classic_avatar_header_and_message_below() {
+        let (mut app, ctx, mut commands) = ui_harness();
+        let (mut first, mut state) = message_fixture();
+        app.prefs = serde_json::from_str(r#"{"CompactMessages":true,"Compact":true,"MessageSpacing":8}"#).unwrap();
+        assert!(!app.prefs.compact_messages && app.prefs.compact);
+        assert_eq!(app.prefs.message_spacing, Some(8));
+        first.author.name = "Luna".into();
+        first.author.avatar_url = Some("https://cdn.discordapp.com/avatars/100/test.png".into());
+        let avatar = app.pictures.seed_avatar_fixture(&ctx, &first.author,
+            egui::ColorImage::new([64, 64], vec![Color32::GREEN; 64 * 64]));
+        let second = ChatMessage { id: "301".into(), content: "Again".into(), ..first.clone() };
+        let third = ChatMessage {
+            id: "302".into(),
+            author: Person { id: "101".into(), name: "Alex".into(), ..Default::default() },
+            content: "Reply".into(), ..first.clone()
+        };
+        let time = local_time(&first.timestamp);
+        state.messages = vec![first, second, third].into();
+        let mut target = egui::Pos2::ZERO;
+        for discord in [false, true] {
+            app.prefs.discord_layout = discord;
+            app.theme = Theme::from_preferences(&app.prefs);
+            app.theme.apply(&ctx, &app.prefs);
+            for show in [true, false, true] {
+                app.prefs.compact_messages = !show;
+                chat_frame(&mut app, &ctx, &state, vec![]);
+                let out = chat_frame(&mut app, &ctx, &state, vec![]);
+                let images: Vec<_> = out.shapes.iter().filter_map(|shape| match &shape.shape {
+                    egui::Shape::Mesh(mesh) if mesh.texture_id == avatar => Some(mesh.calc_bounds()),
+                    egui::Shape::Rect(r) if r.fill_texture_id() == avatar => Some(r.rect),
+                    _ => None,
+                }).collect();
+                assert_eq!(images.len(), usize::from(show));
+                let has_initial = out.shapes.iter().any(|s| matches!(&s.shape,
+                    egui::Shape::Text(t) if t.galley.job.text == "A"));
+                assert_eq!(has_initial, show);
+                assert_eq!(app.pictures.pending_fixture_requests(), 0);
+                if show {
+                    let name = painted_text(&out, "Luna");
+                    let again = painted_text(&out, "Again");
+                    assert!((images[0].width() - 40.).abs() < 1.);
+                    assert!(images[0].right() <= name.left());
+                    assert!(painted_text(&out, &time).left() >= name.right());
+                    assert!(painted_text(&out, "Fixture body").top() >= name.bottom() - 1.);
+                    assert!((name.left() - again.left()).abs() < 2.);
+                    target = images[0].center();
+                }
+            }
+        }
+        for down in [true, false] {
+            chat_frame(&mut app, &ctx, &state, pointer(target, down, egui::PointerButton::Primary));
+        }
+        let action = commands.try_recv().unwrap();
+        assert_eq!((action.kind.as_str(), action.id.as_str()), ("profile", "100"));
+    }
+
     #[test]
     fn signed_gif_link_and_embedded_alias_paint_one_card_with_manual_controls() {
         let (mut app,ctx,_)=ui_harness();let (_,state)=message_fixture();

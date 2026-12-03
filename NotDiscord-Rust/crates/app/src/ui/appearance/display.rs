@@ -66,7 +66,7 @@ impl NotDiscordUi {
         });
         ui.horizontal_wrapped(|ui| {
             ui.label(theme::author_text("Mensajes", 14.));
-            for (compact, title) in [(false, "Con avatar"), (true, "Compactos")] {
+            for (compact, title) in [(false, "Clásicos con avatar"), (true, "Compactos sin avatar")] {
                 if theme::tab(ui, &self.theme, title, self.prefs.compact_messages == compact).clicked() {
                     self.prefs.compact_messages = compact;
                 }

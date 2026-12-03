@@ -183,6 +183,10 @@ pub struct Preferences {
     pub compact: bool,
     pub spacious: bool,
     pub discord_layout: bool,
+    // The legacy "CompactMessages" preference did not explicitly opt out of
+    // author photos. Restore the classic layout unless the user selects the
+    // explicitly labelled no-avatar mode. Keep navigation density independent.
+    #[serde(rename = "CompactWithoutAvatars")]
     pub compact_messages: bool,
     pub message_spacing: Option<u8>,
     /// 0 follows the saved colors. Presets never overwrite those colors.

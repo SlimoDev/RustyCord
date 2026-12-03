@@ -770,6 +770,18 @@ impl Pictures {
         id
     }
     #[cfg(test)]
+    pub(super) fn seed_avatar_fixture(
+        &mut self, ctx: &egui::Context, person: &notdiscord_core::models::Person, pixels: ColorImage,
+    ) -> egui::TextureId {
+        let bytes = pixels.pixels.len() * 4;
+        let key = avatar_texture_key(&avatar_source(person), pixels.size[0] as u32, false);
+        let texture = ctx.load_texture("test-avatar", pixels, TextureOptions::LINEAR);
+        let id = texture.id();
+        assert!(self.textures.insert(key, (texture, bytes, self.clock)).is_none());
+        self.used += bytes;
+        id
+    }
+    #[cfg(test)]
     pub(super) fn seed_card(&mut self, ctx: &egui::Context, url: &str, image: ColorImage) -> egui::TextureId {
         let bytes = image.pixels.len() * 4;
         let texture = ctx.load_texture("synthetic-attachment", image, TextureOptions::LINEAR);
