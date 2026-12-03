@@ -1,0 +1,78 @@
+<!doctype html>
+<html lang="es">
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>NotDiscord · Comparar el rediseño</title>
+<style>
+:root {color-scheme:dark;font:16px/1.45 system-ui;background:#12151e;color:#f4f5fc}
+body{max-width:1480px;margin:auto;padding:24px clamp(12px,3vw,56px)}
+header,nav,aside{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+header{color:#b9c0ff;justify-content:space-between}h1{font-size:clamp(26px,3vw,36px);margin:12px 0}
+button,select{padding:9px 14px;border:1px solid #575f78;border-radius:8px;color:inherit;font:inherit;background:#232733;cursor:pointer}
+select{font-weight:650;min-width:min(100%,260px)}button:hover{background:#343c55}
+button[aria-pressed=true]{background:#babfff;color:#171932;font-weight:650}
+:focus-visible{outline:3px solid #ffa962;outline-offset:3px}[hidden]{display:none!important}
+main{display:flex;align-items:flex-start;justify-content:center;gap:12px}
+figure{margin:0;min-width:0;border:1px solid #464d64;border-radius:10px;overflow:hidden;background:#1d2130}
+figcaption{padding:6px 12px;color:#c7d2e8;font-size:14px}img{vertical-align:middle;display:block;max-width:100%;height:auto}
+p,footer{color:#c6cee3}footer{margin-top:20px;font-size:14px}a{color:#c3c7ff}
+@media(max-width:860px){main{flex-direction:column}}
+#tray{margin:0 auto;max-width:560px;border:1px solid #464d64;border-radius:12px;background:#222837;padding:36px 24px 12px}
+#popup{display:grid;background:#202024;border:1px solid #484850;border-radius:8px;padding:6px;max-width:256px;margin-left:auto;box-shadow:0 12px 24px #141521}
+#popup button{background:none;border:none;text-align:left;font-size:14px}
+#popup button:hover{background:#37373e}hr{width:94%;border:0;border-top:1px solid #53535b}
+#bar{text-align:right;padding:16px 12px 4px;color:#c7d2e8}
+#bar img{display:inline;height:22px;width:22px}#bar span{display:inline-block;position:relative;left:-6px;top:-6px;border-radius:10px;background:#55d297;border:1px solid #222837;width:8px;height:8px}
+</style>
+<header><b>NotDiscord · Windows</b><span>0.16.0 → 0.17.0</span></header>
+<h1>El rediseño, pantalla por pantalla</h1>
+<nav aria-label="Comparación">
+<select id="views" aria-label="Pantalla"></select>
+<button id="old">Antes</button><button id="newer">Después</button><button id="both">Comparar ambas</button>
+</nav>
+<p id="desc" aria-live="polite"></p>
+<main id="shots"></main>
+<section id="tray" hidden aria-label="Vista ilustrativa del menú de Windows">
+<div id="popup"><button>Abrir NotDiscord</button><button>Buscar actualizaciones…</button><hr><button>Salir de NotDiscord</button></div>
+<div id="bar"><img alt="NotDiscord" src="../../assets/discord.ico"><span></span> 20∶04</div>
+<p id="help" aria-live="polite">Pulsa una opción para ver qué hace. Este ejemplo no ejecuta acciones.</p></section>
+<footer>Las imágenes se generaron con la interfaz de cada versión y datos ficticios, al 100 % y sin cuenta. Pulsa una captura para abrirla a tamaño original. El menú de Windows es una ilustración. <a href="../interfaz-0.17.0.md">Pruebas y mediciones</a></footer>
+<script>
+const screens=[
+["chat","Chat y perfil","Compara la conversación seleccionada, la fila bajo el cursor, el perfil y los controles para escribir."],
+["morado","Tema morado","La misma combinación de colores en ambas versiones. Se conserva el color elegido al cambiar la distribución."],
+["voz","Llamada de servidor","El chat privado permanece abierto. La franja inferior indica el origen y agrupa las acciones de llamada."],
+["ajustes","Ajustes","La última versión organiza las preferencias en cuatro pestañas. El cierre a la bandeja es opcional."],
+["estrecha","Ventana estrecha","A 760 puntos el menú abre la navegación. El historial ocupa el ancho restante."],
+["medio","Ventana de 840 puntos","Aparece la lista de conversaciones. El perfil se abre a demanda.",true],
+["compacto","Densidad compacta","La distribución estrecha también admite filas y controles compactos.",true],
+["juego","Perfil de juego","Ficha en modo completo. La portada y los detalles dependen de los datos disponibles."],
+["emoji","Emojis","Búsqueda y filtros de origen y categoría. La cuadrícula se ajusta al ancho."],
+["gif","GIF","Buscador, vistas y acciones independientes de cada miniatura."],
+["gif-mini","GIF en ventana pequeña","La galería se reorganiza en menos columnas."],
+["stickers","Enviar sticker","El botón de envío confirma la selección. El borrador se conserva por separado.",true],
+["amigos","Amigos","La lista de ejemplo de la 0.17.0 incluye tres presencias conectadas.",true],
+["actualizar","Aviso de actualización","La 0.16.0 ya muestra un solo botón. El aviso de 0.18.0 en la imagen nueva se simuló para mostrar su aspecto."],
+["bandeja","Menú de la bandeja","Ilustración con los nombres y el orden del menú nativo. Windows determina su aspecto. El punto verde indica medios activos.",true]
+];
+const el=id=>document.getElementById(id), views=el("views"), choices=["old","newer","both"];let mode="newer";
+for (const [key,name] of screens){const op=document.createElement("option");op.textContent=name;op.value=key;views.append(op)}
+function draw(){
+ const [key,name,description,onlyNew]=screens[views.selectedIndex];
+ const active=onlyNew?"newer":mode;
+ el("desc").textContent=description;
+ for (const id of choices){el(id).hidden=onlyNew;el(id).setAttribute("aria-pressed",active===id)}
+ el("shots").replaceChildren();el("tray").hidden=key!=="bandeja";
+ if(key==="bandeja") return;
+ for(const id of ["old","newer"]){
+  if(active!=="both"&&active!==id)continue;
+  const dir=id==="old"?"before":"after", version=id==="old"?"0.16.0":"0.17.0";
+  const figure=document.createElement("figure"), caption=document.createElement("figcaption"), a=document.createElement("a"), img=document.createElement("img");
+  a.href=img.src=dir+"/"+key+".png";img.alt=name+" · "+version;caption.textContent=version;
+  a.append(img);figure.append(caption,a);el("shots").append(figure);
+ }
+}
+const help=["Restaura y enfoca la misma ventana.","Consulta la versión y muestra el resultado. Instalar requiere una acción en la ventana.","Cierra la aplicación, desconecta la llamada y retira el icono. Si hay borradores, pide confirmación."];
+document.querySelectorAll("#popup button").forEach((b,i)=>b.onclick=()=>el("help").textContent=help[i]);
+for (const id of choices) el(id).onclick=()=>{mode=id;draw()};
+views.onchange=draw;draw();
+</script></html>
