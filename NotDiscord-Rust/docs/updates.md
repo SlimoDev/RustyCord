@@ -1,10 +1,12 @@
 # Versiones e instalación de NotDiscord
 
-El actualizador ofrece [NotDiscord 0.22.0 para Windows x64](https://github.com/SlimoDev/RustyCord/releases/tag/NotDiscord-v0.22.0). El [acta de publicación](../evidence/publication-0.22.0.json) registra el tamaño y el SHA-256 verificados antes de anunciar el instalador.
+El actualizador ofrece [NotDiscord 0.22.1 para Windows x64](https://github.com/SlimoDev/RustyCord/releases/tag/NotDiscord-v0.22.1). El [acta de publicación](../evidence/publication-0.22.1.json) registra el tamaño y el SHA-256 verificados antes de anunciar el instalador.
 
 Esta entrega actualiza sólo **NotDiscord estándar**. NotDiscord+ conserva su rama,
 ejecutable y accesos directos anteriores; todavía no participa en el actualizador
 ni en la configuración y exclusión bidireccionales nuevas.
+
+0.22.1 recupera el diseño clásico con avatares para los chats que usaban el formato compacto anterior. Consulta la [comparación visual](avatares-0.22.1.md).
 
 0.22.0 estabiliza la escala al arrastrar y cambiar de estilo, conserva la posición dentro de una foto y amplía el selector de stickers. Consulta el [informe con capturas y mediciones](ajustes-0.22.0.md).
 
