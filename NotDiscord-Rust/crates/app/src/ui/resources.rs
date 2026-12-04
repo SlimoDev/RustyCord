@@ -6,6 +6,9 @@ mod avatar_cache;
 mod image_spool;
 #[path = "resources/custom_animation.rs"]
 mod custom_animation;
+#[path = "resources/sticker_lottie.rs"]
+mod sticker_lottie;
+const STICKER_PREVIEW_SUFFIX: &str = "\tsticker-preview";
 #[path = "resources/admission.rs"]
 mod admission;
 pub(super) fn cdn_ready() -> bool { admission::cdn_ready() }
@@ -623,6 +626,7 @@ enum PreparedImage {
     Cached(avatar_cache::CachedAvatar, String),
     Download(EncodedSpool, String, reqwest::header::HeaderMap),
     StickerPreview(EncodedSpool),
+    LottieSticker(EncodedSpool),
 }
 fn prepare_source(
     source: &PictureSource,
@@ -633,8 +637,12 @@ fn prepare_source(
     match source {
         PictureSource::Local(path) => Ok(PreparedImage::Local(path.clone())),
         PictureSource::StickerPreview(url) => {
-            let (spool, _) = download_spool(url, limit.min(512 * 1024), cancelled)?;
-            Ok(PreparedImage::StickerPreview(spool))
+            let (spool, _) = download_spool(url, limit.min(sticker_lottie::MAX_BYTES), cancelled)?;
+            if url.ends_with(".json") {
+                Ok(PreparedImage::LottieSticker(spool))
+            } else {
+                Ok(PreparedImage::StickerPreview(spool))
+            }
         }
         PictureSource::Remote(url) => {
             if let Some(cached) = cache.and_then(|cache| cache.lookup(url, unix_now())) {
@@ -653,6 +661,7 @@ fn decode_prepared(
     match prepared {
         PreparedImage::Local(path) => decode_file(&path, side),
         PreparedImage::StickerPreview(spool) => decode_sticker_preview(spool.path(), side),
+        PreparedImage::LottieSticker(spool) => sticker_lottie::render(spool.path(), side),
         PreparedImage::Cached(cached, url) => {
             let result = decode_file(cached.path(), side);
             drop(cached);
@@ -1279,8 +1288,11 @@ impl Pictures {
                 if width.requested < width.full { width.full } else { super::CALL_EMOJI_MAX_SIDE }).is_some())
     }
     pub(super) fn sticker_preview(&mut self, sticker: &notdiscord_core::models::ChatSticker) -> Option<TextureHandle> {
-        let url = sticker.preview_url_sized(64)?;
-        const SUFFIX: &str = "\tsticker-preview";
+        let url = sticker.sticker_source(64)?;
+        if sticker.format_type == 3 && let Some(texture) = self.cached_preview(&url, 128) {
+            return Some(texture);
+        }
+        const SUFFIX: &str = STICKER_PREVIEW_SUFFIX;
         const RETAINED_THUMBNAILS: usize = 16;
         let key = format!("{url}{SUFFIX}");
         if !self.textures.contains_key(&key) {
@@ -1298,6 +1310,28 @@ impl Pictures {
             }
         }
         self.texture_source(key, PictureSource::StickerPreview(url), 64)
+    }
+    pub(super) fn chat_sticker_texture(&mut self, url: &str) -> Option<TextureHandle> {
+        if !url.ends_with(".json") { return self.texture_sized(url, 128); }
+        self.texture_source(image_key(url, 128), PictureSource::StickerPreview(url.into()), 128)
+    }
+    pub(super) fn sticker_preview_error(&self, sticker: &notdiscord_core::ChatSticker) -> Option<&str> {
+        let url = sticker.sticker_source(64)?;
+        if sticker.format_type == 3 && self.textures.contains_key(&image_key(&url, 128)) { return None; }
+        let key = format!("{url}{STICKER_PREVIEW_SUFFIX}");
+        self.failed.get(&key).map(|(_, error)| error.as_str()).or_else(|| {
+            (!self.textures.contains_key(&key) && !self.pending.contains(&key)
+                && self.failures.state(&key, false, false, false) != admission::State::Fresh)
+                .then_some("Miniatura no disponible.")
+        })
+    }
+    pub(super) fn retry_sticker_preview(&mut self, sticker: &notdiscord_core::ChatSticker) {
+        let Some(url) = sticker.sticker_source(64) else { return };
+        let key = format!("{url}{STICKER_PREVIEW_SUFFIX}");
+        if !self.pending.contains(&key) {
+            self.failed.remove(&key);
+            self.failures.retry(key);
+        }
     }
     /// Only a path explicitly supplied by the local file picker/paste flow may use this entry point.
     pub fn texture_path(&mut self, path: &Path, width: u32) -> Option<TextureHandle> {
@@ -1780,6 +1814,41 @@ fn decode_gif(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn lottie_previews_are_serial_and_only_retry_on_demand() {
+        use super::{PictureSource, Pictures};
+        let ctx = egui::Context::default();
+        let mut pictures = Pictures::new(ctx.clone());
+        let (send, receive) = std::sync::mpsc::sync_channel(4);
+        pictures.request = send;
+        let sticker = notdiscord_core::ChatSticker {
+            id: "42".into(), name: "Happy".into(), format_type: 3,
+        };
+        let url = sticker.sticker_source(64).unwrap();
+        assert_eq!(url, "https://cdn.discordapp.com/stickers/42.json");
+        assert!(sticker.preview_url().is_none(), "the generic bitmap path cannot read Lottie");
+        assert!(pictures.sticker_preview(&sticker).is_none());
+        let request = receive.try_recv().unwrap();
+        assert_eq!(request.side, 64);
+        assert!(matches!(request.source, PictureSource::StickerPreview(ref source) if *source == url));
+        let mut other = sticker.clone();
+        other.id = "43".into();
+        pictures.sticker_preview(&other);
+        assert!(receive.try_recv().is_err());
+        pictures.pending.remove(&request.key);
+        pictures.record_failure(request.key, "fallo simulado".into());
+        pictures.sticker_preview(&sticker);
+        assert!(receive.try_recv().is_err());
+        assert!(pictures.sticker_preview_error(&sticker).is_some());
+        pictures.retry_sticker_preview(&sticker);
+        assert!(pictures.sticker_preview_error(&sticker).is_none());
+        let image = pictures.seed_sized_fixture(&ctx, &url, 128);
+        assert_eq!(pictures.chat_sticker_texture(&url).unwrap().id(), image);
+        assert_eq!(pictures.sticker_preview(&sticker).unwrap().id(), image);
+        assert!(receive.try_recv().is_err(), "reuse the existing chat texture");
+        other.id = "../".into();
+        assert!(other.sticker_source(64).is_none());
+    }
     #[test]
     fn failure_reason_eviction_and_viewer_release_do_not_readmit_downloads() {
         let mut pictures=super::Pictures::new(egui::Context::default());

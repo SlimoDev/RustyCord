@@ -1,8 +1,6 @@
 use super::*;
 
-pub(super) fn scale_drag_id() -> egui::Id {
-    egui::Id::new("settings-interface-scale-drag")
-}
+use super::slider::Setting;
 
 impl NotDiscordUi {
     pub(super) fn palette_choices(&mut self, ui: &mut egui::Ui) {
@@ -48,8 +46,12 @@ impl NotDiscordUi {
         });
         ui.label(RichText::new("Los dos estilos comparten estas opciones. Cancelar recupera la vista anterior.").small().color(self.theme.muted));
         ui.add_space(6.);
-        self.interface_scale_control(ui);
-        ui.add(egui::Slider::new(&mut self.prefs.chat_size, 14.0..=22.0).step_by(1.).text("Texto de mensajes"));
+        if let Some(extra) = Setting::Zoom.show(ui, (self.prefs.zoom * 100.).round() as i32 - 100, self.theme.muted) {
+            self.prefs.zoom = theme::zoom_from_extra_percent(extra);
+        }
+        if let Some(size) = Setting::Text.show(ui, self.prefs.chat_size.round() as i32, self.theme.muted) {
+            self.prefs.chat_size = size as f32;
+        }
         ui.add_space(6.);
         ui.label(theme::author_text("Tema", 14.));
         self.palette_choices(ui);
@@ -87,44 +89,6 @@ impl NotDiscordUi {
         ui.add_space(8.);
     }
 
-    fn interface_scale_control(&mut self, ui: &mut egui::Ui) {
-        let id = scale_drag_id();
-        let pending = ui.ctx().data(|data| data.get_temp::<i32>(id));
-        let mut extra = pending.unwrap_or_else(|| (self.prefs.zoom * 100.).round() as i32 - 100);
-        let label = ui.label("Escala de interfaz");
-        let (control, reset) = ui.horizontal_wrapped(|ui| {
-            // Keep the track independent of the number of digits in the preview.
-            ui.spacing_mut().slider_width = (ui.available_width() - 238.).clamp(110., 340.);
-            let track = ui.add(egui::Slider::new(&mut extra, theme::EXTRA_ZOOM_PERCENT)
-                .show_value(false)).labelled_by(label.id);
-            #[cfg(test)]
-            ui.ctx().data_mut(|data| data.insert_temp(egui::Id::new("settings-test-slider"), track.rect));
-            let number = ui.add(egui::DragValue::new(&mut extra).range(theme::EXTRA_ZOOM_PERCENT)
-                .suffix(" % extra").update_while_editing(false)).labelled_by(label.id);
-            let reset = ui.button("Escala normal").on_hover_text("Ctrl+0").clicked();
-            (track.union(number), reset)
-        }).inner;
-        ui.label(RichText::new(format!("{} % del tamaño normal · Se aplica al soltar · Ctrl+0 para restablecer", 100 + extra))
-            .small().color(self.theme.muted));
-
-        // egui updates global zoom on the next pass, while that pass's pointer
-        // input may still use the old scale. Keep the gesture local until release.
-        let (focused, down, released) = ui.input(|i| (i.focused, i.pointer.any_down(), i.pointer.any_released()));
-        if reset {
-            self.prefs.zoom = theme::NORMAL_ZOOM;
-        } else if focused && control.enabled() {
-            if down && control.is_pointer_button_down_on() {
-                ui.ctx().data_mut(|data| data.insert_temp(id, extra));
-                return;
-            }
-            if (pending.is_none() && control.changed())
-                || (pending.is_some() && released && (control.drag_stopped() || control.clicked()))
-            {
-                self.prefs.zoom = theme::zoom_from_extra_percent(extra);
-            }
-        }
-        ui.ctx().data_mut(|data| data.remove::<i32>(id));
-    }
 }
 
 // Native shapes avoid a texture or an embedded page for each preview.

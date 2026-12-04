@@ -1,6 +1,7 @@
 use super::*;
 
 mod display;
+mod slider;
 
 fn settings_layer() -> egui::LayerId {
     egui::LayerId::new(egui::Order::Foreground, egui::Id::new("settings-dialog"))
@@ -113,7 +114,7 @@ impl NotDiscordUi {
         ctx.data_mut(|data| {
             data.remove::<f32>(settings_opening_zoom_id());
             data.remove::<Palette>(settings_palette_id());
-            data.remove::<i32>(display::scale_drag_id());
+            slider::Setting::clear(data);
         });
         ctx.set_transform_layer(settings_layer(), egui::emath::TSTransform::IDENTITY);
         ctx.set_transform_layer(color_editor_layer(), egui::emath::TSTransform::IDENTITY);
@@ -575,6 +576,7 @@ mod tests {
         ctx.layer_transform_to_global(settings_layer()).unwrap_or_default()
     }
 
+    include!("appearance/slider_tests.rs");
     #[test]
     fn scale_slider_keeps_pointer_geometry_until_release_in_both_layouts() {
         for desktop in [false, true] {
@@ -590,7 +592,7 @@ mod tests {
                 let rect = settings_to_global(&ctx) * slider();
                 egui::Rect::from_min_max(rect.min * ctx.zoom_factor(), rect.max * ctx.zoom_factor())
             };
-            let pending = || ctx.data(|data| data.get_temp::<i32>(display::scale_drag_id()));
+            let pending = || slider::Setting::Zoom.pending(&ctx);
             let initial = physical_slider();
             let start = initial.center();
             settings_frame(&mut app, vec![egui::Event::PointerMoved(start), pointer_button(start, true)]);

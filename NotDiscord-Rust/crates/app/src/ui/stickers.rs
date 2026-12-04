@@ -491,7 +491,12 @@ impl NotDiscordUi {
             if !choice.sendable {
                 ui.label("Envío no disponible en este chat.");
             }
-            if let Some(note) = sticker_preview_note(choice) {
+            if let Some(error) = self.pictures.sticker_preview_error(&choice.sticker) {
+                if ui.button("Reintentar miniatura").on_hover_text(error).clicked() {
+                    self.pictures.retry_sticker_preview(&choice.sticker);
+                    ui.ctx().request_repaint();
+                }
+            } else if let Some(note) = sticker_preview_note(choice) {
                 ui.label(note);
             }
         });
@@ -502,7 +507,7 @@ impl NotDiscordUi {
 fn sticker_preview_note(choice: &StickerChoice) -> Option<&'static str> {
     match choice.sticker.format_type {
         1 | 2 | 4 => None,
-        3 => Some("Lottie sin miniatura."),
+        3 => Some("Vista estática de Lottie."),
         _ => Some("Formato sin miniatura."),
     }
 }
@@ -608,7 +613,7 @@ mod tests {
         assert_eq!(picker.choices().len(), 1);
         let choice = picker.choices()[0];
         assert!(!choice.sendable);
-        assert_eq!(sticker_preview_note(choice), Some("Lottie sin miniatura."));
+        assert_eq!(sticker_preview_note(choice), Some("Vista estática de Lottie."));
         picker.filter = Filter::Recent;
         assert!(picker.choices().is_empty());
         assert!(commands.try_recv().is_err());
@@ -779,7 +784,7 @@ impl NotDiscordUi {
             sticker: notdiscord_core::models::ChatSticker {
                 id: (401 + index).to_string(),
                 name: name.into(),
-                format_type: 3,
+                format_type: 0, // Synthetic rows must never contact the CDN.
             },
             pack: "Este servidor".into(),
             keywords: keywords.into(),

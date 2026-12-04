@@ -224,13 +224,17 @@ async fn dm_sidebar_profile_is_read_only_scoped_and_failure_does_not_release_his
     controller
         .complete(
             action.clone(),
-            json!({"user":{"id":"31","username":"Fixture"},"user_profile":{"bio":"Synthetic bio"}}),
+            json!({"user":{"id":"31","username":"Fixture"},"user_profile":{
+                "bio":"Synthetic bio","banner":"0123456789abcdef0123456789abcdef"
+            }}),
         )
         .await
         .unwrap();
     assert_eq!(controller.state.view, "chat");
     assert!(controller.state.profile_user.is_none());
-    assert!(updates.try_iter().any(|update|matches!(update,UiUpdate::Data(kind,value) if kind=="dm-sidebar-profile"&&value["profile"]["User"]["Id"]=="31")));
+    assert!(updates.try_iter().any(|update|matches!(update,UiUpdate::Data(kind,value)
+        if kind=="dm-sidebar-profile" && value["profile"]["User"]["Id"]=="31"
+            && value["profile"]["BannerHash"]=="0123456789abcdef0123456789abcdef")));
     controller.state.busy = true;
     controller.completion_error(&action, "Synthetic failure".into());
     assert!(controller.state.busy);

@@ -263,6 +263,12 @@ pub struct ChannelMember {
 pub struct ProfileDetails {
     pub user: Person,
     pub is_webhook: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub banner_hash: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub guild_banner_hash: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub accent_color: Option<u32>,
     pub created_at: Option<Timestamp>,
     pub friends_since: Option<Timestamp>,
     pub bio: String,
@@ -279,6 +285,24 @@ pub struct ProfileDetails {
     #[serde(deserialize_with = "null_default")]
     pub guild_roles: Vec<GuildRole>,
     pub nickname: String,
+}
+impl ProfileDetails {
+    pub fn banner_url(&self, guild: &str, side: u32) -> Option<String> {
+        use crate::parsing::{valid_banner_hash, valid_id};
+
+        let user = &self.user.id;
+        if self.is_webhook || !valid_id(user) {
+            return None;
+        }
+        let side = side.clamp(16, 4096).next_power_of_two();
+        if self.guild_id == guild && valid_id(guild) {
+            if let Some(hash) = self.guild_banner_hash.as_deref().filter(|hash| valid_banner_hash(hash)) {
+                return Some(format!("https://cdn.discordapp.com/guilds/{guild}/users/{user}/banners/{hash}.webp?size={side}"));
+            }
+        }
+        let hash = self.banner_hash.as_deref().filter(|hash| valid_banner_hash(hash))?;
+        Some(format!("https://cdn.discordapp.com/banners/{user}/{hash}.webp?size={side}"))
+    }
 }
 #[derive(Clone, Debug, Serialize, Deserialize, Default, PartialEq)]
 #[serde(default, rename_all = "PascalCase")]
@@ -345,6 +369,14 @@ impl ChatSticker {
     /// passed to a bitmap decoder. A name remains available for every format.
     pub fn preview_url(&self) -> Option<String> {
         self.preview_url_sized(128)
+    }
+    /// Includes Lottie sources only for the dedicated static sticker renderer.
+    pub fn sticker_source(&self, side: u32) -> Option<String> {
+        if self.format_type == 3 && crate::parsing::valid_id(&self.id) {
+            Some(format!("https://cdn.discordapp.com/stickers/{}.json", self.id))
+        } else {
+            self.preview_url_sized(side)
+        }
     }
     pub fn preview_url_sized(&self, side: u32) -> Option<String> {
         if !crate::parsing::valid_id(&self.id) { return None; }

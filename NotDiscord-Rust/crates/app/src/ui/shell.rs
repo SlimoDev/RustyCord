@@ -3621,19 +3621,74 @@ impl NotDiscordUi {
             },
         );
     }
-    fn profile_cover(&mut self, ui: &mut egui::Ui, person: &Person, presence: &str, size: f32) -> egui::Response {
-        let height = 84.;
+    fn profile_cover(
+        &mut self,
+        ui: &mut egui::Ui,
+        person: &Person,
+        details: Option<&ProfileDetails>,
+        guild: &str,
+        presence: &str,
+        size: f32,
+    ) -> egui::Response {
+        let width = ui.available_width();
+        let height = (width * 0.4).clamp(84., 184.);
         let (rect, _) = ui.allocate_exact_size(
-            Vec2::new(ui.available_width(), height + size / 2. + 4.),
+            Vec2::new(width, height + size / 2. + 4.),
             egui::Sense::hover(),
         );
-        let cover = egui::Rect::from_min_size(rect.min, Vec2::new(rect.width(), height));
-        theme::gradient(
-            ui,
-            cover,
-            self.theme.panel.lerp_to_gamma(self.theme.accent_surface, 0.46),
-            self.theme.panel.lerp_to_gamma(Color32::from_rgb(32, 100, 123), 0.50),
-        );
+        let cover = egui::Rect::from_min_size(rect.min, Vec2::new(width, height));
+        let details = details.filter(|details| details.user.id == person.id && !details.is_webhook);
+        if ui.is_rect_visible(cover) {
+            super::autoscroll::exclude(ui, cover);
+            let physical_width = width * ui.ctx().pixels_per_point();
+            let side = if self.prefs.lightweight_appearance || physical_width <= 256. { 256 } else { 512 };
+            let banner = details.and_then(|details| details.banner_url(guild, side));
+            let image = banner.as_deref().and_then(|url| self.pictures.texture_sized(url, side));
+            if let Some(texture) = image {
+                let source = texture.size_vec2();
+                let scale = (width / source.x).max(height / source.y);
+                let uv = egui::Rect::from_center_size(
+                    egui::pos2(0.5, 0.5),
+                    Vec2::new(width / (source.x * scale), height / (source.y * scale)),
+                );
+                ui.painter().image(texture.id(), cover, uv, Color32::WHITE);
+            } else if let Some(color) = details.and_then(|details| details.accent_color) {
+                let [_, red, green, blue] = color.to_be_bytes();
+                ui.painter().rect_filled(cover, 0., Color32::from_rgb(red, green, blue));
+            } else {
+                theme::gradient(
+                    ui,
+                    cover,
+                    self.theme.panel.lerp_to_gamma(self.theme.accent_surface, 0.46),
+                    self.theme.panel.lerp_to_gamma(Color32::from_rgb(32, 100, 123), 0.50),
+                );
+            }
+            if let Some(source) = banner.as_deref() && width >= 48. {
+                let button = egui::Rect::from_min_size(cover.right_top() + Vec2::new(-40., 8.), Vec2::splat(32.));
+                let expand = ui.scope_builder(
+                    egui::UiBuilder::new().max_rect(button).layout(Layout::left_to_right(Align::Center)),
+                    |ui| icon_button_styled(ui, Icon::Maximize, 32., false, false, Some(self.theme.surface), "Ampliar banner de perfil"),
+                ).inner;
+                #[cfg(test)]
+                ui.ctx().data_mut(|data| data.insert_temp(
+                    egui::Id::new("profile-banner-expand-test"),
+                    (expand.interact_rect, expand.enabled(), expand.hovered()),
+                ));
+                if expand.clicked() && let Some(url) = details.and_then(|details| details.banner_url(guild, 2048)) {
+                    self.viewer = Some(Viewer { url, local_path: None, zoom: 1., pan: Vec2::ZERO });
+                }
+                if width >= 136. && let Some(error) = self.pictures.image_error(source, side) {
+                    let retry_rect = egui::Rect::from_min_size(
+                        button.min - Vec2::new(88., 0.),
+                        Vec2::new(82., 32.),
+                    );
+                    if ui.put(retry_rect, egui::Button::new("Reintentar")).on_hover_text(error).clicked() {
+                        self.pictures.retry(source, side);
+                        ui.ctx().request_repaint();
+                    }
+                }
+            }
+        }
         let picture = egui::Rect::from_min_size(
             rect.min + Vec2::new(24., height - size / 2.),
             Vec2::splat(size),
@@ -3705,7 +3760,7 @@ impl NotDiscordUi {
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                let avatar = self.profile_cover(ui, &person, presence, 66.);
+                let avatar = self.profile_cover(ui, &person, details.as_ref(), "", presence, 66.);
                 egui::Frame::new().inner_margin(egui::Margin::symmetric(20, 8)).show(ui, |ui| {
                     let (name_rect, _) = ui.allocate_exact_size(
                         egui::vec2(ui.available_width(), 28.),
@@ -3865,12 +3920,15 @@ impl NotDiscordUi {
         theme::vertical_scroll(ui)
             .id_salt("profile")
             .show(ui, |ui| {
-                ui.set_max_width(780.);
+                // set_max_width can also widen a narrow panel, clipping the
+                // right side of the banner and both its interactive buttons.
+                ui.set_max_width(ui.available_width().min(780.));
                 ui.add_space(8.);
                 let details = state.profile_details.as_ref();
                 let webhook = details.is_some_and(|details| details.is_webhook);
                 let presence = details.map(|details| details.presence.as_str()).unwrap_or("");
-                let avatar = self.profile_cover(ui, person, presence, 78.);
+                let guild = if state.channel_access.can_view { state.selected_guild_id.as_str() } else { "" };
+                let avatar = self.profile_cover(ui, person, details, guild, presence, 78.);
                 let (rect, identity) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 36.), egui::Sense::hover());
                 if self.prefs.highlight_profiles && (identity.hovered() || avatar.has_focus()) {
                     let palette = if webhook { None } else { person.nameplate_palette };
@@ -4823,6 +4881,79 @@ mod shell_tests {
         assert_eq!(state.view, "chat");
         assert_eq!(app.dm_sidebar_profile.as_ref().unwrap().user.id, "100");
         assert!(commands.try_recv().is_err());
+    }
+    #[test]
+    fn profile_banners_use_visible_center_crops_and_open_the_existing_viewer() {
+        let (mut app, mut actions) = harness();
+        let ctx = app.ctx.clone();
+        let person = Person { id: "100".into(), name: "Synthetic profile".into(), ..Default::default() };
+        let details = ProfileDetails {
+            user: person.clone(),
+            banner_hash: Some("0123456789abcdef0123456789abcdef".into()),
+            ..Default::default()
+        };
+        let state = AppSnapshot {
+            view: "profile".into(),
+            selected_channel_id: "200".into(),
+            direct_messages: vec![NavItem {
+                id: "200".into(), kind: "dm".into(), recipient_id: person.id.clone(), ..Default::default()
+            }],
+            profile_user: Some(person.clone()),
+            profile_details: Some(details.clone()),
+            ..Default::default()
+        };
+        app.dm_sidebar_user_id = person.id;
+        app.dm_sidebar_profile = Some(details.clone());
+        for (sidebar, width, side) in [(true, 248., 256), (false, 620., 512)] {
+            app.prefs.lightweight_appearance = sidebar;
+            let url = details.banner_url("", side).unwrap();
+            let texture = app.pictures.seed_sized_fixture(&ctx, &url, side);
+            let frame = |app: &mut NotDiscordUi, events, clipped| {
+                ctx.run(egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, 600.))),
+                    events,
+                    ..Default::default()
+                }, |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        if clipped { ui.add_space(650.); }
+                        if sidebar { app.draw_dm_sidebar(ui, &state); }
+                        else { app.draw_profile(ui, &state); }
+                    });
+                })
+            };
+            for _ in 0..4 { frame(&mut app, vec![], false); }
+            let output = frame(&mut app, vec![], false);
+            let mesh = output.shapes.iter().find_map(|shape| match &shape.shape {
+                egui::Shape::Mesh(mesh) if mesh.texture_id == texture => Some(mesh),
+                _ => None,
+            }).expect("each profile surface uses its selected preview texture");
+            let bounds = mesh.calc_bounds();
+            let uv = egui::Rect::from_points(&mesh.vertices.iter().map(|vertex| vertex.uv).collect::<Vec<_>>());
+            assert!((uv.center() - egui::pos2(0.5, 0.5)).length() < 0.01);
+            assert!((uv.width() - 1.).abs() < 0.01);
+            assert!((uv.height() - bounds.height() / bounds.width()).abs() < 0.01);
+            let expand_target = || ctx.data(|data| {
+                data.get_temp::<(egui::Rect, bool, bool)>(egui::Id::new("profile-banner-expand-test"))
+                    .expect("the visible banner exposes an expand button")
+            });
+            let (hit_rect, enabled, _) = expand_target();
+            assert!(enabled && hit_rect.is_positive(), "expand clipped or disabled (sidebar={sidebar} enabled={enabled} bounds={bounds:?} hit={hit_rect:?})");
+            let expand = hit_rect.center();
+            assert!(bounds.contains(expand));
+            frame(&mut app, vec![egui::Event::PointerMoved(expand)], false);
+            assert!(expand_target().2, "the expand button must receive hover (sidebar = {sidebar})");
+            for pressed in [true, false] {
+                frame(&mut app, pointer(expand, egui::PointerButton::Primary, pressed), false);
+            }
+            let viewer = app.viewer.take().unwrap_or_else(|| panic!("expand must open the viewer (sidebar = {sidebar})"));
+            assert_eq!(viewer.url, details.banner_url("", 2048).unwrap());
+            let clipped = frame(&mut app, vec![], true);
+            assert!(clipped.shapes.iter().all(|shape| {
+                !matches!(&shape.shape, egui::Shape::Mesh(mesh) if mesh.texture_id == texture)
+            }));
+        }
+        assert_eq!(app.pictures.pending_fixture_requests(), 0);
+        assert!(actions.try_recv().is_err());
     }
     fn harness() -> (NotDiscordUi, tokio::sync::mpsc::UnboundedReceiver<UiAction>) {
         let (commands, received) = tokio::sync::mpsc::unbounded_channel();

@@ -1200,7 +1200,7 @@ impl NotDiscordUi {
     }
     fn draw_sticker(&mut self, ui: &mut egui::Ui, sticker: &ChatSticker, show_image: bool) {
         let code = sticker.code();
-        let Some(url) = show_image.then(|| sticker.preview_url()).flatten() else {
+        let Some(url) = show_image.then(|| sticker.sticker_source(128)).flatten() else {
             selectable_message_label(ui, RichText::new(code).color(self.theme.muted));
             return;
         };
@@ -1211,7 +1211,7 @@ impl NotDiscordUi {
         self.media_reading.card(&url, rect);
         if !ui.is_rect_visible(rect) { return; }
         response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, format!("Sticker {code}")));
-        if let Some(texture) = self.pictures.texture_sized(&url, 128) {
+        if let Some(texture) = self.pictures.chat_sticker_texture(&url) {
             let size = texture.size_vec2();
             let bounds = egui::Rect::from_center_size(rect.center(), size * (side / size.max_elem().max(1.)));
             egui::Image::new(&texture).paint_at(ui, bounds);

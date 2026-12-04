@@ -445,6 +445,41 @@ fn playing_activity_label(activity: &PresenceActivity) -> String {
         limited(&format!("{} · {}", activity.name, activity.details), 300)
     }
 }
+
+pub(crate) fn valid_banner_hash(hash: &str) -> bool {
+    let hash = hash.strip_prefix("a_").unwrap_or(hash);
+    hash.len() == 32 && hash.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+fn update_profile_banner(value: &Value, profile: &mut ProfileDetails) {
+    if profile.is_webhook || !valid_id(&profile.user.id) {
+        return;
+    }
+    let user = &value["user"];
+    let user_profile = &value["user_profile"];
+    let banner_hash = |value: &Value| {
+        value.as_str().filter(|hash| valid_banner_hash(hash)).map(str::to_owned)
+    };
+    if let Some(banner) = user_profile.get("banner").or_else(|| user.get("banner")) {
+        profile.banner_hash = banner_hash(banner);
+    }
+    if let Some(color) = user.get("accent_color").or_else(|| user_profile.get("accent_color")) {
+        profile.accent_color = color.as_u64().filter(|color| *color <= 0xff_ffff).map(|color| color as u32);
+    }
+    if valid_id(&profile.guild_id) {
+        let guild_banner = [&value["guild_member_profile"], &value["guild_member"]]
+            .into_iter()
+            .filter(|member| {
+                member.get("guild_id").is_none_or(|id| id.as_str() == Some(profile.guild_id.as_str()))
+                    && member["user"].get("id").is_none_or(|id| id.as_str() == Some(profile.user.id.as_str()))
+            })
+            .find_map(|member| member.get("banner"));
+        if let Some(banner) = guild_banner {
+            profile.guild_banner_hash = banner_hash(banner);
+        }
+    }
+}
+
 pub fn profile_details(
     value: &Value,
     fallback: &ProfileDetails,
@@ -469,6 +504,7 @@ pub fn profile_details(
         else if !p.user.username.is_empty() {p.user.name=p.user.username.clone();}
         else if p.user.name.is_empty() {p.user.name="Usuario".into();}
     }
+    update_profile_banner(value, &mut p);
     p.created_at = account_created_at(&p.user.id);
     if let Some(bio)=value["user_profile"].get("bio").or_else(||value["user"].get("bio"))
         .or_else(||p.user.is_bot.then(||value["application"].get("description")).flatten()) {
@@ -1594,6 +1630,48 @@ mod tests {
         let f = ProfileDetails::default();
         let p = profile_details(&json!({"user":{"id":"1"}}), &f, &[], &[]);
         assert!(!p.mutual_friends_available && !p.mutual_guilds_available)
+    }
+    #[test]
+    fn profile_banner_uses_scoped_static_cdn_assets_and_updates_only_explicit_fields() {
+        let global = "0123456789abcdef0123456789abcdef";
+        let guild = "a_f0123456789abcdef0123456789abcde";
+        let fallback = ProfileDetails { guild_id: "20".into(), ..Default::default() };
+        let details = profile_details(&json!({
+            "user": {"id": "10", "banner": global, "accent_color": 0x102030},
+            "guild_member": {"guild_id": "20", "user": {"id": "10"}, "banner": guild}
+        }), &fallback, &[], &[]);
+        assert_eq!(details.banner_url("20", 512).unwrap(), format!(
+            "https://cdn.discordapp.com/guilds/20/users/10/banners/{guild}.webp?size=512"
+        ));
+        for context in ["", "23"] {
+            assert_eq!(details.banner_url(context, 256).unwrap(), format!(
+                "https://cdn.discordapp.com/banners/10/{global}.webp?size=256"
+            ));
+        }
+        assert_eq!(details.accent_color, Some(0x102030));
+        let partial = profile_details(&json!({"user":{"id":"10"}}), &details, &[], &[]);
+        assert_eq!(partial, details);
+        let mismatched = profile_details(&json!({
+            "user":{"id":"99"}, "user_profile":{"banner":null,"accent_color":null}
+        }), &details, &[], &[]);
+        assert_eq!(mismatched, details);
+        let crossed_guild = profile_details(&json!({
+            "user":{"id":"10"}, "guild_member":{"guild_id":"23","banner":global}
+        }), &details, &[], &[]);
+        assert_eq!(crossed_guild, details);
+        let removed = profile_details(&json!({
+            "user":{"id":"10","accent_color":null}, "user_profile":{"banner":null},
+            "guild_member":{"banner":null}
+        }), &details, &[], &[]);
+        assert!(removed.banner_url("20", 512).is_none());
+        assert!(removed.accent_color.is_none());
+        let invalid = profile_details(&json!({
+            "user":{"id":"10", "banner":"../../elsewhere.webp", "accent_color": 0x1000000}
+        }), &ProfileDetails::default(), &[], &[]);
+        assert!(invalid.banner_url("", 512).is_none());
+        assert!(invalid.accent_color.is_none());
+        let webhook = ProfileDetails { is_webhook: true, ..details };
+        assert!(webhook.banner_url("20", 512).is_none());
     }
     #[test]
     fn partial_bot_profiles_keep_observed_identity_and_explicit_fields_update_only_their_user() {
