@@ -1,10 +1,12 @@
 # Versiones e instalación de NotDiscord
 
-El actualizador ofrece [NotDiscord 0.23.0 para Windows x64](https://github.com/SlimoDev/RustyCord/releases/tag/NotDiscord-v0.23.0). El [acta de publicación](../evidence/publication-0.23.0.json) registra el tamaño y el SHA-256 verificados antes de anunciar el instalador.
+El actualizador ofrece [NotDiscord 0.24.0 para Windows x64](https://github.com/SlimoDev/RustyCord/releases/tag/NotDiscord-v0.24.0). El [acta de publicación](../evidence/publication-0.24.0.json) registra el tamaño y el SHA-256 verificados antes de anunciar el instalador.
 
 Esta entrega actualiza sólo **NotDiscord estándar**. NotDiscord+ conserva su rama,
 ejecutable y accesos directos anteriores; todavía no participa en el actualizador
 ni en la configuración y exclusión bidireccionales nuevas.
+
+0.24.0 corrige una expulsión al cambiar el audio durante la entrada en llamadas e incorpora recuperación si se agota la espera del cifrado. Consulta el [informe de pruebas y límites](llamadas-0.24.0.md).
 
 0.23.0 corrige los deslizadores de Ajustes y muestra banners de perfil y vistas estáticas de stickers Lottie. Consulta el [informe de pruebas](interfaz-0.23.0.md).
 
