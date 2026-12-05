@@ -1,8 +1,10 @@
-# NotDiscord Rust 0.24.0
+# NotDiscord Rust 0.25.0
 
-[Descargar el instalador de NotDiscord 0.24.0 para Windows x64](https://github.com/SlimoDev/RustyCord/releases/download/NotDiscord-v0.24.0/NotDiscord-Setup-0.24.0.exe). También está disponible desde **Buscar actualizaciones**. El [acta de publicación](evidence/publication-0.24.0.json) identifica el commit compilado, el SHA-256 de la descarga y las comprobaciones realizadas.
+[Descargar el instalador de NotDiscord 0.25.0 para Windows x64](https://github.com/SlimoDev/RustyCord/releases/download/NotDiscord-v0.25.0/NotDiscord-Setup-0.25.0.exe). También está disponible desde **Buscar actualizaciones**. El [acta de publicación](evidence/publication-0.25.0.json) identifica el commit compilado, el SHA-256 de la descarga y las comprobaciones realizadas.
 
 Versión principal para Windows en Rust, rama `NotDiscord`. NotDiscord+ conserva su versión anterior en `codex/notdiscord-plus`; esta entrega no actualiza su rama ni su paquete.
+
+0.25.0 corrige la entrada a servidores de voz con ruta numérica, unifica el indicador de voz y permite configurar la entrada y salida desde Ajustes y los controles inferiores. Consulta el [informe de pruebas](docs/llamadas-0.25.0.md).
 
 0.24.0 corrige una expulsión al cambiar el audio durante la entrada en llamadas e incorpora recuperación si se agota la espera del cifrado. Consulta el [informe de pruebas y límites](docs/llamadas-0.24.0.md).
 

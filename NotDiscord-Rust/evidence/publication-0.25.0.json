@@ -1,0 +1,22 @@
+{
+  "variant": "standard",
+  "version": "0.25.0",
+  "branch": "NotDiscord",
+  "built_commit": "ecb8180c4328a3be35d58fba726b962617bc25c7",
+  "tag": "NotDiscord-v0.25.0",
+  "release_title": "NotDiscord 0.25.0",
+  "release_id": 470658547,
+  "release_url": "https://github.com/SlimoDev/RustyCord/releases/tag/NotDiscord-v0.25.0",
+  "asset_id": 838260480,
+  "asset": "NotDiscord-Setup-0.25.0.exe",
+  "asset_state": "uploaded",
+  "url": "https://github.com/SlimoDev/RustyCord/releases/download/NotDiscord-v0.25.0/NotDiscord-Setup-0.25.0.exe",
+  "bytes": 119866178,
+  "sha256": "f7a4da136f6a22b63565b32ea7d30d826bb3352f3636135523b77bf4c988b98f",
+  "executable_sha256": "86b0c66587ef3483174524e49f1de785fbb3b85e8bb1afe2eea0bde97c102be1",
+  "download_hash_verified": true,
+  "embedded_release": null,
+  "installer_executed": false,
+  "agent_used_account_or_devices": false,
+  "user_confirmed_server_audio_on_preliminary_build": "b490e57d6d4de7b1f29dd04fb5bc59bdbf1dc4e1"
+}
