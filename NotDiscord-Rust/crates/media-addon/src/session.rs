@@ -94,6 +94,7 @@ pub struct Session {
     pub camera_active: bool,
     pub camera_request: Option<Value>,
     pub camera_deadline: Option<Instant>,
+    pub audio_control_pending: bool,
     pub ptt_active: bool,
     pub transmit_gate: bool,
     pub input_gate_requested: bool,
@@ -154,6 +155,7 @@ impl Session {
             camera_active: false,
             camera_request: None,
             camera_deadline: None,
+            audio_control_pending: false,
             ptt_active: false,
             transmit_gate: false,
             input_gate_requested: false,
@@ -227,7 +229,10 @@ impl Session {
         self.local_ready && !self.connected && !self.closed && !self.stream()
     }
     pub fn send_mute(&self) -> bool {
-        self.stream() || !self.connected || self.credentials.self_mute || self.credentials.self_deaf
+        self.stream() || !self.connected || self.credentials.self_mute || self.output_deaf()
+    }
+    pub fn output_deaf(&self) -> bool {
+        self.audio_control_pending || self.credentials.self_deaf
     }
     pub fn begin_epoch(&mut self) {
         self.epoch += 1;
@@ -609,6 +614,23 @@ mod tests {
         assert!(s.send_mute());
         s.credentials.self_deaf = false;
         assert!(!s.send_mute());
+    }
+    #[test]
+    fn transport_ready_holds_both_audio_directions_until_join_controls_are_applied() {
+        let mut session = session();
+        session.credentials.self_mute = false;
+        session.credentials.self_deaf = false;
+        session.audio_control_pending = true;
+        session.session_description = true;
+        session.dave_ready = true;
+        assert!(session.establish());
+        assert!(session.send_mute() && session.output_deaf());
+
+        session.credentials.self_deaf = true;
+        session.audio_control_pending = false;
+        assert!(session.send_mute() && session.output_deaf());
+        session.credentials.self_deaf = false;
+        assert!(!session.send_mute() && !session.output_deaf());
     }
     #[test]
     fn no_false_peer_for_self_or_invalid_id() {

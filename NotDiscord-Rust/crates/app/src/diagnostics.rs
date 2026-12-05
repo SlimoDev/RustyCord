@@ -60,6 +60,43 @@ pub fn call_sources(ctx: &egui::Context, state: &notdiscord_core::models::AppSna
     if changed { log::record(Component::App, Code::CallSourcesState, Phase::Present, bits); }
 }
 
+/// Keep the handful of milestones needed to locate a failed join, without
+/// copying any endpoint, token, device, identifier or native error text.
+fn join_milestone(value: &Value) -> Option<Code> {
+    match (value["kind"].as_str()?, value["stage"].as_str()?) {
+        ("native", "audio-configured") => Some(Code::VoiceAudioConfigured),
+        ("voice", "ready-received") => Some(Code::VoiceServerReady),
+        ("voice", "udp-ready") => Some(Code::VoiceUdpReady),
+        ("voice", "mls-key-package-created") => Some(Code::VoiceKeyPrepared),
+        _ => None,
+    }
+}
+
+pub(crate) fn voice_failure(code: &str) -> (Code, Option<&'static str>) {
+    match code {
+        "VOICE_ENCRYPTION_TIMEOUT" => (Code::VoiceEncryptionTimeout, Some("Se agotó el tiempo de espera del cifrado de voz.")),
+        "MLS_FAILED" | "MLS_VALIDATION_FAILED" | "MLS_RESUME_INVALID" | "DAVE_REQUIRED"
+        | "DAVE_VERSION_UNSUPPORTED" | "INVALID_TRANSITION" | "UNSUPPORTED_ENCRYPTION" =>
+            (Code::VoiceEncryptionRejected, Some("El motor no pudo verificar el cifrado de la llamada.")),
+        "UDP_FAILED" | "UDP_TIMEOUT" =>
+            (Code::VoiceUdpFailed, Some("No se pudo establecer el transporte de audio por UDP.")),
+        "NATIVE_CALL_FAILED" | "INVALID_VOICE_ORDER" =>
+            (Code::VoiceNativeFailed, Some("El motor local no pudo preparar la sesión de voz.")),
+        _ => (Code::VoiceSessionFailed, None),
+    }
+}
+
+#[test]
+fn only_known_voice_milestones_and_failure_categories_are_retained() {
+    let mut v = serde_json::json!({"kind":"voice", "stage":"udp-ready", "endpoint":"synthetic-private"});
+    assert_eq!(join_milestone(&v), Some(Code::VoiceUdpReady));
+    v["kind"] = "stream".into();
+    assert_eq!(join_milestone(&v), None);
+    assert_eq!(voice_failure("synthetic-private"), (Code::VoiceSessionFailed, None));
+    assert_eq!(voice_failure("MLS_FAILED").0, Code::VoiceEncryptionRejected);
+    assert_eq!(voice_failure("UDP_FAILED").0, Code::VoiceUdpFailed);
+}
+
 pub fn media_event(value: &Value) {
     media_event_scoped(value, 0);
 }
@@ -81,7 +118,14 @@ pub fn media_event_scoped(value: &Value, scope: u64) {
         "voiceLedger"=>{
             if let Some(bits)=ledger_summary(value) {log::record(Component::Voice,Code::VoiceLedgerPending,Phase::Dispatch,bits);}
         },
+        "voiceState" if value["state"] == "error" => {
+            let (code, _) = voice_failure(value["reason"]["code"].as_str().unwrap_or_default());
+            log::record(Component::Voice,code,Phase::Stop,0);
+        }
         "mediaStage"=>{
+            if let Some(code) = join_milestone(value) {
+                log::record(Component::Voice,code,Phase::Connect,0);
+            }
             if let Some(summary)=voice_input_summary(value) {
                 log::record(Component::Voice,Code::VoiceInputState,Phase::Present,summary);
             }

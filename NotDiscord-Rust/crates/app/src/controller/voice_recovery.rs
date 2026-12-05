@@ -183,8 +183,12 @@ mod tests {
                 assert!(wire.try_recv().is_err());
                 c.voice_dispatch("VOICE_STATE_UPDATE", &left).await.unwrap();
             }
-            let (new_host, new_calls) = MediaBridge::fake(|command, _| match command {
+            let (new_host, new_calls) = MediaBridge::fake(|command, args| match command {
                 "connectVoice" => Ok(json!({"session":11,"state":"connecting"})),
+                "mute" => {
+                    assert_eq!(args, &json!({"mediaSession":11,"value":true,"deaf":true}));
+                    Ok(json!({}))
+                }
                 other => panic!("Unexpected capture, ring or engine command: {other}"),
             });
             c.media = Some(new_host);
@@ -210,11 +214,12 @@ mod tests {
             c.voice_dispatch("VOICE_STATE_UPDATE", &json!({"guild_id":guild,"user_id":"1","channel_id":"2","session_id":"fresh"})).await.unwrap();
             c.voice_dispatch("VOICE_SERVER_UPDATE", &json!({"guild_id":guild,"channel_id":"2","endpoint":"new.invalid","token":"synthetic-voice"})).await.unwrap();
             apply_reply(&mut c,&mut replies,"__voice-requested").await;
+            apply_reply(&mut c,&mut replies,"__voice-requested").await;
             c.media_event(connected(0,11)).await.unwrap();
             c.complete(stale, json!({"event":"fatal"})).await.unwrap();
             assert!(c.state.voice_connected && c.state.voice_encryption_ready);
             assert!(!c.state.camera_enabled && !c.state.screen_sharing);
-            assert_eq!(*new_calls.lock().unwrap(), ["connectVoice"]);
+            assert_eq!(*new_calls.lock().unwrap(), ["connectVoice", "mute"]);
             assert_eq!(*old_calls.lock().unwrap(), ["resumeVoice"]);
             assert!(wire.try_recv().is_err());
             c.stop_voice().await;
@@ -511,6 +516,30 @@ mod tests {
         task.abort();
     }
     #[tokio::test]
+    async fn cipher_timeout_during_join_gets_one_fresh_attempt_without_ringing() {
+        let (mut c, calls, mut wire, task) = fixture();
+        c.state.voice_encryption_ready = false;
+        let failure = json!({"event":"voiceState","state":"error","mediaSession":10,
+            "transportGeneration":0,"transportReady":true,"encryptionReady":false,
+            "reason":{"code":"VOICE_ENCRYPTION_TIMEOUT"}});
+        for code in ["MLS_VALIDATION_FAILED","DAVE_REQUIRED","MLS_FAILED"] {
+            let mut refused = failure.clone();
+            refused["reason"]["code"] = json!(code);
+            assert!(!fresh_candidate(&refused));
+        }
+        c.media_event(failure.clone()).await.unwrap();
+        assert!(!c.state.voice_encryption_ready);
+        pump(&mut c).await;
+        assert_eq!(*calls.lock().unwrap(), ["disconnect"]);
+        assert_eq!(wire.try_recv().unwrap()["op"], 4);
+        c.media_event(failure).await.unwrap();
+        pump(&mut c).await;
+        assert!(wire.try_recv().is_err());
+        assert!(c.voice_lifecycle.pending_ring.is_empty());
+        assert!(!c.state.voice_encryption_ready);
+        task.abort();
+    }
+    #[tokio::test]
     async fn fresh_mode_closes_old_native_owner_before_one_current_channel_state_and_new_credentials()
      {
         let (mut c, calls, mut wire, task) = fixture();
@@ -757,6 +786,7 @@ impl VoiceRecovery {
 fn safe_reason(value: &Value) -> String {
     // Fixed classes only; never preserve an arbitrary native/server payload.
     match value["reason"]["code"].as_str().unwrap_or("") {
+        "VOICE_ENCRYPTION_TIMEOUT" => "La negociación del audio cifrado agotó el tiempo de espera.",
         "VOICE_HEARTBEAT_TIMEOUT" => "El servidor de voz dejó de confirmar los latidos.",
         "VOICE_SOCKET_NETWORK" => "Se interrumpió la conexión de red del servidor de voz.",
         "VOICE_WRITE_TIMEOUT" => "La señalización de voz no terminó de escribirse a tiempo.",
@@ -771,6 +801,13 @@ fn safe_reason(value: &Value) -> String {
     .into()
 }
 fn fresh_candidate(value: &Value) -> bool {
+    // A timeout while waiting for the peer's keys has no usable cipher to
+    // resume. Use the same single, gated fresh allocation as a lost session.
+    // Never retry rejected keys, unsupported versions or a server removal.
+    if value["reason"]["code"] == "VOICE_ENCRYPTION_TIMEOUT" {
+        return value["state"] == "error" && value["transportReady"] == true
+            && value["encryptionReady"] == false && value["closeCode"].is_null();
+    }
     matches!(value["closeCode"].as_u64(), Some(4006 | 4009))
         || matches!(
             value["recoveryClass"].as_str(),
@@ -864,7 +901,7 @@ impl Controller {
         self.voice_lifecycle.camera_attempt = self.voice_lifecycle.camera_attempt.wrapping_add(1);
         self.voice_lifecycle.share_attempt = self.voice_lifecycle.share_attempt.wrapping_add(1);
         self.voice_lifecycle.join_wait = None;
-        self.voice_lifecycle.ptt_effective = false;
+        self.reset_voice_ptt();
         self.last_ptt = false;
         self.voice_lifecycle.input_capture = None;
         for person in self.call_people.values_mut() {

@@ -353,6 +353,9 @@ impl Host {
     fn reply(&mut self, id: Value, result: Result<Value>) {
         let key = id.to_string();
         self.pending.remove(&key);
+        // A synchronous inventory error can arrive before either callback.
+        self.inventory_parts.remove(&key);
+        self.configure_settings.remove(&key);
         match result {
             Ok(v) => self.emit(json!({"id":id,"ok":true,"result":v})),
             Err(e) => self.emit(json!({"id":id,"ok":false,"error":e.json()})),
@@ -979,7 +982,7 @@ impl Host {
                 self.conn_call(
                     id,
                     "setSelfDeafen",
-                    vec![json!(session.credentials.self_deaf)],
+                    vec![json!(session.output_deaf())],
                 )?;
                 self.input_mode(id, &session.settings)?;
                 self.conn_call(id, "setSelfMute", vec![json!(session.send_mute())])?;
@@ -1140,6 +1143,7 @@ impl Host {
         let id = self.sequence;
         let endpoint = credentials.endpoint.clone();
         let mut s = Session::new(id, credentials, self.settings.clone());
+        s.audio_control_pending = !stream && p["awaitAudioState"] == true;
         if !s.receive() && let Some(volumes)=p.get("participantVolumes") {
             let revision=p["userVolumesRevision"].as_u64().unwrap_or(0);
             if revision>=self.settings.user_volumes_revision {s.volumes=protocol::user_volumes(volumes)?;}
@@ -1414,7 +1418,7 @@ impl Host {
         self.conn_call(
             s.id,
             "setSelfDeafen",
-            vec![json!(s.credentials.self_deaf || self.mic_test.is_some())],
+            vec![json!(s.output_deaf() || self.mic_test.is_some())],
         )?;
         let mut transport=json!({"selfMute":true,"fec":true,"packetLossRate":0.3,"qos":true,"encodingVoiceBitRate":64000,"callBitRate":600000,"callMinBitRate":16000,"callMaxBitRate":10000000,"attenuation":false,"minimumJitterBufferLevel":0,"postponeDecodeLevel":100});
         let mode=if s.stream() {json!({"inputMode":1,"inputModeOptions":{"vadThreshold":-40,"vadAutoThreshold":3,"vadUseKrisp":false,"vadLeading":5,"vadTrailing":25}})} else {s.settings.mode()};
@@ -2320,44 +2324,52 @@ impl Host {
         let mut s = self.sessions.remove(&id).ok_or_else(MediaError::internal)?;
         let mut camera_started = false;
         let result = (|| match name {
-            "mute" => {
-                if !truthy(&p["value"]) {
-                    self.conn_call(id,"setPTTActive",vec![json!(false),json!(false),json!(false)])?;
-                    s.reset_input_activity();
+            "mute" | "deafen" => {
+                let update_deaf = name == "deafen" || p.get("mediaSession").is_some();
+                if let Some(session) = p.get("mediaSession") {
+                    if session.as_u64() != Some(id) || name != "mute"
+                        || !p["value"].is_boolean() || !p["deaf"].is_boolean()
+                    {
+                        return Err(MediaError::new("STALE_AUDIO_CONTROL", "The audio state does not belong to this voice session."));
+                    }
+                    s.credentials.self_mute = truthy(&p["value"]);
+                    s.credentials.self_deaf = truthy(&p["deaf"]);
+                    s.audio_control_pending = false;
+                } else if name == "mute" {
+                    s.credentials.self_mute = truthy(&p["value"]);
+                } else {
+                    s.credentials.self_deaf = truthy(&p["value"]);
                 }
-                s.credentials.self_mute = truthy(&p["value"]);
-                self.conn_call(
-                    id,
-                    "setSelfMute",
-                    vec![json!(s.send_mute() || self.mic_test.is_some())],
-                )?;
-                if s.credentials.self_mute && !s.connected {
+                // Before the UDP callback the session owns these preferences;
+                // that callback applies deafen and keeps transmit hard-muted.
+                if self.connections.contains_key(&id) && s.udp_deadline.is_none() {
+                    let muted = s.send_mute() || self.mic_test.is_some();
+                    let result = (|| {
+                        if muted {
+                            self.conn_call(id, "setSelfMute", vec![json!(true)])?;
+                        }
+                        self.conn_call(id, "setPTTActive", vec![json!(false), json!(false), json!(false)])?;
+                        if update_deaf {
+                            self.conn_call(id, "setSelfDeafen", vec![json!(s.output_deaf() || self.mic_test.is_some())])?;
+                        }
+                        if !muted {
+                            self.conn_call(id, "setSelfMute", vec![json!(false)])?;
+                        }
+                        Ok::<_, MediaError>(())
+                    })();
+                    if let Err(error) = result {
+                        self.fail(&mut s, error.clone());
+                        return Err(error);
+                    }
+                }
+                s.ptt_active = false;
+                s.reset_input_activity();
+                if (s.credentials.self_mute || s.output_deaf()) && !s.connected {
                     if let Some(v) = s.speaking_event(&s.credentials.user_id.clone(), false) {
                         self.emit(v);
                     }
                 }
-                if s.credentials.self_mute {self.transmit_gate(&mut s,false)?;s.reset_input_activity();}
-                Ok(Some(json!({"muted":s.credentials.self_mute})))
-            }
-            "deafen" => {
-                s.credentials.self_deaf = truthy(&p["value"]);
-                self.conn_call(
-                    id,
-                    "setSelfDeafen",
-                    vec![json!(s.credentials.self_deaf || self.mic_test.is_some())],
-                )?;
-                if s.credentials.self_deaf {self.transmit_gate(&mut s,false)?;s.reset_input_activity();}
-                self.conn_call(
-                    id,
-                    "setSelfMute",
-                    vec![json!(s.send_mute() || self.mic_test.is_some())],
-                )?;
-                if s.credentials.self_deaf && !s.connected {
-                    if let Some(v) = s.speaking_event(&s.credentials.user_id.clone(), false) {
-                        self.emit(v);
-                    }
-                }
-                Ok(Some(json!({"deafened":s.credentials.self_deaf})))
+                Ok(Some(json!({"muted":s.credentials.self_mute,"deafened":s.credentials.self_deaf})))
             }
             "ptt" => {
                 let active = p["active"].as_bool().ok_or_else(|| {
@@ -2472,7 +2484,7 @@ impl Host {
             let _ = self.stop_camera(&mut s);
             self.emit(json!({"event":"cameraState","token":s.camera_token,"mediaSession":s.id,"state":"error","reason":result.as_ref().err().map(|e|e.json())}));
         }
-        self.sessions.insert(id, s);
+        if !s.closed { self.sessions.insert(id, s); }
         result
     }
     fn stop_camera(&mut self, s: &mut Session) -> Result<()> {

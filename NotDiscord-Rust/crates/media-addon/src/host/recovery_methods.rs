@@ -140,7 +140,9 @@ impl Host {
         let close = failure.close_code.map(|code| code.value());
         self.emit(json!({"event":"transportError","mediaSession":id,"phase":failure.phase,
             "code":failure.error.code,"closeCode":close,"transportGeneration":generation}));
-        let resumable = class == RecoveryClass::ResumeCandidate && s.session_description
+        // resumeVoice also requires negotiated keys. Holding an unkeyed
+        // session here can never make it eligible once the socket is gone.
+        let resumable = class == RecoveryClass::ResumeCandidate && s.session_description && s.dave_ready
             && self.connections.contains_key(&id);
         if resumable {
             if let Err(error) = self.suspend_session(s, failure.error, close) { self.fail(s, error); }

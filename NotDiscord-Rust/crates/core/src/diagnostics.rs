@@ -16,7 +16,9 @@ pub enum Code { Started, CleanShutdown, PreviousUnclean, Recoverable, TaskFailed
     TransportClosed, TransportAlreadyClosed, TransportUtf8, TransportEndpoint, TransportFormat,
     ControlReadFailed, ControlWriteFailed, ControlTimeout, VideoPipeFailed, AppStartFailed, HostForcedStop, CallSourcesState, VoiceInputState,
     VoiceInputCaptureStarted, VoiceInputSample, VoiceInputCaptureFinished,
-    PowerSuspended, PowerResumed, PowerObserverUnavailable, GatewayExitCause, GatewayExitTiming, GatewayExitOwner, VoiceLedgerPending }
+    PowerSuspended, PowerResumed, PowerObserverUnavailable, GatewayExitCause, GatewayExitTiming, GatewayExitOwner, VoiceLedgerPending,
+    MediaCommandRejected, VoiceAudioConfigured, VoiceServerReady, VoiceUdpReady, VoiceKeyPrepared,
+    VoiceEncryptionTimeout, VoiceEncryptionRejected, VoiceUdpFailed, VoiceNativeFailed, VoiceSessionFailed }
 
 /// Exactly three fixed-size records per actual connection exit. The producer
 /// records before attempting actor delivery, so saturation is observable too.
@@ -27,6 +29,39 @@ pub fn gateway_exit(summary:crate::gateway::GatewayExit) {
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 pub enum Phase { Start, Stop, Connect, Read, Write, Enqueue, Heartbeat, Dispatch, Present, Persist, Unknown }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum MediaCommand { Capabilities, ConfigureAudio, ConnectVoice, AudioControl, Disconnect, SetVideoVisible }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum MediaRejectionCause {
+    InvalidArgument,
+    InvalidEndpoint,
+    SessionUnavailable,
+    InvalidAudioSetting,
+    InvalidVolume,
+    InvalidVolumeRevision,
+    InvalidStreamVolume,
+    InvalidSensitivity,
+    DaveUnavailable,
+    NativeCallFailed,
+    NativeTimeout,
+    NativeReleaseUnknown,
+    CloseBarrierBusy,
+    QueueLimit,
+    AccessDenied,
+    MediaFailed,
+    Unknown,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub struct MediaCommandRejection {
+    pub command: MediaCommand,
+    pub cause: MediaRejectionCause,
+}
+
 #[derive(Clone, Debug, Serialize)]
 pub struct Event {
     schema: u8, utc: String, monotonic_ms: u64, sequence: u64, version: String,
@@ -34,6 +69,8 @@ pub struct Event {
     correlation: u64, severity: &'static str, repetitions: u32, dropped_before: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     voice: Option<voice::VoiceRecord>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    media_rejection: Option<MediaCommandRejection>,
 }
 impl Event {
     /// Changes when the record gains a repetition, without comparing its fields.
@@ -205,8 +242,20 @@ impl Drop for Session {
     }
 }
 pub fn record(component: Component, code: Code, phase: Phase, correlation: u64) {
-    record_inner(component, code, phase, correlation, None);
+    record_inner(component, code, phase, correlation, None, None);
 }
+
+pub fn record_media_rejection(rejection: MediaCommandRejection) {
+    let phase = match rejection.command {
+        MediaCommand::Capabilities | MediaCommand::ConfigureAudio => Phase::Start,
+        MediaCommand::ConnectVoice => Phase::Connect,
+        MediaCommand::AudioControl => Phase::Dispatch,
+        MediaCommand::Disconnect => Phase::Stop,
+        MediaCommand::SetVideoVisible => Phase::Present,
+    };
+    record_inner(Component::Media, Code::MediaCommandRejected, phase, 0, None, Some(rejection));
+}
+
 /// A separately typed payload, never a native JSON object or an identifier.
 pub fn record_voice(record: voice::VoiceRecord) {
     if !record.valid() { return; }
@@ -215,16 +264,23 @@ pub fn record_voice(record: voice::VoiceRecord) {
         voice::VoiceRecord::Sample { sample } => (Code::VoiceInputSample, Phase::Present, sample.capture),
         voice::VoiceRecord::End { capture, .. } => (Code::VoiceInputCaptureFinished, Phase::Stop, *capture),
     };
-    record_inner(Component::Voice, code, phase, capture, Some(record));
+    record_inner(Component::Voice, code, phase, capture, Some(record), None);
 }
-fn record_inner(component: Component, code: Code, phase: Phase, correlation: u64, voice: Option<voice::VoiceRecord>) {
+fn record_inner(
+    component: Component,
+    code: Code,
+    phase: Phase,
+    correlation: u64,
+    voice: Option<voice::VoiceRecord>,
+    media_rejection: Option<MediaCommandRejection>,
+) {
     let Some(recorder)=RECORDER.get() else { return; };
     let event=Event {schema:1,utc:chrono::Utc::now().to_rfc3339(),monotonic_ms:recorder.start.elapsed().as_millis().min(u64::MAX as u128) as u64,
         sequence:recorder.sequence.fetch_add(1,Ordering::Relaxed),version:recorder.version.clone(),build:option_env!("NOTDISCORD_BUILD_ID").filter(|id|matches!(id.len(),40|64)&&id.bytes().all(|b|b.is_ascii_hexdigit())),component,code,phase,correlation,
-        severity:match code {Code::Panic|Code::HostExited|Code::TaskFailed|Code::AppStartFailed=>"error",Code::Started|Code::CleanShutdown|Code::MenuOpened|Code::MenuDemand|Code::VisibilityChanged|Code::FocusChanged|Code::ToastQueued|Code::ToastActivated|Code::SoundQueued|Code::CallSourcesState|Code::VoiceInputState|Code::VoiceInputCaptureStarted|Code::VoiceInputSample|Code::VoiceInputCaptureFinished|Code::PowerSuspended|Code::PowerResumed|Code::GatewayExitCause|Code::GatewayExitTiming|Code::GatewayExitOwner=>"info",_=>"warning"},
-        repetitions:1,dropped_before:recorder.dropped.swap(0,Ordering::Relaxed),voice};
+        severity:match code {Code::Panic|Code::HostExited|Code::TaskFailed|Code::AppStartFailed=>"error",Code::Started|Code::CleanShutdown|Code::MenuOpened|Code::MenuDemand|Code::VisibilityChanged|Code::FocusChanged|Code::ToastQueued|Code::ToastActivated|Code::SoundQueued|Code::CallSourcesState|Code::VoiceAudioConfigured|Code::VoiceServerReady|Code::VoiceUdpReady|Code::VoiceKeyPrepared|Code::VoiceInputState|Code::VoiceInputCaptureStarted|Code::VoiceInputSample|Code::VoiceInputCaptureFinished|Code::PowerSuspended|Code::PowerResumed|Code::GatewayExitCause|Code::GatewayExitTiming|Code::GatewayExitOwner=>"info",_=>"warning"},
+        repetitions:1,dropped_before:recorder.dropped.swap(0,Ordering::Relaxed),voice,media_rejection};
     if let Ok(mut ring)=recorder.ring.try_lock() {
-        if let Some(last)=ring.back_mut() && last.component==component && last.code==code && last.phase==phase && last.correlation==correlation && last.voice==event.voice && event.monotonic_ms.saturating_sub(last.monotonic_ms)<1000 {
+        if let Some(last)=ring.back_mut() && last.component==component && last.code==code && last.phase==phase && last.correlation==correlation && last.voice==event.voice && last.media_rejection==event.media_rejection && event.monotonic_ms.saturating_sub(last.monotonic_ms)<1000 {
             last.repetitions=last.repetitions.saturating_add(1);last.dropped_before=last.dropped_before.saturating_add(event.dropped_before);return;
         }
         if ring.len()==256 {ring.pop_front();} ring.push_back(event.clone());

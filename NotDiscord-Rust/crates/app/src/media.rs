@@ -1,4 +1,7 @@
 //! Private, bounded IPC. Operational rejections never terminate a working call.
+use notdiscord_core::diagnostics::{
+    MediaCommand, MediaCommandRejection, MediaRejectionCause, record_media_rejection,
+};
 use notdiscord_core::video::{
     HEADER_LEN, LatestFrames, SharedVideoFrames, VideoFrame, decode_header,
 };
@@ -355,7 +358,7 @@ impl MediaBridge {
             return Err("El host multimedia se cerró.".into());
         }
         if cancel.as_ref().is_some_and(tokio_util::sync::CancellationToken::is_cancelled) {
-            return Err("Se canceló la selección multimedia.".into());
+            return Err(MEDIA_COMMAND_CANCELLED.into());
         }
         let permit = if kind == "stopMediaPreview" {
             // A preview already accepted by the host keeps its owner until a
@@ -423,7 +426,7 @@ impl MediaBridge {
         tokio::spawn(async move {
             while let Some(r) = rx.recv().await {
                 if r.revoked() {
-                    let _ = r.done.send(Err("Se canceló la selección multimedia.".into()));
+                    let _ = r.done.send(Err(MEDIA_COMMAND_CANCELLED.into()));
                     continue;
                 }
                 record.lock().unwrap().push(r.kind.clone());
@@ -649,6 +652,8 @@ async fn read_video_failure(receiver:&mut Option<oneshot::Receiver<String>>)->St
     *receiver=None;
     std::future::pending().await
 }
+pub(crate) const MEDIA_COMMAND_CANCELLED: &str = "Se canceló la selección multimedia.";
+
 fn command_failure(command: &str, error: &Value) -> String {
     let code = error["code"].as_str().unwrap_or("");
     if matches!(command, "listCameras" | "listSources")
@@ -656,7 +661,74 @@ fn command_failure(command: &str, error: &Value) -> String {
     {
         return "ACCESS_DENIED: El sistema denegó el inventario de fuentes.".into();
     }
-    "No se pudo completar la operación multimedia.".into()
+    let Some(rejection) = classify_media_rejection(command, code) else {
+        return "No se pudo completar la operación multimedia.".into();
+    };
+    record_media_rejection(rejection);
+    media_rejection_message(rejection).into()
+}
+
+fn classify_media_rejection(command: &str, code: &str) -> Option<MediaCommandRejection> {
+    use MediaCommand::*;
+    use MediaRejectionCause::*;
+
+    let command = match command {
+        "capabilities" => Capabilities,
+        "configureAudio" => ConfigureAudio,
+        "connectVoice" => ConnectVoice,
+        "mute" | "deafen" => AudioControl,
+        "disconnect" => Disconnect,
+        "setVideoVisible" => SetVideoVisible,
+        _ => return None,
+    };
+    let cause = match code {
+        "INVALID_ARGUMENT" => InvalidArgument,
+        "INVALID_ENDPOINT" => InvalidEndpoint,
+        "NOT_IN_VOICE" | "INVALID_VOICE_ORDER" | "VOICE_NOT_CONNECTED" => SessionUnavailable,
+        "INVALID_AUDIO_SETTING" => InvalidAudioSetting,
+        "INVALID_VOLUME" => InvalidVolume,
+        "INVALID_VOLUME_REVISION" => InvalidVolumeRevision,
+        "INVALID_STREAM_VOLUME" => InvalidStreamVolume,
+        "INVALID_SENSITIVITY" => InvalidSensitivity,
+        "DAVE_UNAVAILABLE" => DaveUnavailable,
+        "NATIVE_CALL_FAILED" => NativeCallFailed,
+        "NATIVE_TIMEOUT" => NativeTimeout,
+        "NATIVE_RELEASE_UNKNOWN" => NativeReleaseUnknown,
+        "CLOSE_BARRIER_BUSY" => CloseBarrierBusy,
+        "QUEUE_LIMIT" => QueueLimit,
+        "ACCESS_DENIED" | "PERMISSION_DENIED" | "E_ACCESSDENIED" | "0x80070005" => AccessDenied,
+        "MEDIA_FAILED" => MediaFailed,
+        _ => Unknown,
+    };
+    Some(MediaCommandRejection { command, cause })
+}
+
+fn media_rejection_message(rejection: MediaCommandRejection) -> &'static str {
+    use MediaCommand::*;
+    use MediaRejectionCause::*;
+
+    match (rejection.command, rejection.cause) {
+        (ConnectVoice, InvalidEndpoint) => "La dirección del servidor de voz recibida de Discord no es válida.",
+        (ConnectVoice, InvalidArgument) => "El motor rechazó los datos de la sesión de voz.",
+        (ConnectVoice, InvalidVolume | InvalidVolumeRevision) => "El motor rechazó los ajustes de volumen de los participantes.",
+        (ConfigureAudio, InvalidArgument | InvalidAudioSetting | InvalidVolume
+            | InvalidVolumeRevision | InvalidStreamVolume | InvalidSensitivity) => {
+            "El motor rechazó la configuración de audio guardada."
+        }
+        (Capabilities | ConnectVoice, DaveUnavailable) => "El motor no admite el cifrado DAVE requerido para la llamada.",
+        (ConnectVoice | Disconnect, NativeReleaseUnknown | CloseBarrierBusy) => {
+            "El motor todavía no ha confirmado el cierre de la conexión de voz anterior."
+        }
+        (_, AccessDenied) => "El sistema denegó el acceso al motor multimedia.",
+        (_, QueueLimit) => "El motor multimedia está ocupado. Vuelve a intentarlo.",
+        (ConfigureAudio, NativeTimeout) => "El motor tardó demasiado en confirmar la configuración de audio.",
+        (AudioControl, _) => "No se pudo confirmar el estado del micrófono y del sonido. Se cerró el audio por seguridad.",
+        (Capabilities, _) => "No se pudo comprobar si el motor local admite llamadas.",
+        (ConfigureAudio, _) => "El motor local no pudo preparar el audio de la llamada.",
+        (ConnectVoice, _) => "El motor local no pudo iniciar la conexión de voz.",
+        (Disconnect, _) => "El motor local no confirmó la desconexión de voz.",
+        (SetVideoVisible, _) => "El motor local no pudo preparar la vista de vídeo.",
+    }
 }
 async fn serve_scoped<R,W>(mut reader:BufReader<R>,mut writer:W,mut requests:mpsc::Receiver<Request>,events:events::Sender,frames:Option<SharedVideoFrames>,video_namespace:u64,diagnostic_scope:u64,mut video_failure:Option<oneshot::Receiver<String>>)->ControlExit
 where R:AsyncRead+Unpin,W:AsyncWrite+Unpin {
@@ -670,7 +742,7 @@ where R:AsyncRead+Unpin,W:AsyncWrite+Unpin {
         tokio::select! {
          message=read_video_failure(&mut video_failure)=>break ControlExit::new("VIDEO_PIPE_FAILED",message,false),
          request=requests.recv()=>{let Some(request)=request else{break ControlExit::new("HOST_COMMANDS_CLOSED","El canal de órdenes se cerró.",true)};
-          if request.revoked() {let _=request.done.send(Err("Se canceló la selección multimedia.".into()));continue;}
+          if request.revoked() {let _=request.done.send(Err(MEDIA_COMMAND_CANCELLED.into()));continue;}
           sequence+=1;let id=sequence.to_string();let mut bytes=json!({"id":id,"command":request.kind,"params":request.args}).to_string().into_bytes();if bytes.len()>MAX_REQUEST{let _=request.done.send(Err("Solicitud multimedia demasiado grande.".into()));continue}
           // Authorize immediately before writing the enable command. The first
           // raw frame may precede its JSON response on the independent lane.
@@ -988,6 +1060,41 @@ mod tests {
         assert!(command_failure("listSources", &error).starts_with("ACCESS_DENIED:"));
         assert!(!command_failure("listSources", &error).contains("synthetic private name"));
         assert!(!command_failure("startCamera", &error).contains("ACCESS_DENIED"));
+    }
+
+    #[test]
+    fn voice_ipc_rejections_keep_the_operation_and_a_fixed_cause() {
+        let cases = [
+            ("capabilities", "MEDIA_FAILED", "No se pudo comprobar si el motor local admite llamadas."),
+            ("configureAudio", "NATIVE_CALL_FAILED", "El motor local no pudo preparar el audio de la llamada."),
+            ("configureAudio", "INVALID_SENSITIVITY", "El motor rechazó la configuración de audio guardada."),
+            ("connectVoice", "INVALID_ENDPOINT", "La dirección del servidor de voz recibida de Discord no es válida."),
+            ("connectVoice", "DAVE_UNAVAILABLE", "El motor no admite el cifrado DAVE requerido para la llamada."),
+            ("disconnect", "NATIVE_RELEASE_UNKNOWN", "El motor todavía no ha confirmado el cierre de la conexión de voz anterior."),
+        ];
+        for (command, code, expected) in cases {
+            let reply = json!({"code":code,"message":"synthetic private device or token"});
+            assert_eq!(command_failure(command, &reply), expected);
+        }
+    }
+
+    #[test]
+    fn voice_ipc_diagnostics_serialize_only_the_known_command_and_cause() {
+        let arbitrary = "SYNTHETIC-PRIVATE-123";
+        let reply = json!({"code":arbitrary,"message":arbitrary,"phase":arbitrary});
+        assert_eq!(
+            command_failure("connectVoice", &reply),
+            "El motor local no pudo iniciar la conexión de voz."
+        );
+        assert!(classify_media_rejection(arbitrary, "INVALID_ENDPOINT").is_none());
+        assert_eq!(
+            serde_json::to_value(classify_media_rejection("connectVoice", arbitrary).unwrap()).unwrap(),
+            json!({"command":"connectVoice","cause":"UNKNOWN"})
+        );
+        assert_eq!(
+            serde_json::to_value(classify_media_rejection("connectVoice", "INVALID_ENDPOINT").unwrap()).unwrap(),
+            json!({"command":"connectVoice","cause":"INVALID_ENDPOINT"})
+        );
     }
 
     #[tokio::test]

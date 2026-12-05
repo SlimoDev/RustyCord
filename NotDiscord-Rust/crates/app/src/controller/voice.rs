@@ -151,6 +151,9 @@ pub(super) struct VoiceLifecycle {
     early_watch_errors: HashMap<u64, Value>,
     stream_viewers: HashMap<String, HashSet<String>>,
     native_voice: Option<u64>,
+    native_voice_audio: Option<VoiceAudio>,
+    pending_voice_audio: Option<PendingVoiceAudio>,
+    gateway_voice_audio: Option<VoiceAudio>,
     native_share: Option<u64>,
     early_voice: Option<Value>,
     early_share: Option<Value>,
@@ -170,6 +173,7 @@ pub(super) struct VoiceLifecycle {
     acl_checked_at: Option<Instant>,
     last_permissions: Option<(bool, bool, bool)>,
     ptt_effective: bool,
+    ptt_activation: tokio_util::sync::CancellationToken,
     volume_sequence: u64,
     user_volumes_revision: u64,
     stream_volume_revision: u64,
@@ -215,6 +219,15 @@ struct VoicePermissionScope {account:String,guild:String,channel:String,attempt:
 struct VoiceJoinWait {
     phase: VoiceJoinPhase,
     deadline: Instant,
+}
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct VoiceAudio {
+    mute: bool,
+    deaf: bool,
+}
+struct PendingVoiceAudio {
+    audio: VoiceAudio,
+    cancel: tokio_util::sync::CancellationToken,
 }
 #[derive(Clone, Copy)]
 enum VoiceJoinPhase { Preflight, MediaHost, Gateway, Transport }
@@ -320,7 +333,7 @@ fn unwrapped(value: &Value) -> Result<Value, String> {
     } else {
         Err(value["error"]
             .as_str()
-            .unwrap_or("No se pudo completar la operación multimedia.")
+            .unwrap_or("La aplicación no recibió una confirmación válida del motor multimedia.")
             .to_owned())
     }
 }
@@ -594,6 +607,58 @@ impl Controller {
     }
     fn effective_voice_mute(&self) -> bool {
         self.state.self_mute || self.state.self_deaf || !self.voice_permissions().1
+    }
+    fn gateway_audio(&self) -> VoiceAudio {
+        VoiceAudio { mute: self.effective_voice_mute(), deaf: self.state.self_deaf }
+    }
+    fn native_audio(&self) -> VoiceAudio {
+        // The host already holds temporary mute and deafen for a mic test.
+        let deaf = self.voice_lifecycle.mic_prior_deaf.unwrap_or(self.state.self_deaf);
+        VoiceAudio { mute: self.state.self_mute || deaf || !self.voice_permissions().1, deaf }
+    }
+    fn reset_native_voice_audio(&mut self) {
+        if let Some(pending) = self.voice_lifecycle.pending_voice_audio.take() {
+            pending.cancel.cancel();
+        }
+        self.voice_lifecycle.native_voice_audio = None;
+        self.reset_voice_ptt();
+    }
+    fn reset_voice_ptt(&mut self) {
+        self.voice_lifecycle.ptt_activation.cancel();
+        self.voice_lifecycle.ptt_activation = tokio_util::sync::CancellationToken::new();
+        self.voice_lifecycle.ptt_effective = false;
+    }
+    async fn sync_voice_audio(&mut self) -> Result<(), String> {
+        let Some(session) = self.voice_lifecycle.native_voice else { return Ok(()); };
+        let audio = self.native_audio();
+        if let Some(pending) = &self.voice_lifecycle.pending_voice_audio {
+            // Keep a pending restriction. Revoke a stale release if the pipe
+            // has not emitted it, then wait for its actual terminal result.
+            if (!pending.audio.mute && audio.mute) || (!pending.audio.deaf && audio.deaf) {
+                pending.cancel.cancel();
+            }
+            return Ok(());
+        }
+        if self.voice_lifecycle.native_voice_audio == Some(audio) {
+            if self.voice_lifecycle.gateway_voice_audio != Some(self.gateway_audio()) {
+                self.voice_gateway().await?;
+            }
+            return Ok(());
+        }
+        let media = self.media.clone().ok_or("El host multimedia no está disponible.")?;
+        // The native audio update clears the PTT gate. A queued key press from
+        // before this change must not reopen it after the update.
+        self.reset_voice_ptt();
+        let cancel = tokio_util::sync::CancellationToken::new();
+        self.voice_lifecycle.pending_voice_audio = Some(PendingVoiceAudio { audio, cancel: cancel.clone() });
+        let mut done = UiAction::id("__voice-requested", "audio");
+        done.extra = self.meta().to_string();
+        done.channel_id = session.to_string();
+        let args = json!({"mediaSession":session,"value":audio.mute,"deaf":audio.deaf});
+        self.launch(done, None, async move {
+            Ok(wrapped(media.command_scoped("mute", args, Some(cancel)).await))
+        });
+        Ok(())
     }
     fn require_voice_video(&self) -> Result<(), String> {
         if self.voice_permissions().2 { Ok(()) } else {
@@ -1031,10 +1096,19 @@ impl Controller {
         }
     }
     pub(super) fn update_ptt(&mut self, active: bool) {
-        let active = active && self.voice_permissions().1 && !self.state.self_mute && !self.state.self_deaf;
+        let active = active && self.voice_permissions().1 && !self.state.self_mute && !self.state.self_deaf
+            && self.voice_lifecycle.pending_voice_audio.is_none();
         if active == self.voice_lifecycle.ptt_effective { return; }
         self.voice_lifecycle.ptt_effective = active;
-        let _ = self.launch_media("__voice-data", "ptt", "ptt", json!({"active":active}));
+        if let Some(media) = self.media.clone() {
+            let cancel = active.then(|| self.voice_lifecycle.ptt_activation.clone());
+            let mut done = UiAction::id("__voice-data", "ptt");
+            done.extra = self.meta().to_string();
+            if !active { done.text = "release".into(); }
+            self.launch(done, None, async move {
+                Ok(wrapped(media.command_scoped("ptt", json!({"active":active}), cancel).await))
+            });
+        }
         if self.state.voice_connected && self.voice_permissions().1 && !self.state.self_mute && !self.state.self_deaf {
             self.data("sound", json!({"event":if active {"ptt_activate"} else {"ptt_deactivate"}}));
         }
@@ -1422,6 +1496,7 @@ impl Controller {
             self.refresh_call();
             let gateway = self.gateway.clone().ok_or("Gateway no disponible.")?;
             let command = self.voice_state_update(false);
+            self.voice_lifecycle.gateway_voice_audio = Some(self.gateway_audio());
             let mut done = UiAction::id("__voice-requested", "gateway");
             done.extra = self.meta().to_string();
             self.launch(done, None, async move {
@@ -1440,6 +1515,29 @@ impl Controller {
             || meta["voice"].as_u64() != Some(self.voice_attempt)
         {
             return Ok(());
+        }
+        if action.kind == "__voice-data" && action.id == "ptt" && let Err(error) = unwrapped(&value) {
+            if error == crate::media::MEDIA_COMMAND_CANCELLED { return Ok(()); }
+            if action.text == "release" {
+                self.voice_failed(&action).await;
+                return Err(error);
+            }
+        }
+        if action.kind == "__voice-requested" && action.id == "audio" {
+            if action.channel_id.parse::<u64>().ok() != self.voice_lifecycle.native_voice {
+                return Ok(());
+            }
+            let Some(pending) = self.voice_lifecycle.pending_voice_audio.take() else { return Ok(()); };
+            match unwrapped(&value) {
+                Ok(_) => self.voice_lifecycle.native_voice_audio = Some(pending.audio),
+                Err(error) if pending.cancel.is_cancelled() && error == crate::media::MEDIA_COMMAND_CANCELLED => {},
+                Err(error) => {
+                    self.stop_voice().await;
+                    self.report_voice_error(&error);
+                    return Err(error);
+                }
+            }
+            return self.sync_voice_audio().await;
         }
         if meta.get("receiver").is_some() && meta["receiver"].as_u64()!=Some(self.voice_lifecycle.receiver_epoch) {return Ok(());}
         if action.kind == "__voice-data" && action.id == "call-source-picker" {
@@ -1565,10 +1663,15 @@ impl Controller {
         match action.kind.as_str() {
             "__voice-requested" => {
                 if action.id == "transport" {
-                    self.voice_lifecycle.native_voice = result["session"].as_u64();
+                    let Some(session) = result["session"].as_u64().filter(|session| *session > 0) else {
+                        self.stop_voice().await;
+                        return Err("El motor no confirmó la sesión de voz.".into());
+                    };
+                    self.voice_lifecycle.native_voice = Some(session);
                     if let Some(early) = self.voice_lifecycle.early_voice.take() {
                         self.media_event(early).await?;
                     }
+                    self.sync_voice_audio().await?;
                 }
             }
             "__voice-share" => {
@@ -1918,7 +2021,6 @@ impl Controller {
         }
         self.voice_lifecycle.mic_active = false;
         self.voice_lifecycle.mic_error = None;
-        self.voice_lifecycle.ptt_effective = false;
         self.voice_lifecycle.mic_attempt += 1;
         self.data(
             "mic-test",
@@ -1950,6 +2052,8 @@ impl Controller {
             }
         }
         self.voice_lifecycle.native_voice = None;
+        self.reset_native_voice_audio();
+        self.voice_lifecycle.gateway_voice_audio = None;
         self.voice_lifecycle.native_share = None;
         self.voice_lifecycle.active_acl=None;
         self.voice_lifecycle.active_channel=Value::Null;
@@ -2391,15 +2495,9 @@ impl Controller {
             self.voice_lifecycle.acl_checked_at = Some(Instant::now());
             let permissions = self.voice_permissions();
             if !permissions.0 { self.stop_voice().await; return Err("Se perdió el permiso para conectar al canal de voz.".into()); }
-            // connectVoice establishes the initial mute before opening audio.
-            // Sending a mute command before that native session exists would
-            // return NOT_IN_VOICE and incorrectly cancel every guild join.
-            if self.state.voice_connected && self.voice_lifecycle.last_permissions != Some(permissions) {
+            if self.voice_lifecycle.native_voice.is_some() && self.voice_lifecycle.last_permissions != Some(permissions) {
                 self.voice_lifecycle.last_permissions = Some(permissions);
-                // The host already hard-mutes an active local test. Keep its
-                // saved post-test mute independent of temporary UI deafen.
-                let mute=self.state.self_mute||self.voice_lifecycle.mic_prior_deaf.unwrap_or(self.state.self_deaf)||!permissions.1;
-                self.launch_media("__voice-data","permission-mute","mute",json!({"value":mute}))?;
+                self.sync_voice_audio().await?;
                 if !permissions.2 {
                     self.deny_call_source_picker();
                     if self.state.camera_enabled || self.state.camera_preparing {
@@ -2409,7 +2507,6 @@ impl Controller {
                         self.stop_share().await?;
                     }
                 }
-                self.voice_gateway().await?;
                 self.refresh_call();
             }
         }
@@ -2878,28 +2975,9 @@ impl Controller {
                     &self.data.join("audio-settings.json"),
                     &json!({"mute":self.state.self_mute,"deaf":self.state.self_deaf}),
                 );
-                if !self.voice_channel.is_empty() {
-                    if let Some(media) = self.media.clone() {
-                        let mute = self.effective_voice_mute();
-                        let deaf = self.state.self_deaf;
-                        let mut done = UiAction::id("__voice-requested", "audio");
-                        done.extra = self.meta().to_string();
-                        self.launch(done, None, async move {
-                            Ok(wrapped(
-                                async {
-                                    media.command("mute", json!({"value":mute})).await?;
-                                    media.command("deafen", json!({"value":deaf})).await?;
-                                    Ok(json!({}))
-                                }
-                                .await,
-                            ))
-                        });
-                    }
-                    self.voice_gateway().await?;
-                    self.sync_receiver_settings();
-                }
                 self.refresh_call();
                 self.sync_receiver_settings();
+                self.sync_voice_audio().await?;
             }
             "media-settings" | "list-devices" => {
                 if self.voice_lifecycle.inventory_pending && self.media.is_some() { return Ok(true); }
@@ -3106,21 +3184,23 @@ impl Controller {
         Ok(true)
     }
     fn voice_state_update(&self, video: bool) -> GatewayCommand {
+        let VoiceAudio { mute, deaf } = self.gateway_audio();
         GatewayCommand::VoiceState {
             guild_id: (!self.voice_guild.is_empty()).then(|| self.voice_guild.clone()),
             channel_id: (!self.voice_channel.is_empty()).then(|| self.voice_channel.clone()),
-            mute: self.effective_voice_mute(),
-            deaf: self.state.self_deaf,
+            mute,
+            deaf,
             video,
         }
     }
-    async fn voice_gateway(&self) -> Result<(), String> {
+    async fn voice_gateway(&mut self) -> Result<(), String> {
         if self.voice_lifecycle.rejoin.is_some() {return Ok(());}
         if let Some(g) = &self.gateway {
             g.send(self.voice_state_update(self.state.camera_enabled))
                 .await
                 .map_err(|e| e.to_string())?;
         }
+        self.voice_lifecycle.gateway_voice_audio = Some(self.gateway_audio());
         Ok(())
     }
     pub(super) async fn voice_dispatch(&mut self, kind: &str, value: &Value) -> Result<(), String> {
@@ -3391,7 +3471,9 @@ impl Controller {
         {
             return Ok(());
         }
-        let args = json!({"userId":self.me(),"guildId":if self.voice_guild.is_empty(){Value::Null}else{json!(self.voice_guild)},"channelId":self.voice_channel,"sessionId":self.voice_session,"voiceToken":self.voice_token,"endpoint":self.voice_endpoint,"selfMute":self.effective_voice_mute(),"selfDeaf":self.state.self_deaf,"participantVolumes":self.media_preferences.user_volumes,"userVolumesRevision":self.voice_lifecycle.user_volumes_revision});
+        self.reset_native_voice_audio();
+        let audio = self.native_audio();
+        let args = json!({"userId":self.me(),"guildId":if self.voice_guild.is_empty(){Value::Null}else{json!(self.voice_guild)},"channelId":self.voice_channel,"sessionId":self.voice_session,"voiceToken":self.voice_token,"endpoint":self.voice_endpoint,"selfMute":audio.mute,"selfDeaf":audio.deaf,"awaitAudioState":true,"participantVolumes":self.media_preferences.user_volumes,"userVolumesRevision":self.voice_lifecycle.user_volumes_revision});
         self.launch_media("__voice-requested", "transport", "connectVoice", args)?;
         self.voice_started = true;
         self.wait_voice_join(VoiceJoinPhase::Transport, 45);
@@ -3948,7 +4030,8 @@ impl Controller {
                 }
                 if matches!(state.as_str(), "error" | "disconnected") {
                     self.stop_voice().await;
-                    let reason=parsing::limited(value["reason"]["message"].as_str().unwrap_or("La conexión de voz terminó."),256);
+                    let (_, explanation) = crate::diagnostics::voice_failure(value["reason"]["code"].as_str().unwrap_or_default());
+                    let reason=parsing::limited(explanation.or_else(||value["reason"]["message"].as_str()).unwrap_or("La conexión de voz terminó."),256);
                     self.report_voice_error(&format!("{reason} Puedes volver a unirte para abrir una sesión nueva."));
                 } else if self.pending_video && self.state.voice_connected {
                     self.pending_video = false;
@@ -4110,7 +4193,10 @@ impl Controller {
                 if value["muted"]==true {
                     self.state.self_mute=true;
                     let _=storage::save_json(&self.data.join("audio-settings.json"),&json!({"mute":true,"deaf":self.state.self_deaf}));
-                    let _=self.voice_gateway().await;
+                    self.reset_voice_ptt();
+                    let audio = self.native_audio();
+                    self.voice_lifecycle.native_voice_audio = Some(audio);
+                    let _ = self.sync_voice_audio().await;
                     self.refresh_call();
                     self.status("El control de entrada falló y el micrófono quedó silenciado. El audio recibido continúa; puedes activar el micrófono para reintentar.");
                 }
@@ -4180,7 +4266,7 @@ impl Controller {
             // Native stopMicTest resets setPTTActive. A no-op stop when no
             // test existed must keep the edge state until the real release.
             self.last_ptt = false;
-            self.voice_lifecycle.ptt_effective = false;
+            self.reset_voice_ptt();
             self.state.self_deaf = previous;
         }
         self.data("mic-test",json!({"active":false,"pending":false,"error":self.voice_lifecycle.mic_error,"level":0,"db":-100,"token":self.voice_lifecycle.mic_attempt,"localOnly":true,"temporaryDeaf":false}));
@@ -4673,9 +4759,144 @@ mod tests {
         assert!(c.voice_lifecycle.last_permissions.is_none());
         assert!(!c.voice_channel.is_empty());
         c.state.voice_connected=true; c.voice_lifecycle.acl_checked_at=None;
+        c.voice_lifecycle.native_voice=Some(10);
         c.resume_pending_views().await.unwrap();
         wait_calls(&calls,1).await;
         assert_eq!(c.voice_lifecycle.last_permissions,Some((true,false,false)));
+    }
+    #[tokio::test]
+    async fn audio_controls_across_join_are_serialized_for_direct_group_and_guild_calls() {
+        for kind in ["dm", "group", "voice"] {
+            let (mut controller, _, mut replies) = target();
+            controller.voice_channel.clear();
+            controller.voice_session.clear();
+            controller.api = Some(Api::new("SYNTHETIC-OFFLINE-ONLY-NOT-A-USER-ACCOUNT".into()).unwrap());
+            let (gateway, mut wire, task) = GatewayHandle::offline_recorder(controller.api.as_ref().unwrap().safety());
+            controller.gateway = Some(gateway.clone());
+            let item = NavItem { id: "200".into(), kind: kind.into(), ..Default::default() };
+            if kind == "voice" {
+                guild_permissions_fixture(&mut controller, (1 << 10) | (1 << 20) | (1 << 21) | (1 << 9));
+                controller.state.channels.push(item);
+            } else {
+                controller.state.direct_messages.push(item);
+                controller.voice_lifecycle.preflight_fixture = Some(("200".into(), json!({"ringable":false,"recipients":[{"id":"300"}]})));
+            }
+            let arguments = Arc::new(Mutex::new(Vec::new()));
+            let capture = arguments.clone();
+            let (media, calls) = MediaBridge::fake(move |command, args| {
+                let result = match command {
+                    "connectVoice" => json!({"session":42}),
+                    "mute" => json!({"muted":args["value"],"deafened":args["deaf"]}),
+                    _ => panic!("Unexpected synthetic command: {command}"),
+                };
+                capture.lock().unwrap().push(args.clone());
+                Ok(result)
+            });
+            controller.media = Some(media);
+
+            controller.join_voice("200", false).await.unwrap();
+            controller.media_action(&UiAction::new("mute")).await.unwrap();
+            reply(&mut controller, &mut replies).await.unwrap();
+            reply_named(&mut controller, &mut replies, "gateway").await;
+            let joined = tokio::time::timeout(Duration::from_secs(1), wire.recv()).await.unwrap().unwrap();
+            assert_eq!(joined["d"]["self_mute"], true, "{kind}");
+            assert_eq!(joined["d"]["self_deaf"], false, "{kind}");
+
+            controller.media_action(&UiAction::new("mute")).await.unwrap();
+            assert!(calls.lock().unwrap().is_empty(), "{kind}");
+            assert!(wire.try_recv().is_err(), "{kind}");
+            let guild = controller.voice_guild.clone();
+            controller.voice_dispatch("VOICE_STATE_UPDATE", &json!({"guild_id":guild,"user_id":"100","channel_id":"200","session_id":"synthetic-session"})).await.unwrap();
+            controller.voice_dispatch("VOICE_SERVER_UPDATE", &json!({"guild_id":guild,"channel_id":"200","endpoint":"offline.discord.media","token":"synthetic-token"})).await.unwrap();
+            wait_named_calls(&calls, "connectVoice", 1).await;
+            assert_eq!(arguments.lock().unwrap()[0]["selfMute"], false, "{kind}");
+            assert_eq!(arguments.lock().unwrap()[0]["awaitAudioState"], true, "{kind}");
+
+            controller.media_action(&UiAction::new("deafen")).await.unwrap();
+            assert_eq!(calls.lock().unwrap().as_slice(), ["connectVoice"], "{kind}");
+            assert!(wire.try_recv().is_err(), "{kind}");
+            controller.media_event(json!({"event":"voiceState","mediaSession":42,"state":"connected","encryptionReady":true,"transportReady":true})).await.unwrap();
+            reply_named(&mut controller, &mut replies, "transport").await;
+            reply_named(&mut controller, &mut replies, "audio").await;
+            assert!(controller.state.voice_connected && controller.state.voice_encryption_ready, "{kind}");
+            assert_eq!(calls.lock().unwrap().as_slice(), ["connectVoice", "mute"], "{kind}");
+            assert_eq!(arguments.lock().unwrap()[1], json!({"mediaSession":42,"value":true,"deaf":true}), "{kind}");
+            let updated = tokio::time::timeout(Duration::from_secs(1), wire.recv()).await.unwrap().unwrap();
+            assert_eq!(updated["d"]["self_mute"], true, "{kind}");
+            assert_eq!(updated["d"]["self_deaf"], true, "{kind}");
+            assert!(wire.try_recv().is_err(), "{kind}");
+            controller.stop_voice().await;
+            gateway.stop();
+            task.await.unwrap();
+        }
+    }
+    #[tokio::test]
+    async fn superseded_unmute_is_revoked_before_ipc_and_does_not_remove_the_native_session() {
+        let (mut controller, _, mut replies) = target();
+        controller.state.self_mute = true;
+        controller.voice_lifecycle.native_voice = Some(42);
+        controller.voice_lifecycle.native_voice_audio = Some(VoiceAudio { mute: true, deaf: false });
+        let (media, calls) = MediaBridge::fake(|command, args| {
+            assert_eq!(command, "mute");
+            assert_eq!(args["value"], false);
+            Ok(json!({}))
+        });
+        controller.media = Some(media);
+        let mute = UiAction::new("mute");
+        controller.media_action(&mute).await.unwrap();
+        controller.media_action(&mute).await.unwrap();
+        reply_named(&mut controller, &mut replies, "audio").await;
+        assert!(calls.lock().unwrap().is_empty());
+        assert_eq!(controller.voice_lifecycle.native_voice, Some(42));
+        assert!(controller.state.self_mute);
+
+        controller.media_action(&mute).await.unwrap();
+        reply_named(&mut controller, &mut replies, "audio").await;
+        assert_eq!(calls.lock().unwrap().as_slice(), ["mute"]);
+        assert!(!controller.state.self_mute);
+    }
+    #[tokio::test]
+    async fn unknown_native_audio_result_closes_voice_without_repeating_the_command() {
+        let (mut controller, _, mut replies) = target();
+        controller.voice_lifecycle.native_voice = Some(42);
+        let (media, calls) = MediaBridge::fake(|command, args| {
+            assert_eq!(command, "mute");
+            assert_eq!(args["mediaSession"], 42);
+            Err("No se confirmó el control sintético.".into())
+        });
+        controller.media = Some(media.clone());
+        controller.media_action(&UiAction::new("deafen")).await.unwrap();
+        assert!(reply(&mut controller, &mut replies).await.is_err());
+        assert!(controller.voice_channel.is_empty() && controller.media.is_none());
+        assert!(controller.state.voice_error.contains("control sintético"));
+        assert!(media.command("stats", json!({})).await.is_err());
+        assert_eq!(calls.lock().unwrap().as_slice(), ["mute"]);
+    }
+    #[tokio::test]
+    async fn a_ptt_press_queued_before_mute_cannot_open_the_gate_after_unmute() {
+        let (mut controller, _, mut replies) = target();
+        controller.state.voice_connected = true;
+        controller.voice_lifecycle.native_voice = Some(42);
+        controller.voice_lifecycle.native_voice_audio = Some(VoiceAudio { mute: false, deaf: false });
+        let (media, calls) = MediaBridge::fake(|_, _| Ok(json!({})));
+        controller.media = Some(media);
+
+        controller.poll_ptt(true);
+        assert!(controller.voice_lifecycle.ptt_effective);
+        let mute = UiAction::new("mute");
+        controller.media_action(&mute).await.unwrap();
+        controller.media_action(&mute).await.unwrap();
+        for _ in 0..3 {
+            reply(&mut controller, &mut replies).await.unwrap();
+        }
+        assert_eq!(calls.lock().unwrap().as_slice(), ["mute", "mute"]);
+        assert!(!controller.voice_lifecycle.ptt_effective);
+
+        controller.poll_ptt(false);
+        controller.poll_ptt(true);
+        reply_named(&mut controller, &mut replies, "ptt").await;
+        assert_eq!(calls.lock().unwrap().as_slice(), ["mute", "mute", "ptt"]);
+        assert!(controller.voice_lifecycle.ptt_effective);
     }
     #[tokio::test]
     async fn stopping_or_closing_mic_settings_never_loses_a_ptt_release_or_resume() {
@@ -6194,6 +6415,7 @@ mod tests {
             c.state.voice_connecting=true;
             let (media,calls)=MediaBridge::fake(|command,args|match command {
                 "connectVoice"=>{assert_eq!(args["sessionId"],"synthetic-session");Ok(json!({"session":41}))},
+                "mute"=>Ok(json!({})),
                 _=>panic!("Unexpected native operation: {command}"),
             });c.media=Some(media);
             let mut delta=json!({"guild_id":"500","user_id":"100","self_mute":true});
@@ -6202,7 +6424,7 @@ mod tests {
             assert_eq!(c.voice_channel,"200");assert_eq!(c.voice_session,"synthetic-session");assert!(!c.voice_started);
             c.dispatch("VOICE_SERVER_UPDATE",json!({"guild_id":"500","endpoint":"offline.discord.media","token":"SYNTHETIC-ONLY"})).await.unwrap();
             reply(&mut c,&mut replies).await.unwrap();
-            assert_eq!(calls.lock().unwrap().as_slice(),["connectVoice"]);assert!(c.voice_started);
+            assert_eq!(calls.lock().unwrap().first().map(String::as_str),Some("connectVoice"));assert!(c.voice_started);
             c.dispatch("VOICE_STATE_UPDATE",json!({"guild_id":"500","user_id":"100","channel_id":null})).await.unwrap();
             assert!(c.voice_channel.is_empty()&&c.media.is_none()&&!c.state.voice_connecting);
         }

@@ -70,7 +70,9 @@ pub fn endpoint(v: &Value) -> Result<String> {
             .bytes()
             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'.' || c == b'-')
         || u.path() != "/"
-        || u.query().is_some()
+        // Accept the canonical v8 URL as well as a bare Gateway address.
+        // Never forward arbitrary parameters or a version downgrade.
+        || u.query().is_some_and(|query| query != "v=8")
         || u.fragment().is_some()
     {
         return Err(MediaError::new(
@@ -258,6 +260,23 @@ mod tests {
         assert!(endpoint(&json!("evil.discord.media.example.com")).is_err());
         assert!(endpoint(&json!("wss://user@x.discord.media")).is_err());
         assert!(endpoint(&json!("wss://x.discord.media/a")).is_err());
+    }
+    #[test]
+    fn bare_and_versioned_endpoints_are_equivalent_for_each_call_type() {
+        for guild in [json!("123"), Value::Null] {
+            let mut request = json!({
+                "guildId":guild,"userId":"2","channelId":"3","sessionId":"offline",
+                "voiceToken":"synthetic","endpoint":"sweetwater-12345.discord.media:2048"
+            });
+            let bare = Credentials::parse(&request, false).unwrap();
+            assert_eq!(bare.endpoint, "wss://sweetwater-12345.discord.media:2048/?v=8");
+            request["endpoint"] = json!(bare.endpoint);
+            assert_eq!(Credentials::parse(&request, false).unwrap().endpoint, bare.endpoint);
+        }
+        for suffix in ["?v=3","?v=8&v=8","?v=8#x","?v=8&token=x","/other?v=8"] {
+            assert!(endpoint(&json!(format!("wss://x.discord.media{suffix}"))).is_err());
+        }
+        assert!(endpoint(&json!("wss://x.discord.media.invalid/?v=8")).is_err());
     }
     #[test]
     fn frames_and_transition() {
