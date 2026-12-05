@@ -5838,7 +5838,13 @@ mod tests {
     }
     #[tokio::test]
     async fn early_session_readiness_replayed_after_matching_response() {
-        let (mut c, _, _) = target();
+        let (mut c, _, mut replies) = target();
+        let (media, _) = MediaBridge::fake(|command, args| {
+            assert_eq!(command, "mute");
+            assert_eq!(args["mediaSession"], 11);
+            Ok(json!({"muted":args["value"],"deafened":args["deaf"]}))
+        });
+        c.media = Some(media);
         c.media_event(json!({"event":"voiceState","mediaSession":11,"state":"waiting-peer","transportReady":true,"encryptionReady":false})).await.unwrap();
         assert!(!c.state.voice_connected);
         let mut action = UiAction::id("__voice-requested", "transport");
@@ -5848,6 +5854,10 @@ mod tests {
             .unwrap();
         assert!(c.state.voice_connected && !c.state.voice_encryption_ready);
         assert!(c.voice_lifecycle.early_voice.is_none());
+        let reply = tokio::time::timeout(Duration::from_secs(1), replies.recv()).await.unwrap().unwrap();
+        assert_eq!(reply.action.id, "audio");
+        c.complete(reply.action, reply.result.unwrap()).await.unwrap();
+        assert!(c.voice_lifecycle.pending_voice_audio.is_none());
     }
     #[tokio::test]
     async fn old_share_session_event_cannot_cancel_replacement() {
@@ -6433,7 +6443,8 @@ mod tests {
     async fn voice_failure_remains_visible_after_unrelated_status_and_manual_teardown() {
         let (mut c,_,_)=target();c.voice_lifecycle.native_voice=Some(90);c.state.voice_connecting=true;
         c.media_event(json!({"event":"voiceState","mediaSession":90,"state":"error","reason":{"code":"UDP_TIMEOUT","message":"Synthetic UDP did not connect"}})).await.unwrap();
-        assert!(c.voice_channel.is_empty()&&c.state.voice_error.contains("Synthetic UDP"));
+        assert!(c.voice_channel.is_empty() && c.state.voice_error.contains("UDP"));
+        assert!(!c.state.voice_error.contains("Synthetic"));
         let error=c.state.voice_error.clone();
         c.status("Otro ajuste guardado");c.stop_voice().await;
         assert_eq!(c.state.voice_error,error);
