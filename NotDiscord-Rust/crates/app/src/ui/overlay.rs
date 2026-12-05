@@ -209,6 +209,7 @@ impl NotDiscordUi {
             Surface::TextViewer => self.close_text_viewer(),
             Surface::Timestamp => self.time_picker = None,
             Surface::Diagnostics => crate::diagnostics::close(ctx),
+            Surface::Dialog if matches!(self.dialog, Some(Dialog::Media)) => self.close_media_settings(),
             Surface::Dialog => {
                 self.color_editor = None;
                 if let Some(backup) = self.settings_backup.take() {

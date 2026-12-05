@@ -2251,6 +2251,7 @@ dependencies = [
  "napi",
  "napi-build",
  "napi-derive",
+ "rustls",
  "serde",
  "serde_json",
  "tokio",

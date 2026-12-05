@@ -113,6 +113,7 @@ pub struct Host {
     previous_stats: HashMap<u64, (Instant, Value)>,
     stats_leases: HashMap<u64, Value>,
     mic_test: Option<Instant>,
+    mic_preview_settings: Option<AudioSettings>,
     mic_stop_failed: bool,
     mic_token: u64,
     share_token: u64,
@@ -200,6 +201,7 @@ pub fn start(env: Env, engine: JsObject, pipe: String, data_dir: String) -> napi
         previous_stats: HashMap::new(),
         stats_leases: HashMap::new(),
         mic_test: None,
+        mic_preview_settings: None,
         mic_stop_failed: false,
         mic_token: 0,
         share_token: 0,
@@ -867,9 +869,13 @@ impl Host {
                     let _ = self.stop_mic_test();
                     return Err(error);
                 }
-                self.settings = settings;
-                if let Some(session) = self.voice.and_then(|id| self.sessions.get_mut(&id)) {
-                    session.settings = self.settings.clone();
+                if p["temporarySettings"] == true {
+                    self.mic_preview_settings = Some(settings);
+                } else {
+                    self.settings = settings;
+                    if let Some(session) = self.voice.and_then(|id| self.sessions.get_mut(&id)) {
+                        session.settings = self.settings.clone();
+                    }
                 }
                 self.emit(json!({"event":"micTest","active":true,"pending":false,"level":0,"db":-100,"speaking":false,"token":self.mic_token,"localOnly":true,"temporaryDeaf":self.voice.is_some()}));
                 Ok(Some(
@@ -1020,6 +1026,7 @@ impl Host {
             return Err(error);
         }
         self.mic_test=None;self.mic_stop_failed=false;
+        self.mic_preview_settings = None;
         self.emit(json!({"event":"micTest","active":false,"pending":false,"level":0,"db":-100,"speaking":false,"token":self.mic_token,"localOnly":true,"temporaryDeaf":false}));
         Ok(())
     }
@@ -1941,7 +1948,9 @@ impl Host {
                 }
                 self.mic_last = Some(Instant::now());
                 let (level, db) = input_level(input_sample(&values).unwrap_or(-100.));
-                let detected = manual_activity(&self.settings,level,db);
+                let meter_settings = self.mic_preview_settings.as_ref().unwrap_or(&self.settings);
+                let detected = manual_activity(meter_settings, level, db);
+                let (threshold_db, manual) = (meter_settings.sensitivity_db, !meter_settings.ptt);
                 let mut activity=detected;
                 let mut transmitting=false;
                 if let Some(id) = self.voice {
@@ -1966,7 +1975,7 @@ impl Host {
                     }
                 }
                 if self.mic_test.is_some() || self.voice.is_some() {
-                    self.emit(json!({"event":if self.mic_test.is_some(){"micTest"}else{"inputLevel"},"active":self.mic_test.is_some(),"pending":false,"monitoring":self.voice.is_some(),"level":level,"db":db,"speaking":activity,"detected":detected,"transmitting":transmitting,"thresholdDb":self.settings.sensitivity_db,"manual":!self.settings.ptt,"token":self.mic_token,"localOnly":true,"temporaryDeaf":self.mic_test.is_some()&&self.voice.is_some()}));
+                    self.emit(json!({"event":if self.mic_test.is_some(){"micTest"}else{"inputLevel"},"active":self.mic_test.is_some(),"pending":false,"monitoring":self.voice.is_some(),"level":level,"db":db,"speaking":activity,"detected":detected,"transmitting":transmitting,"thresholdDb":threshold_db,"manual":manual,"token":self.mic_token,"localOnly":true,"temporaryDeaf":self.mic_test.is_some()&&self.voice.is_some()}));
                 }
                 return Ok(());
             }

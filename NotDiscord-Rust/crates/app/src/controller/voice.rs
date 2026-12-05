@@ -338,6 +338,11 @@ fn unwrapped(value: &Value) -> Result<Value, String> {
     }
 }
 impl Controller {
+    fn media_settings_result(&self, request: &str, error: Option<&str>) {
+        if !request.is_empty() {
+            self.data("media-settings-result", json!({"request":request,"ok":error.is_none(),"error":error}));
+        }
+    }
     // Form drafts and delayed settings replies cannot replace independently
     // confirmed participant volumes. The stored map is the single authority.
     fn current_media_preferences(&self, preferences: MediaPreferences) -> MediaPreferences {
@@ -1514,6 +1519,9 @@ impl Controller {
         if meta["media"].as_u64() != Some(self.voice_lifecycle.media_epoch)
             || meta["voice"].as_u64() != Some(self.voice_attempt)
         {
+            if action.kind == "__voice-data" && action.id == "settings" {
+                self.media_settings_result(&action.channel_id, Some("Cambió la sesión de audio antes de confirmar los ajustes."));
+            }
             return Ok(());
         }
         if action.kind == "__voice-data" && action.id == "ptt" && let Err(error) = unwrapped(&value) {
@@ -1618,6 +1626,9 @@ impl Controller {
         }
         if value["ok"]==false&&value["error"].as_str().is_some_and(|error|error.starts_with("MEDIA_CAPACITY_DEFERRED:")) {
             // All operation-specific guards above must precede local rollback.
+            if action.kind == "__voice-data" && action.id == "settings" {
+                self.media_settings_result(&action.channel_id, value["error"].as_str());
+            }
             if action.kind=="__voice-camera" {self.state.camera_preparing=false;self.voice_lifecycle.pending_camera=None;}
             if action.kind=="__voice-share" {self.state.screen_preparing=false;self.voice_lifecycle.pending_share=None;}
             if action.kind=="__voice-data"&&action.id=="mic-start" {self.finish_mic_test().await?;}
@@ -1628,6 +1639,9 @@ impl Controller {
         let result = match unwrapped(&value) {
             Ok(v) => v,
             Err(error) => {
+                if action.kind == "__voice-data" && action.id == "settings" {
+                    self.media_settings_result(&action.channel_id, Some(&error));
+                }
                 if meta.get("receiver").is_some() && action.id=="stream-volume" {
                     self.status(&format!("El volumen seleccionado no se pudo aplicar al receptor: {error}. Vuelve a ajustar el volumen para reintentar."));
                     return Ok(());
@@ -1824,10 +1838,13 @@ impl Controller {
                         && !preferences.camera_id.is_empty()
                         && preferences.camera_id != self.media_preferences.camera_id;
                     self.media_preferences = preferences;
-                    storage::save_json(
+                    let saved = storage::save_json(
                         &self.data.join("media-settings.json"),
                         &self.media_preferences,
-                    )?;
+                    );
+                    self.data("media-settings", serde_json::to_value(&self.media_preferences).unwrap());
+                    self.media_settings_result(&action.channel_id, saved.as_ref().err().map(String::as_str));
+                    saved?;
                     self.last_ptt = false;
                     self.voice_lifecycle.ptt_effective = false;
                     if restart {
@@ -3012,17 +3029,26 @@ impl Controller {
                 });
             }
             "save-media-settings" => {
-                let preferences: MediaPreferences = serde_json::from_str(&action.text)
-                    .map_err(|_| "Ajustes multimedia no válidos.")?;
+                let Ok(preferences) = serde_json::from_str::<MediaPreferences>(&action.text) else {
+                    let error = "Ajustes multimedia no válidos.";
+                    self.media_settings_result(&action.id, Some(error));
+                    return Err(error.into());
+                };
                 let preferences = self.current_media_preferences(preferences);
                 if self.media.is_none() {
-                    storage::save_json(&self.data.join("media-settings.json"), &preferences)?;
-                    self.media_preferences = preferences;
+                    let saved = storage::save_json(&self.data.join("media-settings.json"), &preferences);
+                    if saved.is_ok() {
+                        self.media_preferences = preferences;
+                        self.data("media-settings", serde_json::to_value(&self.media_preferences).unwrap());
+                    }
+                    self.media_settings_result(&action.id, saved.as_ref().err().map(String::as_str));
+                    saved?;
                 } else {
                     let media = self.media.clone().unwrap();
                     let settings = self.media_parameters_for(&preferences);
                     let mut done = UiAction::id("__voice-data", "settings");
                     done.extra = self.meta().to_string();
+                    done.channel_id = action.id.clone();
                     done.text = serde_json::to_string(&preferences).unwrap();
                     self.launch(done, None, async move {
                         Ok(wrapped(
@@ -3076,13 +3102,17 @@ impl Controller {
                     let media = self.media.clone().unwrap();
                     let mut done = UiAction::id("__voice-data", "mic-start");
                     done.extra = self.meta().to_string();
-                    done.text = serde_json::to_string(&preferences).unwrap();
+                    let temporary = action.id == "settings-draft";
+                    // A successful monitor test must not commit an editor draft.
+                    if !temporary { done.text = serde_json::to_string(&preferences).unwrap(); }
+                    let mut args = json!({"token":token,"settings":settings});
+                    if temporary { args["temporarySettings"] = json!(true); }
                     self.launch(done, None, async move {
                         Ok(wrapped(
                             media
                                 .command(
                                     "startMicTest",
-                                    json!({"token":token,"settings":settings}),
+                                     args,
                                 )
                                 .await,
                         ))
@@ -5696,6 +5726,64 @@ mod tests {
             assert_eq!(c.voice_lifecycle.mic_prior_deaf, None);
         }
     }
+    #[tokio::test]
+    async fn microphone_test_from_the_editor_does_not_commit_its_draft() {
+        let (mut controller, _, mut replies) = target();
+        controller.voice_channel.clear();
+        let initial = controller.media_preferences.input_sensitivity_db;
+        let (bridge, calls) = MediaBridge::fake(|command, args| match command {
+            "startMicTest" => {
+                assert_eq!(args["temporarySettings"], true);
+                assert_eq!(args["settings"]["inputSensitivityDb"], -12);
+                Ok(json!({"active":true,"token":args["token"]}))
+            }
+            "stopMicTest" => Ok(json!({"active":false,"token":args["token"]})),
+            other => panic!("Unexpected synthetic microphone command: {other}"),
+        });
+        controller.media = Some(bridge);
+        let mut draft = controller.media_preferences.clone();
+        draft.input_sensitivity_db = -12;
+        let mut start = UiAction::id("test-mic", "settings-draft");
+        start.text = serde_json::to_string(&draft).unwrap();
+        controller.media_action(&start).await.unwrap();
+        reply(&mut controller, &mut replies).await.unwrap();
+        assert!(controller.voice_lifecycle.mic_active);
+        assert_eq!(controller.media_preferences.input_sensitivity_db, initial);
+        controller.media_action(&UiAction::new("stop-mic-test")).await.unwrap();
+        reply(&mut controller, &mut replies).await.unwrap();
+        assert_eq!(controller.media_preferences.input_sensitivity_db, initial);
+        assert_eq!(calls.lock().unwrap().as_slice(), ["startMicTest", "stopMicTest"]);
+        assert!(!controller.data.join("media-settings.json").exists());
+    }
+
+    #[tokio::test]
+    async fn settings_save_returns_its_request_to_the_editor_with_or_without_a_media_host() {
+        let (mut controller, updates, mut replies) = target();
+        controller.voice_channel.clear();
+        let mut preferences = controller.media_preferences.clone();
+        preferences.output_volume = 126;
+        let mut action = UiAction::id("save-media-settings", "local-audio-save");
+        action.text = serde_json::to_string(&preferences).unwrap();
+        controller.media_action(&action).await.unwrap();
+        assert_eq!(controller.media_preferences.output_volume, 126);
+        assert!(updates.try_iter().any(|update| matches!(update, UiUpdate::Data(kind, value)
+            if kind == "media-settings-result" && value["request"] == "local-audio-save" && value["ok"] == true)));
+
+        let (media, _) = MediaBridge::fake(|command, _| {
+            assert_eq!(command, "configureAudio");
+            Err("Error de audio sintético".into())
+        });
+        controller.media = Some(media);
+        action.id = "failed-audio-save".into();
+        preferences.output_volume = 171;
+        action.text = serde_json::to_string(&preferences).unwrap();
+        controller.media_action(&action).await.unwrap();
+        assert!(reply(&mut controller, &mut replies).await.is_err());
+        assert_eq!(controller.media_preferences.output_volume, 126);
+        assert!(updates.try_iter().any(|update| matches!(update, UiUpdate::Data(kind, value)
+            if kind == "media-settings-result" && value["request"] == "failed-audio-save" && value["ok"] == false)));
+    }
+
     #[tokio::test]
     async fn late_mic_start_and_stop_cannot_replace_new_test() {
         let (mut c, _, _) = target();

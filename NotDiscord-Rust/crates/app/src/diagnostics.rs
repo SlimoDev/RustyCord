@@ -65,6 +65,7 @@ pub fn call_sources(ctx: &egui::Context, state: &notdiscord_core::models::AppSna
 fn join_milestone(value: &Value) -> Option<Code> {
     match (value["kind"].as_str()?, value["stage"].as_str()?) {
         ("native", "audio-configured") => Some(Code::VoiceAudioConfigured),
+        ("voice", "websocket-open") => Some(Code::VoiceSocketOpen),
         ("voice", "ready-received") => Some(Code::VoiceServerReady),
         ("voice", "udp-ready") => Some(Code::VoiceUdpReady),
         ("voice", "mls-key-package-created") => Some(Code::VoiceKeyPrepared),
@@ -74,6 +75,7 @@ fn join_milestone(value: &Value) -> Option<Code> {
 
 pub(crate) fn voice_failure(code: &str) -> (Code, Option<&'static str>) {
     match code {
+        "VOICE_CONNECT_TIMEOUT" => (Code::VoiceConnectTimeout, Some("El servidor de voz no completó la conexión a tiempo.")),
         "VOICE_ENCRYPTION_TIMEOUT" => (Code::VoiceEncryptionTimeout, Some("Se agotó el tiempo de espera del cifrado de voz.")),
         "MLS_FAILED" | "MLS_VALIDATION_FAILED" | "MLS_RESUME_INVALID" | "DAVE_REQUIRED"
         | "DAVE_VERSION_UNSUPPORTED" | "INVALID_TRANSITION" | "UNSUPPORTED_ENCRYPTION" =>

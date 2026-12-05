@@ -271,6 +271,7 @@ impl NotDiscordUi {
                     for (i, title) in pages.into_iter().enumerate() {
                         if theme::tab(ui, &self.theme, title, page == i).clicked() { page = i; }
                     }
+                    self.draw_voice_settings_shortcut(ui);
                 }); }
                 let area_height = (ui.available_height() - 68.).clamp(36., 548.);
                 ui.horizontal_top(|ui| {
@@ -291,6 +292,7 @@ impl NotDiscordUi {
                                 ui.painter().text(rect.left_center() + egui::vec2(10., 0.), egui::Align2::LEFT_CENTER,
                                     name, egui::FontId::proportional(15.), if page == i { self.theme.ink } else { self.theme.muted });
                             }
+                            self.draw_voice_settings_shortcut(ui);
                         });
                     });
                     ui.add_space(8.);
@@ -348,7 +350,7 @@ impl NotDiscordUi {
                     }
                     2 => {
                         ui.horizontal_wrapped(|ui| {
-                            if ui.button("Voz, vídeo y dispositivos").clicked() { self.open_media(); }
+                            if ui.button("Dispositivos de voz y vídeo…").clicked() { self.open_media(super::voice::MediaTarget::Audio); }
                             if ui.button("Sonidos de eventos").clicked() { self.dialog = Some(Dialog::Sounds); }
                         });
                         ui.separator();
@@ -440,6 +442,12 @@ impl NotDiscordUi {
             self.cancel_color_editor();
             Self::clear_appearance_preview(ctx);
         }
+    }
+
+    fn draw_voice_settings_shortcut(&mut self, ui: &mut egui::Ui) {
+        let response = theme::tab(ui, &self.theme, "Voz y vídeo…", false);
+        #[cfg(test)] ui.ctx().data_mut(|data| data.insert_temp(egui::Id::new("settings-voice-shortcut"), response.rect));
+        if response.clicked() { self.open_media(super::voice::MediaTarget::Audio); }
     }
 }
 

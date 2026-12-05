@@ -449,7 +449,7 @@ pub struct NotDiscordUi {
     emoji_failed: HashMap<(String, u32), Instant>,
     media_settings: Value,
     devices: Value,
-    media_section: String,
+    media_editor: Option<voice::MediaSettingsEditor>,
     window_title: String,
     last_typing: Instant,
     share_height: i32,
@@ -646,7 +646,7 @@ impl NotDiscordUi {
             emoji_failed: HashMap::new(),
             media_settings,
             devices: Value::Null,
-            media_section: String::new(),
+            media_editor: None,
             window_title: String::new(),
             last_typing: Instant::now() - Duration::from_secs(10),
             share_height: 720,
@@ -1005,6 +1005,9 @@ impl NotDiscordUi {
                         self.focus_until = Some(Instant::now() + Duration::from_secs(2));
                         self.scroll_bottom = false;
                     }
+                    if snapshot.notification_generation != self.state.notification_generation {
+                        self.media_settings_session_changed();
+                    }
                     let account = snapshot
                         .current_user
                         .as_ref()
@@ -1025,6 +1028,7 @@ impl NotDiscordUi {
                         self.gif_favorites = Default::default();
                         self.close_content_picker();
                         self.dialog = None;
+                        self.media_editor = None;
                         self.forward_pending = false;
                         self.forward_result = Value::Null;
                         self.forward_targets.clear();
@@ -1294,6 +1298,7 @@ impl NotDiscordUi {
                 self.ctx.data_mut(|state| state.insert_temp(egui::Id::new("devices-loading"), false));
             }
             "media-settings" => self.media_settings = data,
+            "media-settings-result" => self.media_settings_result(&data),
             "mic-test" => self
                 .ctx
                 .data_mut(|state| state.insert_temp(egui::Id::new("mic-test-state"), data)),

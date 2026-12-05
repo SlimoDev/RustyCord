@@ -788,10 +788,13 @@ impl NotDiscordUi {
             if response.hovered(){ui.painter().rect_filled(rect,4.,self.theme.surface);}
             let avatar=egui::Rect::from_min_size(rect.left_top()+egui::vec2(34.,5.),egui::vec2(22.,22.));
             self.pictures.paint_avatar(ui,avatar,&member.user);
-            let active=state.call_guild_id==member.guild_id&&state.call_channel_id==member.channel_id&&(state.voice_connected||state.voice_connecting);
-            let participant=active.then(||state.call_participants.iter().find(|person|person.user.id==member.user.id)).flatten();
-            if participant.is_some_and(|person|person.speaking)&&state.voice_connected {
-                ui.painter().circle_stroke(avatar.center(),12.,egui::Stroke::new(1.5_f32,Color32::from_rgb(35,165,90)));
+            if state.call_guild_id == member.guild_id && state.call_channel_id == member.channel_id
+                && state.call_participants.iter().any(|participant|
+                    participant.user.id == member.user.id && super::voice::participant_speaking(
+                        state, participant, &member.channel_id, state.call_instance_id, false,
+                    ))
+            {
+                ui.painter().circle_stroke(avatar.center(), 12., egui::Stroke::new(1.5, presence_color("online")));
             }
             let right=super::shell::draw_member_voice_flags(ui,rect,state,&member.guild_id,&member.user.id,Some(&member.channel_id));
             let left=avatar.right()+8.;

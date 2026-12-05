@@ -525,6 +525,25 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn standalone_voice_engine_starts_a_tls_handshake() {
+        // Run with -p notdiscord-media-addon as well as --workspace. Extra
+        // features enabled by the desktop must not mask a missing provider.
+        use tokio::io::AsyncReadExt;
+        let (client, mut peer) = tokio::io::duplex(8192);
+        let endpoint = protocol::endpoint(&serde_json::json!("demo.discord.media:443/1234")).unwrap();
+        let mut header = [0; 6];
+        tokio::select! {
+            _ = tokio_tungstenite::client_async_tls_with_config(endpoint.as_str(), client, Some(config()), None) => {
+                panic!("TLS ended before ClientHello")
+            }
+            result = peer.read_exact(&mut header) => { result.unwrap(); }
+            _ = tokio::time::sleep(Duration::from_secs(5)) => panic!("missing ClientHello"),
+        }
+        assert_eq!(header[0], 0x16); // TLS handshake record
+        assert_eq!(header[5], 1); // ClientHello
+    }
     #[test]
     fn server_close_policy_is_numeric_and_unknown_codes_cannot_enable_resume() {
         for code in [4014, 4021, 4022, 4004, 4012, 4016, 4017, 4999] {

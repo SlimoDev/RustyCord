@@ -4,24 +4,71 @@ use eframe::egui::{self, Color32, RichText};
 use serde_json::json;
 
 const CALL_HANG_UP_FILL: Color32 = Color32::from_rgb(177, 46, 70);
-fn participant_speaking(state:&AppSnapshot,participant:&CallParticipant,channel:&str,attempt:u64,incoming:bool)->bool {
-    let own=state.current_user.as_ref().is_some_and(|user|user.id==participant.user.id);
-    !incoming && state.signed_in && state.voice_connected && state.voice_encryption_ready
-        && !channel.is_empty() && state.call_channel_id==channel
-        && attempt!=0 && state.call_instance_id==attempt
-        && participant.speaking && !participant.self_mute && !participant.self_deaf
-        && !participant.server_mute && !participant.server_deaf
-        && (!participant.is_self || own)
-        && (!own || participant.is_self && !state.self_mute && !state.self_deaf)
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum MediaTarget { Audio, Input, Output, Video }
+
+pub(super) struct MediaSettingsEditor {
+    draft: Value,
+    video: bool,
+    reset_scroll: bool,
+    focus_device: Option<&'static str>,
+    return_to_settings: bool,
+    pending: Option<String>,
+}
+
+impl MediaSettingsEditor {
+    fn new(draft: Value, return_to_settings: bool) -> Self {
+        Self {
+            draft: if draft.is_object() { draft } else { json!({}) },
+            video: false,
+            reset_scroll: true,
+            focus_device: None,
+            return_to_settings,
+            pending: None,
+        }
+    }
+}
+
+pub(super) fn participant_speaking(
+    state: &AppSnapshot,
+    participant: &CallParticipant,
+    channel: &str,
+    attempt: u64,
+    incoming: bool,
+) -> bool {
+    let own = state.current_user.as_ref().is_some_and(|user| user.id == participant.user.id);
+    // The host reports eligible local microphone activity while waiting for
+    // an encrypted peer. Remote activity is meaningful on the encrypted call.
+    let activity_allowed = if own {
+        !state.self_mute && !state.self_deaf
+    } else {
+        state.voice_encryption_ready
+    };
+    !incoming
+        && state.signed_in
+        && state.voice_connected
+        && !channel.is_empty()
+        && state.call_channel_id == channel
+        && attempt != 0
+        && state.call_instance_id == attempt
+        && participant.speaking
+        && !participant.self_mute
+        && !participant.self_deaf
+        && !participant.server_mute
+        && !participant.server_deaf
+        && participant.is_self == own
+        && activity_allowed
 }
 pub(super) fn self_speaking(state:&AppSnapshot)->bool {
     state.call_participants.iter().any(|participant|participant.is_self
-        && state.current_user.as_ref().is_some_and(|user|user.id==participant.user.id)
         && participant_speaking(state,participant,&state.call_channel_id,state.call_instance_id,false))
 }
+fn speaking_stroke() -> egui::Stroke {
+    egui::Stroke::new(3., presence_color("online"))
+}
 pub(super) fn speaking_ring(avatar:egui::Rect)->egui::Shape {
-    egui::Shape::circle_stroke(avatar.center(),avatar.width()/2.+2.,
-        egui::Stroke::new(3_f32,presence_color("online")))
+    egui::Shape::circle_stroke(avatar.center(), avatar.width() / 2. + 2., speaking_stroke())
 }
 pub(super) fn call_panel_visible(state:&AppSnapshot)->bool {
     if !(state.voice_connected||state.voice_connecting) || state.call_channel_id.is_empty() {return false;}
@@ -272,6 +319,11 @@ impl NotDiscordUi {
         let scale=dialogs::viewer_fit(natural,canvas.size())*viewer.zoom;
         painter.image(texture.id(),egui::Rect::from_center_size(canvas.center()+viewer.pan,natural*scale),
             egui::Rect::from_min_max(egui::Pos2::ZERO,egui::pos2(1.,1.)),Color32::WHITE);
+        if state.call_participants.iter().any(|participant| participant.user.id == video.user_id
+            && participant_speaking(state, participant, &state.call_channel_id, state.call_instance_id, false))
+        {
+            painter.rect_stroke(canvas, 4, speaking_stroke(), egui::StrokeKind::Inside);
+        }
         painter.text(canvas.left_bottom()+egui::vec2(8.,-8.),egui::Align2::LEFT_BOTTOM,
             format!("{:.0} % · rueda para ampliar · arrastra para desplazar",scale*100.),egui::FontId::proportional(12.),ink);
         if video.kind=="screen" {
@@ -326,56 +378,168 @@ impl NotDiscordUi {
             }
         }
     }
+    pub(super) fn open_media(&mut self, target: MediaTarget) {
+        let return_to_settings = matches!(self.dialog, Some(Dialog::Settings));
+        let mut editor = MediaSettingsEditor::new(self.media_settings.clone(), return_to_settings);
+        editor.video = target == MediaTarget::Video;
+        editor.focus_device = match target {
+            MediaTarget::Input => Some("InputId"),
+            MediaTarget::Output => Some("OutputId"),
+            _ => None,
+        };
+        self.media_editor = Some(editor);
+        self.dialog_error.clear();
+        self.dialog = Some(Dialog::Media);
+        self.simple("media-settings");
+    }
+
+    pub(super) fn close_media_settings(&mut self) {
+        let return_to_settings = self.media_editor.take().is_some_and(|editor| editor.return_to_settings);
+        self.dialog = return_to_settings.then_some(Dialog::Settings);
+        self.dialog_error.clear();
+        self.stop_selection_preview();
+        self.check_mic_test_dialog_closed();
+        self.ctx.data_mut(|data| {
+            data.remove::<String>(egui::Id::new("settings-screen-source"));
+            data.remove::<PttCapture>(egui::Id::new("ptt-key-capture"));
+        });
+    }
+
+    pub(super) fn media_settings_result(&mut self, data: &Value) {
+        let Some(editor) = self.media_editor.as_mut() else { return; };
+        if !matches!(self.dialog, Some(Dialog::Media)) || editor.pending.is_none()
+            || editor.pending.as_deref() != data["request"].as_str() {
+            return;
+        }
+        editor.pending = None;
+        if data["ok"] == true {
+            self.close_media_settings();
+        } else {
+            self.dialog_error = data["error"].as_str().unwrap_or("No se pudieron guardar los ajustes de audio.").into();
+        }
+    }
+
+    pub(super) fn media_settings_session_changed(&mut self) {
+        if let Some(editor) = &mut self.media_editor && editor.pending.take().is_some() {
+            self.dialog_error = "Cambió la sesión antes de confirmar los ajustes de audio.".into();
+        }
+    }
+
     pub(super) fn draw_media_settings(&mut self, ctx: &egui::Context, state: &AppSnapshot) {
         ctx.data_mut(|data| data.insert_temp(egui::Id::new("mic-test-dialog-visible"), true));
         let mic = ctx
             .data(|data| data.get_temp::<Value>(egui::Id::new("mic-test-state")))
             .unwrap_or(Value::Null);
+        let loading = ctx.data(|data| data.get_temp::<bool>(egui::Id::new("devices-loading"))).unwrap_or(false);
+        let mut editor = self.media_editor.take().unwrap_or_else(|| MediaSettingsEditor::new(self.media_settings.clone(), false));
+        let saving = editor.pending.is_some();
+        let mic_test = mic["active"] == true || mic["pending"] == true;
+        let mut open = true;
+        let mut close = false;
+        dialogs::centered_dialog(ctx, "Voz y vídeo", "media-settings", egui::vec2(680., 650.))
+            .open(&mut open).resizable(false).vscroll(false).show(ctx, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                for (video, label) in [(false, "Audio"), (true, "Cámara y pantalla")] {
+                    if theme::tab(ui, &self.theme, label, editor.video == video).clicked() && editor.video != video {
+                        editor.video = video;
+                        editor.reset_scroll = true;
+                        if video { ctx.data_mut(|data| data.remove::<PttCapture>(egui::Id::new("ptt-key-capture"))); }
+                    }
+                }
+            });
+            let height = dialogs::dialog_action_height(ui);
+            let (mut content, mut footer) = dialogs::dialog_content_and_footer(ui, height);
+            let body_height = content.available_height().max(1.);
+            let scroll = theme::vertical_scroll(&mut content).id_salt(("media-settings-body", editor.video))
+                .max_height(body_height).min_scrolled_height(0.).auto_shrink([false, false]);
+            let scroll = if std::mem::take(&mut editor.reset_scroll) { scroll.vertical_scroll_offset(0.) } else { scroll };
+            scroll.show(&mut content, |ui| {
+                if !self.dialog_error.is_empty() { ui.colored_label(ui.visuals().error_fg_color, &self.dialog_error); }
+                ui.horizontal_wrapped(|ui| {
+                    if ui.add_enabled(!loading && !saving, egui::Button::new("Actualizar dispositivos y fuentes")).clicked() {
+                        self.simple("list-devices");
+                    }
+                    if loading { ui.spinner(); ui.label("Cargando dispositivos…"); }
+                });
+                ui.separator();
+                ui.add_enabled_ui(!saving, |ui| {
+                    if editor.video {
+                        self.draw_media_video_settings(ui, state, &mut editor.draft, loading);
+                    } else {
+                        self.draw_media_audio_settings(ui, &mut editor.draft, &mic, loading, editor.focus_device.take());
+                    }
+                });
+            });
+            dialogs::dialog_action_row(&mut footer, |ui| {
+                let cancel = ui.button(if saving { "Cerrar" } else { "Cancelar" });
+                let save = ui.add_enabled(!saving && !loading && !mic_test,
+                    theme::primary(&self.theme, if saving { "Guardando…" } else { "Guardar cambios" }));
+                let save = if mic_test { save.on_disabled_hover_text("Detén la prueba del micrófono para guardar.") } else { save };
+                #[cfg(test)] ui.ctx().data_mut(|data| data.insert_temp(egui::Id::new("media-settings-buttons"), [cancel.rect, save.rect]));
+                close = cancel.clicked();
+                if save.clicked() {
+                    self.dialog_error.clear();
+                    ctx.data_mut(|data| data.remove::<PttCapture>(egui::Id::new("ptt-key-capture")));
+                    let request = uuid::Uuid::new_v4().simple().to_string();
+                    let mut action = UiAction::id("save-media-settings", &request);
+                    action.text = editor.draft.to_string();
+                    if self.command.send(action).is_ok() {
+                        editor.pending = Some(request);
+                    } else {
+                        self.dialog_error = "El servicio de la aplicación se cerró.".into();
+                    }
+                }
+            });
+        });
+        self.media_editor = Some(editor);
+        if !open || close { self.close_media_settings(); }
+    }
+
+    fn draw_media_audio_settings(&mut self, ui: &mut egui::Ui, settings: &mut Value, mic: &Value, loading: bool, focus_device: Option<&str>) {
         let active = mic["active"] == true;
         let pending = mic["pending"] == true;
-        let loading = ctx.data(|data| data.get_temp::<bool>(egui::Id::new("devices-loading"))).unwrap_or(false);
-        let now = Instant::now();
-        let refresh = ctx.data(|data| data.get_temp::<Instant>(egui::Id::new("devices-refresh-at")));
-        if refresh.is_none() || refresh.is_some_and(|next| now >= next) && !loading {
-            ctx.data_mut(|data| data.insert_temp(egui::Id::new("devices-refresh-at"), now + Duration::from_secs(5)));
-            if refresh.is_some() { self.simple("list-devices"); }
-        }
-        ctx.request_repaint_after(Duration::from_secs(1));
-        let mut open = true;
-        dialogs::centered_dialog(ctx,"Voz, vídeo y dispositivos","media-settings",egui::vec2(680.,650.)).open(&mut open).collapsible(false).show(ctx,|ui| {
-            ui.heading("Voz");
-            ui.horizontal(|ui| {
-                if ui.add_enabled(!loading, egui::Button::new("Actualizar dispositivos y fuentes")).clicked() {
-                    self.simple("list-devices");
-                    ctx.data_mut(|data| data.insert_temp(egui::Id::new("devices-refresh-at"), Instant::now() + Duration::from_secs(5)));
-                }
-                if loading { ui.spinner(); ui.label("Cargando dispositivos…"); }
-            });
-            ui.separator();
-            ui.strong("Dispositivos de audio");
-            let mut settings=self.media_settings.clone();
-            if !settings.is_object() {settings=serde_json::json!({});}
-            for (key,label,inventory) in [("InputId","Micrófono","input"),("OutputId","Altavoces","output")] {
-                ui.label(label);let current=s(&settings,key).to_string();let mut chosen=current.clone();
-                let list=field(&self.devices,inventory).and_then(Value::as_array).cloned().unwrap_or_default();
-                let default=if key=="CameraId" {"Seleccionar al activar"} else {"Windows predeterminado"};
-                let name=list.iter().find(|d|s(d,"id")==current).map(|d|s(d,"name")).unwrap_or(if current.is_empty()||current=="default" {default} else {&current});
-                egui::ComboBox::from_id_salt(("media-device",key)).selected_text(name).width(ui.available_width().min(500.)).show_ui(ui,|ui| {
-                    ui.selectable_value(&mut chosen,if key=="CameraId" {String::new()} else {"default".into()},default);
-                    for device in &list {ui.selectable_value(&mut chosen,s(device,"id").into(),s(device,"name"));}
-                });
-                if chosen!=current {if key=="CameraId" {if chosen.is_empty(){self.stop_selection_preview();}else{self.select_media_preview("camera",&chosen);}}settings[key]=Value::String(chosen);}
-                self.draw_inventory_status(ui, inventory, loading);
+        ui.strong("Dispositivos de audio");
+        for (key, label, inventory) in [("InputId", "Micrófono", "input"), ("OutputId", "Altavoces y auriculares", "output")] {
+            ui.label(label);
+            let current = s(settings, key);
+            let mut chosen = current.to_owned();
+            let list = self.devices[inventory].as_array().map(Vec::as_slice).unwrap_or_default();
+            let default = "Windows predeterminado";
+            let name = list.iter().find(|device| s(device, "id") == current).map(|device| s(device, "name"))
+                .unwrap_or(if current.is_empty() || current == "default" { default } else { "Dispositivo guardado" });
+            let device = egui::ComboBox::from_id_salt(("media-device", key)).selected_text(name).truncate()
+                .width(ui.available_width().min(500.)).show_ui(ui, |ui| {
+                    ui.selectable_value(&mut chosen, "default".into(), default);
+                    for device in list {
+                        let id = s(device, "id");
+                        let option = ui.selectable_value(&mut chosen, id.into(), s(device, "name"));
+                        #[cfg(test)] ui.ctx().data_mut(|data| data.insert_temp(egui::Id::new(("media-device-option", key, id)), option.rect));
+                        #[cfg(not(test))] let _ = option;
+                    }
+                }).response;
+            #[cfg(test)] ui.ctx().data_mut(|data| data.insert_temp(egui::Id::new(("media-device-rect", key)), device.rect));
+            if focus_device == Some(key) {
+                ui.scroll_to_rect_animation(device.rect, Some(egui::Align::Min), egui::style::ScrollAnimation::none());
+                device.request_focus();
+                #[cfg(test)] ui.ctx().data_mut(|data| data.insert_temp(egui::Id::new("media-device-focus"), key.to_owned()));
             }
+            if chosen != current { settings[key] = Value::String(chosen); }
+            self.draw_inventory_status(ui, inventory, loading);
+        }
             ui.separator();
             ui.strong("Volumen");
+            ui.spacing_mut().slider_width = (ui.available_width() - 90.).clamp(24., 320.);
             for (key,label,max) in [("InputVolume","Volumen del micrófono",200),("OutputVolume","Volumen de salida",400)] {
-                let mut volume=field(&settings,key).and_then(Value::as_i64).unwrap_or(100) as i32;
-                if ui.add(egui::Slider::new(&mut volume,0..=max).text(label).suffix(" %")).changed() {settings[key]=Value::from(volume);}
+                let label = ui.label(label);
+                let mut volume=field(settings,key).and_then(Value::as_i64).unwrap_or(100) as i32;
+                let slider = ui.add(egui::Slider::new(&mut volume,0..=max).suffix(" %")).labelled_by(label.id);
+                #[cfg(test)] ui.ctx().data_mut(|data| data.insert_temp(egui::Id::new(("media-slider-rect", key)), slider.rect));
+                if slider.changed() {settings[key]=Value::from(volume);}
             }
             ui.separator();ui.strong("Sensibilidad de entrada · manual");
-            let mut threshold=field(&settings,"InputSensitivityDb").and_then(Value::as_i64).unwrap_or(-40).clamp(-100,0) as i32;
-            let response=ui.add(egui::Slider::new(&mut threshold,-100..=0).text("Umbral mínimo").suffix(" dB"));
+            let mut threshold=field(settings,"InputSensitivityDb").and_then(Value::as_i64).unwrap_or(-40).clamp(-100,0) as i32;
+            let label = ui.label("Umbral mínimo");
+            let response = ui.add(egui::Slider::new(&mut threshold,-100..=0).suffix(" dB")).labelled_by(label.id);
             if response.changed() {settings["InputSensitivityDb"]=Value::from(threshold);}
             let db=mic["db"].as_f64().filter(|value|value.is_finite()).unwrap_or(-100.).clamp(-100.,0.) as f32;
             let meter=ui.add(egui::ProgressBar::new((db+100.)/100.).fill(Color32::from_rgb(35,165,90)).text(format!("Entrada: {db:.0} dB · umbral: {threshold} dB")));
@@ -385,7 +549,7 @@ impl NotDiscordUi {
             ui.small("Más cerca de 0 dB exige más volumen. El medidor usa la señal real; en reposo pulsa Probar para abrir el micrófono.");
             ui.separator();ui.strong("Prueba local de micrófono");
             ui.horizontal_wrapped(|ui| {
-                if ui.add_enabled(!active&&!pending&&!loading,egui::Button::new("Probar micrófono (30 s máximo)")).clicked() {self.send("test-mic","",settings.to_string(),"","");}
+                if ui.add_enabled(!active&&!pending&&!loading,egui::Button::new("Probar micrófono (30 s máximo)")).clicked() {self.send("test-mic","settings-draft",settings.to_string(),"","");}
                 if ui.add_enabled(active||pending,egui::Button::new("Detener prueba")).clicked() {self.simple("stop-mic-test");}
             });
             if active||pending {ui.colored_label(self.theme.accent,if pending {"Preparando prueba local…"} else {"Escucha tu micrófono en el dispositivo de salida seleccionado"});}
@@ -395,62 +559,52 @@ impl NotDiscordUi {
             ui.small("La prueba es local. En llamada se fuerza silencio y ensordecimiento temporal; se detiene la pantalla para no reenviar el loopback. Al detener o cerrar se restaura tu estado anterior.");
             ui.separator();ui.strong("Procesamiento de audio");
             for (key,label) in [("NoiseSuppression","Supresión de ruido estándar"),("EchoCancellation","Cancelación de eco")] {
-                let mut value=field(&settings,key).and_then(Value::as_bool).unwrap_or(key!="PushToTalk");if ui.checkbox(&mut value,label).changed() {settings[key]=Value::Bool(value);}
+                let mut value=field(settings,key).and_then(Value::as_bool).unwrap_or(true);if ui.checkbox(&mut value,label).changed() {settings[key]=Value::Bool(value);}
             }
             ui.separator();ui.strong("Activación de voz");
-            let mut push_to_talk=field(&settings,"PushToTalk").and_then(Value::as_bool).unwrap_or(false);
+            let mut push_to_talk=field(settings,"PushToTalk").and_then(Value::as_bool).unwrap_or(false);
             if ui.checkbox(&mut push_to_talk,"Pulsar para hablar").changed() {settings["PushToTalk"]=Value::Bool(push_to_talk);}
-            ui.small(if field(&settings,"PushToTalk").and_then(Value::as_bool).unwrap_or(false) {"Pulsar para hablar: la tecla controla la transmisión; el medidor sigue mostrando la señal captada."} else {"Detección manual: el umbral configurado decide cuándo se activa la voz. El ajuste automático de umbral está desactivado."});
-            let mut key=field(&settings,"PttVirtualKey").and_then(Value::as_i64).unwrap_or(163);
+            ui.small(if push_to_talk {"Pulsar para hablar: la tecla controla la transmisión; el medidor sigue mostrando la señal captada."} else {"Detección manual: el umbral configurado decide cuándo se activa la voz. El ajuste automático de umbral está desactivado."});
+            let mut key=field(settings,"PttVirtualKey").and_then(Value::as_i64).unwrap_or(163);
             draw_ptt_binding(ui, &mut key);
             settings["PttVirtualKey"]=Value::from(key);
-            self.media_settings=settings;
-            if response.drag_stopped() || response.changed()&&!response.dragged() {self.send("save-media-settings","",self.media_settings.to_string(),"","");}
-            ui.separator();ui.heading("Cámara y pantalla");
+    }
+
+    fn draw_media_video_settings(&mut self, ui: &mut egui::Ui, state: &AppSnapshot, settings: &mut Value, loading: bool) {
             ui.label("La vista previa local sólo abre el dispositivo que elijas y no transmite. La cámara y pantalla salientes esperan la conexión cifrada.");
             ui.strong("Cámara");
             let cameras = self.devices["cameras"].as_array().cloned().unwrap_or_default();
-            let current = s(&self.media_settings,"CameraId").to_owned();
+            let current = s(settings,"CameraId").to_owned();
             let mut camera = current.clone();
-            egui::ComboBox::from_id_salt("settings-camera").selected_text(cameras.iter().find(|device|s(device,"id")==camera).map(|device|s(device,"name")).unwrap_or("Seleccionar cámara")).width(ui.available_width().min(500.)).show_ui(ui,|ui| {
+            egui::ComboBox::from_id_salt("settings-camera").selected_text(cameras.iter().find(|device|s(device,"id")==camera).map(|device|s(device,"name")).unwrap_or("Seleccionar cámara")).truncate().width(ui.available_width().min(500.)).show_ui(ui,|ui| {
                 ui.selectable_value(&mut camera, String::new(), "Ninguna cámara seleccionada");
                 for device in &cameras { ui.selectable_value(&mut camera,s(device,"id").into(),s(device,"name")); }
             });
             if camera != current {
-                self.media_settings["CameraId"] = json!(camera);
+                settings["CameraId"] = json!(camera);
                 if camera.is_empty() { self.stop_selection_preview(); } else { self.select_media_preview("camera", &camera); }
             }
             self.draw_inventory_status(ui, "cameras", loading);
             ui.separator();ui.strong("Pantalla o ventana");
             let sources = self.devices["sources"].as_array().cloned().unwrap_or_default();
-            let mut source = ctx.data(|data| data.get_temp::<String>(egui::Id::new("settings-screen-source"))).unwrap_or_default();
+            let mut source = ui.ctx().data(|data| data.get_temp::<String>(egui::Id::new("settings-screen-source"))).unwrap_or_default();
             let previous = source.clone();
-            egui::ComboBox::from_id_salt("settings-screen").selected_text(sources.iter().find(|device|s(device,"id")==source).map(|device|s(device,"name")).unwrap_or("Seleccionar pantalla o ventana")).width(ui.available_width().min(500.)).show_ui(ui,|ui| {
+            egui::ComboBox::from_id_salt("settings-screen").selected_text(sources.iter().find(|device|s(device,"id")==source).map(|device|s(device,"name")).unwrap_or("Seleccionar pantalla o ventana")).truncate().width(ui.available_width().min(500.)).show_ui(ui,|ui| {
                 ui.selectable_value(&mut source, String::new(), "Ninguna pantalla seleccionada");
                 for device in &sources { ui.selectable_value(&mut source,s(device,"id").into(),format!("{} {}",if s(device,"type")=="screen" {"Pantalla ·"}else{"Ventana ·"},s(device,"name"))); }
             });
             if source != previous {
-                ctx.data_mut(|data| data.insert_temp(egui::Id::new("settings-screen-source"), source.clone()));
+                ui.ctx().data_mut(|data| data.insert_temp(egui::Id::new("settings-screen-source"), source.clone()));
                 if source.is_empty() { self.stop_selection_preview(); } else { self.select_media_preview("screen", &source); }
             }
             self.draw_inventory_status(ui, "sources", loading);
             ui.separator();ui.strong("Vista previa local");
-            if let Some((kind, source)) = ctx.data(|data|data.get_temp::<(String,String)>(egui::Id::new("selected-media-preview"))) {
+            if let Some((kind, source)) = ui.ctx().data(|data|data.get_temp::<(String,String)>(egui::Id::new("selected-media-preview"))) {
                 let list = if kind=="camera" {&cameras} else {&sources};
                 if list.iter().any(|item|s(item,"id")==source) { self.draw_selection_preview(ui,state,&kind,&source,200.,None); }
                 else if !loading { self.stop_selection_preview(); ui.label("La fuente seleccionada dejó de estar disponible."); }
             } else { ui.label("Selecciona una cámara, pantalla o ventana para ver su vista previa."); }
             if ui.add_enabled(state.voice_connected,egui::Button::new("Seleccionar cámara para la llamada")).clicked() {self.simple("toggle-camera");}
-            ui.separator();
-            if ui.button("Guardar dispositivos y ajustes").clicked() {self.send("save-media-settings","",self.media_settings.to_string(),"","");}
-            if !self.dialog_error.is_empty() {ui.colored_label(Color32::from_rgb(242,63,67),&self.dialog_error);}
-        });
-        if !open {
-            self.simple("stop-mic-test");
-            self.stop_selection_preview();
-            self.dialog = None;
-            ctx.data_mut(|data| data.insert_temp(egui::Id::new("mic-test-dialog-visible"), false));
-        }
     }
     fn draw_inventory_status(&self, ui: &mut egui::Ui, part: &str, loading: bool) {
         match s(&self.devices["states"][part], "state") {
@@ -751,7 +905,7 @@ impl NotDiscordUi {
                     self.stop_selection_preview();
                     self.media_settings["CameraId"] = Value::String(self.prompt.clone());
                     self.send("save-media-settings", "", self.media_settings.to_string(), "", "");
-                    self.dialog = Some(Dialog::Media);
+                    self.open_media(MediaTarget::Video);
                 }
                 if cancel {
                     self.stop_selection_preview();
@@ -1391,6 +1545,10 @@ impl NotDiscordUi {
                             ui.painter().rect_filled(rect, if badge {12} else {6}, surface);
                             let texture = video.filter(|video|video.active)
                                 .and_then(|video| self.video_texture(video.id, ui.ctx()));
+                            let speaking = participant_speaking(state, participant, channel_id, instance_id, incoming);
+                            let waiting_for_video = selection_error.is_none()
+                                && (video.is_some_and(|video| video.status != "error") || selected != "avatar");
+                            let shows_video = texture.is_some() || waiting_for_video;
                             if let Some(texture) = texture {
                                 let natural = texture.size_vec2();
                                 let ratio =
@@ -1414,7 +1572,7 @@ impl NotDiscordUi {
                                     }
                                     self.send("video-quality", &id.to_string(), "true", "", "");
                                 }
-                            } else if selection_error.is_none() && (video.is_some_and(|video|video.status!="error") || selected!="avatar") {
+                            } else if waiting_for_video {
                                 ui.painter().text(
                                     rect.center(),
                                     egui::Align2::CENTER_CENTER,
@@ -1430,9 +1588,12 @@ impl NotDiscordUi {
                                     egui::Vec2::splat(if badge {(height-58.).min(82.)}else{height.min(54.)}),
                                 );
                                 self.pictures.paint_avatar(ui, avatar, &participant.user);
-                                if participant_speaking(state,participant,channel_id,instance_id,incoming) {
+                                if speaking {
                                     ui.painter().add(speaking_ring(avatar));
                                 }
+                            }
+                            if speaking && shows_video {
+                                ui.painter().rect_stroke(rect, 6, speaking_stroke(), egui::StrokeKind::Inside);
                             }
                             if selected=="avatar" || selected=="screen" {
                                 #[cfg(test)] ui.ctx().data_mut(|data|data.insert_temp(egui::Id::new(("participant-avatar",scope,&participant.user.id)),rect));
@@ -2075,6 +2236,123 @@ mod tests {
         assert!(!sent.iter().any(|action|matches!(action.kind.as_str(),"start-camera-preview"|"start-screen-preview"|"test-mic"|"start-camera"|"start-share")));
         assert!(app.ctx.data(|data|data.get_temp::<(String,String)>(egui::Id::new("selected-media-preview"))).is_none());
     }
+
+    fn audio_settings_frame(app: &mut NotDiscordUi, state: &AppSnapshot, size: egui::Vec2, events: Vec<egui::Event>) {
+        let ctx = app.ctx.clone();
+        let _ = ctx.run(egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+            events,
+            ..Default::default()
+        }, |ctx| {
+            super::super::autoscroll::begin_frame(ctx);
+            app.dismiss_outside_overlays(ctx);
+            super::super::input_ownership::begin(app, ctx, state);
+            app.draw_modal_barrier(ctx);
+            app.draw_shell(ctx, state);
+            app.draw_overlay_surfaces(ctx, state);
+            super::super::autoscroll::end_frame(ctx);
+        });
+    }
+
+    fn audio_settings_click(app: &mut NotDiscordUi, state: &AppSnapshot, size: egui::Vec2, pos: egui::Pos2, button: egui::PointerButton) {
+        for pressed in [true, false] {
+            audio_settings_frame(app, state, size, vec![egui::Event::PointerMoved(pos), egui::Event::PointerButton {
+                pos, button, pressed, modifiers: egui::Modifiers::NONE,
+            }]);
+        }
+        audio_settings_frame(app, state, size, Vec::new());
+    }
+
+    fn audio_settings_rect(app: &NotDiscordUi, key: impl std::hash::Hash) -> egui::Rect {
+        app.ctx.data(|data| data.get_temp(egui::Id::new(key))).unwrap()
+    }
+
+    #[test]
+    fn footer_audio_options_and_secondary_click_keep_primary_mute_and_deafen_in_both_layouts() {
+        for desktop in [false, true] {
+            let (mut app, _, mut actions) = super::super::tests::harness();
+            app.prefs.discord_layout = desktop;
+            app.prefs.compact = true;
+            app.ctx.style_mut(|style| style.animation_time = 0.);
+            let state = super::super::tests::signed_in("100");
+            let size = egui::vec2(1024., 710.);
+            for _ in 0..3 { audio_settings_frame(&mut app, &state, size, Vec::new()); }
+            for (action, key, via_chevron) in [("toggle-mute", "InputId", true), ("toggle-deafen", "OutputId", false)] {
+                let [toggle, options] = app.ctx.data(|data| data.get_temp::<[egui::Rect; 2]>(egui::Id::new(("account-audio-buttons", action)))).unwrap();
+                let footer = audio_settings_rect(&app, "left-footer-rect");
+                assert!(footer.contains_rect(toggle) && footer.contains_rect(options) && toggle.right() <= options.left());
+                audio_settings_click(&mut app, &state, size, toggle.center(), egui::PointerButton::Primary);
+                assert!(app.dialog.is_none());
+                assert!(std::iter::from_fn(|| actions.try_recv().ok()).any(|sent| sent.kind == action));
+                let (pos, button) = if via_chevron { (options.center(), egui::PointerButton::Primary) }
+                    else { (toggle.center(), egui::PointerButton::Secondary) };
+                audio_settings_click(&mut app, &state, size, pos, button);
+                assert!(matches!(app.dialog, Some(Dialog::Media)));
+                assert_eq!(app.ctx.data(|data| data.get_temp::<String>(egui::Id::new("media-device-focus"))).as_deref(), Some(key));
+                let emitted: Vec<_> = std::iter::from_fn(|| actions.try_recv().ok()).map(|action| action.kind).collect();
+                assert_eq!(emitted.iter().filter(|kind| *kind == "media-settings").count(), 1);
+                assert!(!emitted.iter().any(|kind| kind == action));
+                let [cancel, _] = app.ctx.data(|data| data.get_temp::<[egui::Rect; 2]>(egui::Id::new("media-settings-buttons"))).unwrap();
+                audio_settings_click(&mut app, &state, size, cancel.center(), egui::PointerButton::Primary);
+                assert!(app.dialog.is_none());
+                while actions.try_recv().is_ok() {}
+            }
+        }
+    }
+
+    #[test]
+    fn voice_settings_shortcut_edits_a_device_and_volume_through_the_modal_in_a_compact_window() {
+        let (mut app, _, mut actions) = super::super::tests::harness();
+        app.prefs.discord_layout = true;
+        app.ctx.style_mut(|style| style.animation_time = 0.);
+        app.media_settings = json!({"InputId":"default","OutputId":"default","InputVolume":100,"OutputVolume":100});
+        app.devices = json!({"input":[{"id":"mic-fixture","name":"Micrófono sintético"}],"output":[],"states":{"input":{"state":"ready"},"output":{"state":"empty"}}});
+        let state = super::super::tests::signed_in("100");
+        let wide = egui::vec2(1080., 760.);
+        for _ in 0..3 { audio_settings_frame(&mut app, &state, wide, Vec::new()); }
+        let gear = audio_settings_rect(&app, "account-settings-button");
+        audio_settings_click(&mut app, &state, wide, gear.center(), egui::PointerButton::Primary);
+        assert!(matches!(app.dialog, Some(Dialog::Settings)));
+        let voice = audio_settings_rect(&app, "settings-voice-shortcut");
+        audio_settings_click(&mut app, &state, wide, voice.center(), egui::PointerButton::Primary);
+        assert!(matches!(app.dialog, Some(Dialog::Media)));
+
+        let compact = egui::vec2(465., 560.);
+        for _ in 0..3 { audio_settings_frame(&mut app, &state, compact, Vec::new()); }
+        let combo = audio_settings_rect(&app, ("media-device-rect", "InputId"));
+        audio_settings_click(&mut app, &state, compact, combo.center(), egui::PointerButton::Primary);
+        let option = audio_settings_rect(&app, ("media-device-option", "InputId", "mic-fixture"));
+        audio_settings_click(&mut app, &state, compact, option.center(), egui::PointerButton::Primary);
+        assert_eq!(app.media_editor.as_ref().unwrap().draft["InputId"], "mic-fixture");
+        let volume = audio_settings_rect(&app, ("media-slider-rect", "InputVolume"));
+        audio_settings_click(&mut app, &state, compact, volume.left_center() + egui::vec2(14., 0.), egui::PointerButton::Primary);
+        let edited = app.media_editor.as_ref().unwrap().draft.clone();
+        assert_ne!(edited["InputVolume"], 100);
+        assert_eq!(app.media_settings["InputVolume"], 100);
+        assert!(!std::iter::from_fn(|| actions.try_recv().ok()).any(|action| action.kind == "save-media-settings"));
+
+        let [cancel, save] = app.ctx.data(|data| data.get_temp::<[egui::Rect; 2]>(egui::Id::new("media-settings-buttons"))).unwrap();
+        let viewport = egui::Rect::from_min_size(egui::Pos2::ZERO, compact);
+        assert!(viewport.contains_rect(save) && viewport.contains_rect(cancel));
+        audio_settings_click(&mut app, &state, compact, save.center(), egui::PointerButton::Primary);
+        let saved = std::iter::from_fn(|| actions.try_recv().ok()).find(|action| action.kind == "save-media-settings").unwrap();
+        assert_eq!(serde_json::from_str::<Value>(&saved.text).unwrap(), edited);
+        assert!(matches!(app.dialog, Some(Dialog::Media)));
+        app.data_update("media-settings-result", json!({"request":"outdated-request","ok":true}));
+        assert_eq!(app.media_editor.as_ref().unwrap().pending.as_deref(), Some(saved.id.as_str()));
+        app.data_update("media-settings-result", json!({"request":saved.id,"ok":false,"error":"Error sintético de escritura"}));
+        assert!(app.media_editor.as_ref().unwrap().pending.is_none());
+        assert_eq!(app.dialog_error, "Error sintético de escritura");
+        assert_eq!(app.media_editor.as_ref().unwrap().draft, edited);
+
+        audio_settings_frame(&mut app, &state, compact, vec![egui::Event::Key {
+            key: egui::Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE,
+        }]);
+        assert!(matches!(app.dialog, Some(Dialog::Settings)));
+        assert!(app.settings_backup.is_some() && app.media_editor.is_none());
+        assert_eq!(app.media_settings["InputId"], "default");
+        assert!(!std::iter::from_fn(|| actions.try_recv().ok()).any(|action| action.kind == "save-media-settings"));
+    }
     #[test]
     fn source_and_camera_previews_are_clipped_and_do_not_cover_lists_or_footer() {
         for kind in ["screen", "camera"] {
@@ -2308,6 +2586,78 @@ mod tests {
         let output = frame(&mut app, &state);
         assert!(!has_image(&output));
         assert!(actions.try_recv().is_err(),"source retirement opens no device, begins no view and tears nothing down from a draw");
+    }
+    #[test]
+    fn speaking_peer_stroke_is_visible_on_video_tiles_and_expanded_video() {
+        let (mut app, _, mut actions) = super::super::tests::harness();
+        let ctx = app.ctx.clone();
+        let texture = ctx.load_texture(
+            "speaking-video",
+            egui::ColorImage::filled([8, 4], Color32::DARK_GRAY),
+            egui::TextureOptions::NEAREST,
+        );
+        app.video_textures.insert(7, texture);
+        let mut state = AppSnapshot {
+            signed_in: true,
+            current_user: Some(Person { id: "100".into(), ..Default::default() }),
+            voice_connected: true,
+            voice_encryption_ready: true,
+            call_channel_id: "200".into(),
+            call_instance_id: 42,
+            call_participants: vec![CallParticipant {
+                user: Person { id: "300".into(), name: "Synthetic peer".into(), ..Default::default() },
+                speaking: true,
+                ..Default::default()
+            }],
+            call_videos: vec![CallVideo {
+                id: 7,
+                user_id: "300".into(),
+                active: true,
+                view_requested: true,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let frame = |app: &mut NotDiscordUi, state: &AppSnapshot, expanded| {
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(750., 500.))),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        if expanded {
+                            assert!(app.draw_expanded_call_video(ui, state, Color32::WHITE, 200.));
+                        } else {
+                            app.draw_participant_tiles(ui, state, Color32::WHITE, 180., false);
+                        }
+                    });
+                },
+            )
+        };
+        for kind in ["camera", "screen"] {
+            state.call_videos[0].kind = kind.into();
+            ctx.data_mut(|data| data.insert_temp(egui::Id::new("call-expanded-video"), CallExpansion {
+                scope: "account:100:call:200:42".into(),
+                id: 7,
+                zoom: 1.,
+                pan: egui::Vec2::ZERO,
+            }));
+            for expanded in [false, true] {
+                for muted in [false, true] {
+                    state.call_participants[0].self_mute = muted;
+                    frame(&mut app, &state, expanded);
+                    let output = frame(&mut app, &state, expanded);
+                    let strokes: Vec<_> = output.shapes.iter().filter_map(|clipped| match &clipped.shape {
+                        egui::Shape::Rect(rect) if rect.stroke == speaking_stroke() => Some((rect.rect, clipped.clip_rect)),
+                        _ => None,
+                    }).collect();
+                    assert_eq!(strokes.len(), if muted {0} else {1}, "speaking border for {kind} (expanded: {expanded})");
+                    assert!(strokes.iter().all(|(rect, clip)| clip.contains_rect(*rect)));
+                }
+            }
+        }
+        assert!(actions.try_recv().is_err());
     }
     #[test]
     fn participant_camera_and_screen_have_separate_stacked_toggles_and_restore_avatar() {

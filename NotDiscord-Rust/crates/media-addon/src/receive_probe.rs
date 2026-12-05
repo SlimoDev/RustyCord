@@ -290,6 +290,7 @@ pub fn run(env: Env) -> napi::Result<Value> {
         previous_stats: HashMap::new(),
         stats_leases: HashMap::new(),
         mic_test: None,
+        mic_preview_settings: None,
         mic_stop_failed: false,
         mic_token: 0,
         share_token: 0,

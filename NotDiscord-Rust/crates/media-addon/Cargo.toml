@@ -17,6 +17,9 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["rt-multi-thread", "sync", "net", "time", "macros"] }
 tokio-tungstenite = { version = "0.28", features = ["rustls-tls-webpki-roots"] }
+# This library runs in a separate process. Do not rely on the desktop
+# crate to enable the crypto provider through workspace feature unification.
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 futures-util = "0.3"
 url = "2"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }

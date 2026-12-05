@@ -2877,11 +2877,13 @@ impl NotDiscordUi {
         rail_only: bool, compact: bool, layout: ShellLayout,
     ) {
         let inset = layout.account_inset;
+        let blocked = self.background_blocked() || super::autoscroll::cancelling(ctx);
         let footer = egui::Area::new(egui::Id::new("account-panel"))
             .anchor(egui::Align2::LEFT_BOTTOM, Vec2::new(inset, -inset))
             .order(egui::Order::Foreground)
+            .interactable(!blocked)
             .show(ctx, |ui| {
-                if self.background_blocked() || super::autoscroll::cancelling(ui.ctx()) { ui.disable(); }
+                if blocked { ui.disable(); }
                 egui::Frame::new()
                     .fill(self.theme.header)
                     .corner_radius(if self.prefs.discord_layout { 10 } else { 0 })
@@ -3006,31 +3008,49 @@ impl NotDiscordUi {
         }).filter(|name| !name.is_empty()).unwrap_or("Sin sesión");
         let desktop = self.prefs.discord_layout;
         let name_height = if desktop { 36. } else { 40. };
-        let (name_rect, name) = ui.allocate_exact_size(
-            Vec2::new((ui.available_width() - 144.).max(40.), name_height), egui::Sense::click(),
-        );
-        name.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), name_text));
-        if name.hovered() || name.has_focus() {
-            ui.painter().rect_filled(name_rect.expand2(Vec2::new(3., 0.)), 8., self.theme.hover);
+        let controls_width = 4. * 32. + 2. * 20. + 6. * ui.spacing().item_spacing.x;
+        let name_width = ui.available_width() - controls_width;
+        if name_width >= 20. {
+            let (name_rect, name) = ui.allocate_exact_size(Vec2::new(name_width, name_height), egui::Sense::click());
+            name.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), name_text));
+            if name.hovered() || name.has_focus() {
+                ui.painter().rect_filled(name_rect.expand2(Vec2::new(3., 0.)), 8., self.theme.hover);
+            }
+            self.identity_focus(ui, &name);
+            let status = if state.signed_in { self.visual_presence(state) } else { String::new() };
+            let top_line = if status.is_empty() && desktop { name_height } else if desktop { 19. } else { 22. };
+            self.fitted_identity(ui, egui::Rect::from_min_size(name_rect.min, Vec2::new(name_rect.width(), top_line)),
+                name_text, if desktop { 14. } else { 15. }, self.theme.ink, None);
+            if !status.is_empty() {
+                fitted_text(ui, name_rect.with_min_y(name_rect.top() + top_line), presence_label(&status), 12., self.theme.muted);
+            }
+            egui::Popup::menu(&name).show(|ui| self.account_menu(ui, state));
         }
-        self.identity_focus(ui, &name);
-        let status = if state.signed_in { self.visual_presence(state) } else { String::new() };
-        let top_line = if status.is_empty() && desktop { name_height } else if desktop { 19. } else { 22. };
-        self.fitted_identity(ui, egui::Rect::from_min_size(name_rect.min, Vec2::new(name_rect.width(), top_line)),
-            name_text, if desktop { 14. } else { 15. }, self.theme.ink, None);
-        if !status.is_empty() {
-            fitted_text(ui, name_rect.with_min_y(name_rect.top() + top_line), presence_label(&status), 12., self.theme.muted);
-        }
-        egui::Popup::menu(&name).show(|ui| self.account_menu(ui, state));
-        self.account_action(ui, Icon::Mic, state.signed_in, state.self_mute,
-            if state.self_mute { "Activar micrófono" } else { "Silenciar micrófono" }, "toggle-mute");
-        self.account_action(ui, Icon::Headphones, state.signed_in, state.self_deaf,
-            if state.self_deaf { "Reactivar audio" } else { "Ensordecer" }, "toggle-deafen");
+        self.account_audio_action(ui, state, super::voice::MediaTarget::Input);
+        self.account_audio_action(ui, state, super::voice::MediaTarget::Output);
         self.account_action(ui, Icon::Activity, state.game_activity_available, !state.game_activity_enabled,
             "Mostrar actividad en Discord", "toggle-game-activity");
-        if icon_button_styled(ui, Icon::Settings, 32., false, false, None, "Ajustes").clicked() {
+        let settings = icon_button_styled(ui, Icon::Settings, 32., false, false, None, "Ajustes");
+        #[cfg(test)] ui.ctx().data_mut(|data| data.insert_temp(egui::Id::new("account-settings-button"), settings.rect));
+        if settings.clicked() {
             self.open_account_settings();
         }
+    }
+
+    fn account_audio_action(&mut self, ui: &mut egui::Ui, state: &AppSnapshot, target: super::voice::MediaTarget) {
+        let (icon, off, label, action, options_label) = if target == super::voice::MediaTarget::Input {
+            (Icon::Mic, state.self_mute || state.self_deaf,
+             if state.self_mute || state.self_deaf { "Activar micrófono" } else { "Silenciar micrófono" },
+             "toggle-mute", "Ajustes del micrófono")
+        } else {
+            (Icon::Headphones, state.self_deaf, if state.self_deaf { "Reactivar audio" } else { "Ensordecer" },
+             "toggle-deafen", "Ajustes de salida de audio")
+        };
+        let toggle = icon_button_styled(ui, icon, 32., !state.signed_in, off, None, label);
+        let options = icon_button_styled(ui, Icon::Chevron, 20., false, false, None, options_label);
+        #[cfg(test)] ui.ctx().data_mut(|data| data.insert_temp(egui::Id::new(("account-audio-buttons", action)), [toggle.rect, options.rect]));
+        if toggle.clicked() { self.simple(action); }
+        if toggle.secondary_clicked() || options.clicked() { self.open_media(target); }
     }
 
     fn account_action(
@@ -3136,10 +3156,9 @@ impl NotDiscordUi {
             self.open_account_settings();
             ui.close();
         }
-        for (label, section) in [("Dispositivo de entrada", "input"), ("Dispositivo de salida", "output")] {
+        for (label, target) in [("Ajustes del micrófono…", super::voice::MediaTarget::Input), ("Ajustes de salida de audio…", super::voice::MediaTarget::Output)] {
             if ui.button(label).clicked() {
-                self.media_section = section.into();
-                self.open_media();
+                self.open_media(target);
                 ui.close();
             }
         }
@@ -4273,7 +4292,12 @@ mod shell_tests {
     fn voice_rings(output:&egui::FullOutput)->Vec<(egui::Pos2,f32,egui::Rect)> {
         fn collect(shape:&egui::Shape,clip:egui::Rect,rings:&mut Vec<(egui::Pos2,f32,egui::Rect)>) {
             match shape {
-                egui::Shape::Circle(circle) if circle.stroke.width==3. && circle.stroke.color==presence_color("online")=>rings.push((circle.center,circle.radius,clip)),
+                egui::Shape::Circle(circle) if (circle.stroke.width == 3.
+                    || circle.stroke.width == 1.5 && circle.radius == 12.)
+                    && circle.stroke.color == presence_color("online") =>
+                {
+                    rings.push((circle.center, circle.radius, clip));
+                }
                 egui::Shape::Vec(shapes)=>for shape in shapes {collect(shape,clip,rings);},
                 _=>{},
             }
@@ -4295,7 +4319,7 @@ mod shell_tests {
             voice_connected:true,voice_encryption_ready:true,call_channel_id:"200".into(),call_instance_id:42,
             self_presence:"online".into(),call_participants:vec![CallParticipant {user:me,is_self:true,speaking:true,..Default::default()}],
             ..Default::default()};
-        for cause in ["none","silent","mute","deaf","server-mute","server-deaf","self-mute","self-deaf","left","cipher","attempt","identity","participant-owner"] {
+        for cause in ["none","waiting-peer","silent","mute","deaf","server-mute","server-deaf","self-mute","self-deaf","left","attempt","identity","participant-owner"] {
             let mut snapshot=state.clone();
             match cause {
                 "silent"=>snapshot.call_participants[0].speaking=false,
@@ -4306,7 +4330,7 @@ mod shell_tests {
                 "self-mute"=>snapshot.self_mute=true,
                 "self-deaf"=>snapshot.self_deaf=true,
                 "left"=>snapshot.voice_connected=false,
-                "cipher"=>snapshot.voice_encryption_ready=false,
+                "waiting-peer"=>snapshot.voice_encryption_ready=false,
                 "attempt"=>snapshot.call_instance_id=0,
                 "identity"=>snapshot.current_user.as_mut().unwrap().id="101".into(),
                 "participant-owner"=>snapshot.call_participants[0].is_self=false,
@@ -4315,8 +4339,9 @@ mod shell_tests {
             for _ in 0..3 {extracted_frame(&mut app,&snapshot,vec![]);}
             let output=extracted_frame(&mut app,&snapshot,vec![]);
             let rings=voice_rings(&output);
-            assert_eq!(rings.len(),if cause=="none" {2}else{0},"both surfaces must agree for {cause}");
-            if cause=="none" {
+            let visible = matches!(cause, "none" | "waiting-peer");
+            assert_eq!(rings.len(),if visible {2}else{0},"both surfaces must agree for {cause}");
+            if visible {
                 let account=app.ctx.data(|data|data.get_temp::<egui::Rect>(egui::Id::new("account-avatar"))).expect("painted account avatar");
                 let gallery=app.ctx.data(|data|data.get_temp::<egui::Rect>(egui::Id::new(("participant-avatar","account:100:call:200:42","100")))).expect("painted call participant avatar");
                 assert!(account.center().distance(gallery.center())>54.,"the fixture must expose two distinct surfaces");
@@ -4333,6 +4358,46 @@ mod shell_tests {
         assert_eq!(voice_rings(&extracted_frame(&mut app,&elsewhere,vec![])).len(),1,
             "the account signal remains visible when the call panel belongs to another conversation");
         assert!(!super::super::voice::call_panel_visible(&elsewhere));
+        for (kind, guild) in [("voice", "500"), ("dm", ""), ("group", "")] {
+            let mut room = state.clone();
+            room.selected_channel_kind = kind.into();
+            room.selected_guild_id = guild.into();
+            room.call_guild_id = guild.into();
+            room.call_participants.push(CallParticipant {
+                user: Person {
+                    id: "300".into(),
+                    name: "Speaking peer".into(),
+                    ..Default::default()
+                },
+                speaking: true,
+                ..Default::default()
+            });
+            if !guild.is_empty() {
+                room.guilds = vec![NavItem {id: guild.into(), name: "Synthetic guild".into(), kind: "guild".into(), ..Default::default()}];
+                room.channels = vec![NavItem {id: "200".into(), name: "Synthetic voice".into(), kind: "voice".into(), ..Default::default()}];
+                room.guild_voice_members = room.call_participants.iter().map(|participant|
+                    notdiscord_core::guild_settings::GuildVoiceMember {
+                        guild_id: guild.into(),
+                        channel_id: "200".into(),
+                        user: participant.user.clone(),
+                        ..Default::default()
+                    }).collect();
+            }
+            for encrypted in [true, false] {
+                room.voice_encryption_ready = encrypted;
+                for _ in 0..3 { extracted_frame(&mut app, &room, vec![]); }
+                let rings = voice_rings(&extracted_frame(&mut app, &room, vec![]));
+                let remote = app.ctx.data(|data| {
+                    data.get_temp::<egui::Rect>(egui::Id::new(("participant-avatar", "account:100:call:200:42", "300")))
+                }).expect("painted remote participant tile");
+                assert_eq!(rings.iter().filter(|(center, _, _)| center.distance(remote.center()) < 0.1).count(),
+                    encrypted as usize, "remote voice activity in {kind}");
+                let list_rings = rings.iter().filter(|(_, radius, _)| *radius == 12.).count();
+                assert_eq!(list_rings, if guild.is_empty() {0} else {1 + encrypted as usize},
+                    "server voice member list in {kind}");
+                assert_eq!(rings.len() - list_rings, if encrypted {3} else {2}, "local voice activity in {kind}");
+            }
+        }
         assert!(commands.try_recv().is_err(),"a speaking ring cannot start a detector, capture or network query");
     }
     #[test]

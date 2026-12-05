@@ -143,7 +143,7 @@ fn gif_popup_rect(area: egui::Rect, anchor: egui::Rect, desired: Vec2) -> Option
 
 /// Reserve the action footer before laying out unbounded text/lists. Both
 /// children receive their own clips, so growing content cannot cover actions.
-fn dialog_content_and_footer(ui: &mut egui::Ui, footer_height: f32) -> (egui::Ui, egui::Ui) {
+pub(super) fn dialog_content_and_footer(ui: &mut egui::Ui, footer_height: f32) -> (egui::Ui, egui::Ui) {
     let mut rect = ui.available_rect_before_wrap();
     if !rect.height().is_finite() {
         rect.max.y = rect.min.y + (ui.ctx().content_rect().height() - 100.).max(1.);
@@ -166,14 +166,14 @@ fn dialog_content_and_footer(ui: &mut egui::Ui, footer_height: f32) -> (egui::Ui
     (child(ui, "dialog-content", body), child(ui, "dialog-footer", footer))
 }
 
-fn dialog_action_height(ui: &egui::Ui) -> f32 {
+pub(super) fn dialog_action_height(ui: &egui::Ui) -> f32 {
     let font = egui::TextStyle::Button.resolve(ui.style());
     let text_height = ui.fonts_mut(|fonts| fonts.row_height(&font));
     (text_height + ui.spacing().button_padding.y * 2.)
         .max(ui.spacing().interact_size.y).max(28.)
 }
 
-fn dialog_action_row<R>(ui: &mut egui::Ui, add_contents: impl FnOnce(&mut egui::Ui) -> R) -> egui::InnerResponse<R> {
+pub(super) fn dialog_action_row<R>(ui: &mut egui::Ui, add_contents: impl FnOnce(&mut egui::Ui) -> R) -> egui::InnerResponse<R> {
     // `horizontal` reserves only interact_size.y before positioning its child.
     // In a bottom-up footer, larger button text would then grow below the clip.
     // Reserve the actual single-line button height before anchoring the row.
@@ -1225,11 +1225,6 @@ impl NotDiscordUi {
             });
         // This layer only intercepts input. Carets, animation, asynchronous
         // results and their deadlines retain responsibility for wakeups.
-    }
-    pub(super) fn open_media(&mut self) {
-        self.dialog = Some(Dialog::Media);
-        self.simple("media-settings");
-
     }
     fn draw_edit_prompt(&mut self, ctx: &egui::Context, state: &AppSnapshot, title: &str, description: &str, action: &UiAction, open: &mut bool) -> bool {
         let owner = state.current_user.as_ref().map_or("", |user| user.id.as_str());
