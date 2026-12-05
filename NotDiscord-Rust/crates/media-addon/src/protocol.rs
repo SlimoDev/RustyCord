@@ -51,37 +51,47 @@ pub fn snowflake(v: &Value, field: &str) -> Result<String> {
 }
 pub fn endpoint(v: &Value) -> Result<String> {
     let s = string(v, "endpoint", 256)?;
-    let url = if s.starts_with("wss://") {
-        s
+    let invalid = || MediaError::new("INVALID_ENDPOINT", "Invalid Discord voice endpoint.");
+    // Check the raw path before URL normalization can erase dot segments,
+    // backslashes, escaped separators or userinfo.
+    let address = s.strip_prefix("wss://").unwrap_or(&s);
+    let address = address.strip_suffix("?v=8").unwrap_or(address);
+    let (authority, route) = address.split_once('/').unwrap_or((address, ""));
+    let hostname = if let Some((name, port)) = authority.split_once(':') {
+        if !port.bytes().all(|b| b.is_ascii_digit()) || port.parse::<u16>().unwrap_or(0) == 0 {
+            return Err(invalid());
+        }
+        name
     } else {
-        format!("wss://{s}")
+        authority
     };
-    let mut u = url::Url::parse(&url)
-        .map_err(|_| MediaError::new("INVALID_ENDPOINT", "Invalid voice endpoint."))?;
-    let host = u.host_str().unwrap_or("").to_ascii_lowercase();
-    let allowed = ["discord.media", "discord.gg", "discordapp.com"]
-        .iter()
-        .any(|d| host.ends_with(&format!(".{d}")));
-    if u.scheme() != "wss"
-        || !u.username().is_empty()
-        || u.password().is_some()
-        || !allowed
-        || !host
-            .bytes()
-            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'.' || c == b'-')
-        || u.path() != "/"
-        // Accept the canonical v8 URL as well as a bare Gateway address.
-        // Never forward arbitrary parameters or a version downgrade.
-        || u.query().is_some_and(|query| query != "v=8")
-        || u.fragment().is_some()
-    {
-        return Err(MediaError::new(
-            "INVALID_ENDPOINT",
-            "The endpoint is not an allowed Discord voice host.",
-        ));
+    if !hostname.split('.').all(|label| {
+        !label.is_empty() && label.len() <= 63 && !label.starts_with('-') && !label.ends_with('-')
+            && label.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    }) {
+        return Err(invalid());
     }
-    u.set_query(Some("v=8"));
-    Ok(u.to_string())
+    let host = hostname.to_ascii_lowercase();
+    let is_media = host.ends_with(".discord.media");
+    if !(is_media || host.ends_with(".discord.gg") || host.ends_with(".discordapp.com")) {
+        return Err(invalid());
+    }
+    let mut url = url::Url::parse(&format!("wss://{authority}/")).map_err(|_| invalid())?;
+    if url.host_str() != Some(host.as_str()) {
+        return Err(invalid());
+    }
+    if !route.is_empty() {
+        // Some discord.media allocations route the WebSocket by a decimal
+        // identifier. Preserve the digits and send one trailing slash,
+        // as the desktop client does. The identifier is never logged.
+        let id = route.strip_suffix('/').unwrap_or(route);
+        if !is_media || !(1..=20).contains(&id.len()) || !id.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(invalid());
+        }
+        url.set_path(&format!("/{id}/"));
+    }
+    url.set_query(Some("v=8"));
+    Ok(url.to_string())
 }
 #[derive(Clone)]
 pub struct Credentials {
@@ -277,6 +287,41 @@ mod tests {
             assert!(endpoint(&json!(format!("wss://x.discord.media{suffix}"))).is_err());
         }
         assert!(endpoint(&json!("wss://x.discord.media.invalid/?v=8")).is_err());
+    }
+    #[test]
+    fn numbered_voice_routes_reach_the_socket_intact_for_calls_and_streams() {
+        // Synthetic allocation, independent of the account and channel IDs.
+        for (guild, stream) in [(json!("123"), false), (Value::Null, false), (Value::Null, true)] {
+            let args = json!({
+                "guildId":guild, "rtcServerId":"100", "userId":"2", "channelId":"3",
+                "sessionId":"offline", "voiceToken":"synthetic",
+                "endpoint":"demo.discord.media:443/123456789012345678"
+            });
+            let parsed = Credentials::parse(&args, stream).unwrap();
+            assert_eq!(parsed.endpoint, "wss://demo.discord.media/123456789012345678/?v=8");
+            assert_eq!(endpoint(&json!(parsed.endpoint)).unwrap(), parsed.endpoint);
+        }
+        assert_eq!(endpoint(&json!("EXAMPLE.discord.media:2048/0031/")).unwrap(),
+            "wss://example.discord.media:2048/0031/?v=8");
+    }
+    #[test]
+    fn numeric_route_compatibility_does_not_admit_arbitrary_targets_or_paths() {
+        for bad in [
+            "x.discord.media.evil.invalid/42", "discord.media/42", "x.discord.gg/42",
+            "x.discordapp.com/42", "user@x.discord.media/42", "x.discord.media@evil.invalid/42",
+            "ws://x.discord.media/42", "https://x.discord.media/42", "x.discord.media:/42",
+            "x.discord.media:65536/42", "x.discord.media:0/42", "x.discord.media//42",
+            "x.discord.media/42//", "x.discord.media/42/5", "x.discord.media/./42",
+            "x.discord.media/path/../42", "x.discord.media/%34%32", "x.discord.media/42%2f",
+            "x.discord.media/42#secret", "x.discord.media/42?token=secret",
+            "x.discord.media/42?v=8?v=8", "x.discord.media/42?v=8&x=1",
+            "x.discord.media/123456789012345678901", "x.discord.media/１２３",
+            "x.discord.media/4a", "x.discord.media/4\\2", "x.discord.media/4\t2",
+        ] {
+            let failure = endpoint(&json!(bad)).unwrap_err();
+            assert_eq!(failure.code, "INVALID_ENDPOINT", "{bad}");
+            assert!(!failure.message.contains(bad));
+        }
     }
     #[test]
     fn frames_and_transition() {
