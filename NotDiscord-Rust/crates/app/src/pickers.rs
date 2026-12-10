@@ -30,7 +30,7 @@ pub fn safe_link(value: &str) -> bool {
             | "www.klipy.com"
             | "cdn.discordapp.com"
             | "media.discordapp.net"
-    ) || is_media_host(h)
+    ) || is_media_host(h) || notdiscord_core::parsing::discord_external_proxy(&u)
 }
 pub fn is_page(value: &str) -> bool {
     safe_link(value) && notdiscord_core::parsing::gif_page(value)
@@ -131,10 +131,7 @@ fn rendition(value: &Value) -> String {
 }
 pub fn thumbnail(url: &str) -> Option<&str> {
     let parsed = url::Url::parse(url).ok()?;
-    let host = parsed.host_str()?;
-    if !safe_link(url)
-        || !(is_media_host(host) || matches!(host, "cdn.discordapp.com" | "media.discordapp.net"))
-    {
+    if !notdiscord_core::parsing::trusted_media(url) {
         return None;
     }
     let path = parsed.path().to_ascii_lowercase();
@@ -192,7 +189,8 @@ pub fn parse(value: &Value, mode: &str, limit: usize) -> Result<GifPage, String>
                     return None;
                 }
                 let source = rendition(&entry["src"]);
-                Some(GifCategory { name: name.into(), thumbnail_url: catalog_preview(entry, &[&source]) })
+                let image = rendition(&entry["image"]);
+                Some(GifCategory { name: name.into(), thumbnail_url: catalog_preview(entry, &[&source, &image]) })
             })
             .collect::<Vec<_>>();
         if categories.is_empty() && !values.is_empty() {
@@ -569,6 +567,42 @@ mod tests {
         assert_eq!(page.items[0].url, "https://tenor.com/view/a");
         assert!(page.items[0].thumbnail_url.is_empty());
         assert!(page.items[0].animation_url.is_empty());
+    }
+    #[test]
+    fn shared_gif_provider_metadata_works_in_picker_and_chat() {
+        let poster = "https://images-ext-1.discordapp.net/external/opaque/https/media.giphy.com/poster.gif";
+        let animation = "https://media1.giphy.com/media/example/200w.gif";
+        let data = serde_json::json!({
+            "url": "https://giphy.com/gifs/example",
+            "preview": poster,
+            "images": {
+                "original": {"url": "https://external.example/video.gif"},
+                "fixed_width": {"url": animation},
+                "original_still": {"url": "https://media.giphy.com/media/example/still.gif"}
+            }
+        });
+        let tenor = serde_json::json!({
+            "url": "https://tenor.com/es/view/example-123",
+            "media": [{
+                "gif": {"url": "https://media.tenor.com/example/large.gif", "dims": [1600, 1200]},
+                "tinygifpreview": {"url": poster}, "tinygif": {"url": animation, "dims": [320, 240]}
+            }]
+        });
+        for item in [data, tenor] {
+            let entries = serde_json::json!([item]);
+            let result = parse(&entries, "search", 20).unwrap();
+            assert_eq!(result.items[0].animation_url, animation);
+            assert!(is_page(&result.items[0].url));
+            if entries[0]["preview"].is_string() {
+                assert_eq!(result.items[0].thumbnail_url, poster);
+            }
+            let chat = notdiscord_core::parsing::embeds(&entries);
+            assert_eq!(chat[0].animation_url.as_deref(), Some(animation));
+        }
+        assert!(thumbnail("https://images-ext-1.discordapp.net/private/a.gif").is_none());
+        assert!(!is_page("https://tenor.com/search/view/example-123"));
+        let tags = serde_json::json!({"tags": [{"searchterm": "saludo", "image": animation}]});
+        assert_eq!(parse(&tags, "categories", 20).unwrap().categories[0].thumbnail_url, animation);
     }
     #[test]
     fn picker_parses_search_and_gallery_shapes_with_separate_preview_renditions() {

@@ -271,6 +271,7 @@ pub struct MediaPreferences {
     pub user_volumes: BTreeMap<String, f32>,
     pub noise_suppression: bool,
     pub echo_cancellation: bool,
+    pub automatic_gain_control: bool,
     pub push_to_talk: bool,
     pub ptt_virtual_key: i32,
 }
@@ -287,6 +288,7 @@ impl Default for MediaPreferences {
             user_volumes: BTreeMap::new(),
             noise_suppression: true,
             echo_cancellation: true,
+            automatic_gain_control: true,
             push_to_talk: false,
             ptt_virtual_key: 0xA3,
         }
@@ -327,7 +329,7 @@ impl MediaPreferences {
         self
     }
     pub fn parameters(&self) -> serde_json::Value {
-        serde_json::json!({"inputId":self.input_id,"outputId":self.output_id,"cameraId":self.camera_id,"inputVolume":self.input_volume,"outputVolume":self.output_volume,"streamVolumePercent":self.stream_volume_percent,"userVolumes":self.user_volumes,"inputSensitivityDb":self.input_sensitivity_db,"noiseSuppression":self.noise_suppression,"echoCancellation":self.echo_cancellation,"pushToTalk":self.push_to_talk})
+        serde_json::json!({"inputId":self.input_id,"outputId":self.output_id,"cameraId":self.camera_id,"inputVolume":self.input_volume,"outputVolume":self.output_volume,"streamVolumePercent":self.stream_volume_percent,"userVolumes":self.user_volumes,"inputSensitivityDb":self.input_sensitivity_db,"noiseSuppression":self.noise_suppression,"echoCancellation":self.echo_cancellation,"automaticGainControl":self.automatic_gain_control,"pushToTalk":self.push_to_talk})
     }
 }
 #[path = "picker_history.rs"]

@@ -617,9 +617,10 @@ pub fn run(env: Env) -> napi::Result<Value> {
         host.mic_last=None;checked(host.native_event(Tag::MicLevel,sample))?;
         if host.sessions[&1].transmit_gate {return Err(fail("Native dB silence or a missing sample opened transmission"));}
     }
-    host.settings.sensitivity_db=0.;host.mic_last=None;
+    // First voiced sample arrives immediately after a quiet input meter update.
+    host.settings.sensitivity_db=0.;host.mic_last=Some(Instant::now());
     checked(host.native_event(Tag::MicLevel,vec![json!(0.),json!(false)]))?;
-    if !host.sessions[&1].transmit_gate {return Err(fail("Native 0 dB full scale was misread as silence"));}
+    if !host.sessions[&1].transmit_gate {return Err(fail("The meter interval discarded the first voiced sample"));}
     let mut threshold_events=0;
     for (threshold,expected) in [(-60.,true),(-20.,false),(-60.,true)] {
         host.settings.sensitivity_db=threshold;host.mic_last=None;
@@ -860,11 +861,18 @@ pub fn run(env: Env) -> napi::Result<Value> {
             for method in ["destroy", "setSelfMute", "setSelfDeafen", "setTransportOptions", "setPTTActive", "setOnSpeakingCallback", "getEncryptionModes", "prepareSecureFramesEpoch", "getMLSKeyPackage", "mergeUsers", "setLocalVolume", "destroyUser", "executeSecureFramesTransition"] {
                 connection.set_named_property(method, ctx.env.create_function_from_closure(method, |ctx|ctx.env.get_undefined())?)?;
             }
+            for method in ["setDisableLocalVideo", "setRemoteUserSpeakingStatus"] {
+                connection.set_named_property(method, ctx.env.create_function_from_closure(method, |ctx|ctx.env.get_undefined())?)?;
+            }
             Ok(connection)
         })?)?;
     }
     for (id, stream, owner) in [(50, false, ""), (51, true, "100"), (52, true, "300")] {
         let mut session = make_session(id, stream, owner)?;
+        if id == 52 {
+            checked(host.frame(&mut session, Frame { op:5, data:json!({"user_id":"300","ssrc":77,"speaking":2}), bytes:vec![], seq:None }))?;
+            if session.pending_speaking_flags.get("300") != Some(&2) { return Err(fail("Receiver lost the soundshare flag before UDP")); }
+        }
         checked(host.ready(&mut session, json!({"ssrc":12345,"ip":"127.0.0.1","port":50000,"modes":["aead_aes256_gcm_rtpsize"]})))?;
         if !host.connections.contains_key(&id) || session.udp_deadline.is_none() { return Err(fail("Ready failed to create a native UDP connection")); }
         host.sessions.insert(id, session);
@@ -896,6 +904,20 @@ pub fn run(env: Env) -> napi::Result<Value> {
             if !host.sessions.get(&id).is_some_and(|session|session.connected&&session.dave_ready&&session.state()=="connected"&&session.dave_deadline.is_none()) {
                 return Err(fail("Valid encrypted peer join did not complete the native voice handshake"));
             }
+        }
+        if id == 52 {
+            let (wire, mut messages) = voice_socket::offline(host.runtime.handle());
+            host.sockets.insert(id, wire);
+            checked(host.native_event(Tag::Connected(id), vec![Value::Null,json!({"protocol":"udp","address":"127.0.0.1","port":50001})]))?;
+            let mut session = host.sessions.remove(&id).ok_or_else(|| fail("Receiver failed to replay soundshare flags"))?;
+            if !session.pending_speaking_flags.is_empty() { return Err(fail("Receiver deferred flags after UDP")); }
+            session.local_ready = true;
+            session.session_description = true;
+            checked(host.sync_receive_video(&mut session))?;
+            let Message::Text(wants) = messages.try_recv().map_err(|_|fail("Missing audio-only screen subscription"))? else { return Err(fail("Invalid screen subscription frame")); };
+            let wants: Value = serde_json::from_str(&wants).map_err(|_|fail("Invalid screen subscription JSON"))?;
+            if wants["op"] != 15 || wants["d"]["77"] != 100 { return Err(fail("Screen audio depends on a video SSRC")); }
+            host.sessions.insert(id, session);
         }
         host.close_id(id);
     }

@@ -597,7 +597,14 @@ pub fn gif_page(value: &str) -> bool {
         return false;
     }
     let u = url::Url::parse(value).unwrap();
-    matches!(u.host_str(), Some("tenor.com" | "www.tenor.com")) && u.path().starts_with("/view/")
+    let path = u.path().trim_start_matches('/');
+    let tenor_view = path.starts_with("view/") || path.split_once('/').is_some_and(|(locale, rest)| {
+        let (language, region) = locale.split_once('-').map_or((locale, None), |(l, r)| (l, Some(r)));
+        language.len() == 2 && language.bytes().all(|b| b.is_ascii_alphabetic())
+            && region.is_none_or(|r| r.len() == 2 && r.bytes().all(|b| b.is_ascii_alphabetic()))
+            && rest.starts_with("view/")
+    });
+    matches!(u.host_str(), Some("tenor.com" | "www.tenor.com")) && tenor_view
         || matches!(
             u.host_str(),
             Some("giphy.com" | "www.giphy.com" | "klipy.com" | "www.klipy.com")

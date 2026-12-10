@@ -481,7 +481,10 @@ impl Host {
         }
         self.eng("initialize", vec![initialization])?;
         self.emit(json!({"event":"mediaStage","stage":"initialize-after","kind":"native"}));
-        self.eng("setTransportOptions",vec![json!({"builtInEchoCancellation":true,"echoCancellation":true,"noiseSuppression":true,"automaticGainControl":true,"noiseCancellation":false,"idleJitterBufferFlush":true,"ducking":false})])?;
+        let mut options = self.settings.processing();
+        options["idleJitterBufferFlush"] = json!(true);
+        options["ducking"] = json!(false);
+        self.eng("setTransportOptions", vec![options])?;
         self.eng("setInputDevice", vec![json!("disabled")])?;
         #[cfg(feature = "native-probe")]
         let probe = crate::probe_window::source().is_some();
@@ -1196,11 +1199,15 @@ impl Host {
                 let id = d["user_id"].as_str().unwrap_or("");
                 self.add_user(s, id, d["ssrc"].as_u64().unwrap_or(0))?;
                 let flags = d["speaking"].as_u64().unwrap_or(0);
-                self.conn_call(
-                    s.id,
-                    "setRemoteUserSpeakingStatus",
-                    vec![json!(id), json!(flags)],
-                )?;
+                if s.members.contains_key(id) {
+                    if self.connections.contains_key(&s.id) && s.udp_deadline.is_none() {
+                        self.conn_call(s.id, "setRemoteUserSpeakingStatus", vec![json!(id), json!(flags)])?;
+                    } else {
+                        // The gateway can identify an already-speaking source before UDP is ready.
+                        s.pending_speaking_flags.insert(id.to_owned(), flags);
+                    }
+                    self.sync_receive_video(s)?;
+                }
             }
             11 => {
                 if let Some(ids) = d["user_ids"].as_array() {
@@ -1220,7 +1227,7 @@ impl Host {
                     &d["streams"],
                 );
                 if let Some(user) = s.members.get(id) {
-                    if self.connections.contains_key(&s.id) {
+                    if self.connections.contains_key(&s.id) && s.udp_deadline.is_none() {
                         if let Err(error) = self.conn_call(s.id, "mergeUsers", vec![json!([user])])
                         {
                             self.video_error(s.id, id, error);
@@ -1248,7 +1255,10 @@ impl Host {
                     s.members.remove(id);
                     self.video_remove_user(s.id, id);
                     s.speaking.remove(id);
-                    self.conn_call(s.id, "destroyUser", vec![json!(id)])?;
+                    s.pending_speaking_flags.remove(id);
+                    if self.connections.contains_key(&s.id) && s.udp_deadline.is_none() {
+                        self.conn_call(s.id, "destroyUser", vec![json!(id)])?;
+                    }
                     self.sync_receive_video(s)?;
                     s.camera_receive_users.remove(id);
                     self.update_camera_subscription(s);
@@ -1472,6 +1482,9 @@ impl Host {
         self.conn_optional(s.id, "setPingInterval", vec![json!(5000)])?;
         for id in s.members.keys().cloned().collect::<Vec<_>>() {
             self.merge_audio_user(s,&id)?;
+            if let Some(flags) = s.pending_speaking_flags.remove(&id) {
+                self.conn_call(s.id, "setRemoteUserSpeakingStatus", vec![json!(id), json!(flags)])?;
+            }
         }
         self.conn_callback(
             s.id,
@@ -1679,9 +1692,14 @@ impl Host {
                 .and_then(|user|user["videoSsrcs"].as_array())
                 .and_then(|streams|streams.iter().filter_map(Value::as_u64).find(|ssrc|*ssrc>0&&*ssrc<=u32::MAX as u64))
         } else {None};
-        if selected==s.receive_requested_ssrc {return Ok(());}
+        let audio = s.members.get(&s.credentials.stream_owner)
+            .and_then(|member| member["ssrc"].as_u64())
+            .filter(|ssrc| (1..=u32::MAX as u64).contains(ssrc));
+        if selected == s.receive_requested_ssrc && audio == s.receive_audio_ssrc {return Ok(());}
         let mut wants=json!({});
         if let Some(previous)=s.receive_requested_ssrc {wants[previous.to_string()]=json!(0);}
+        if let Some(previous) = s.receive_audio_ssrc { wants[previous.to_string()] = json!(0); }
+        if let Some(ssrc) = audio { wants[ssrc.to_string()] = json!(100); }
         if let Some(ssrc)=selected {
             wants[ssrc.to_string()]=json!(100);
             wants["pixelCounts"]=json!({});
@@ -1692,6 +1710,7 @@ impl Host {
         }
         self.send(s.id,15,wants);
         s.receive_requested_ssrc=selected;
+        s.receive_audio_ssrc=audio;
         if selected.is_some() {self.stage(s,"video-subscription-requested");}
         Ok(())
     }
@@ -1739,7 +1758,7 @@ impl Host {
         let previous = s.members.get(id).and_then(|user| user["ssrc"].as_u64());
         let fresh = s.add_user(id, ssrc);
         if s.members.contains_key(id) {
-            if self.connections.contains_key(&s.id) && (fresh || ssrc > 0 && previous != Some(ssrc))
+            if self.connections.contains_key(&s.id) && s.udp_deadline.is_none() && (fresh || ssrc > 0 && previous != Some(ssrc))
             {
                 self.merge_audio_user(s,id)?;
             }
@@ -1794,8 +1813,12 @@ impl Host {
         let transport_generation = self.recoveries.borrow().get(&s.id).map(|recovery| recovery.protocol.generation());
         if let Some(record) = s.input_capture.cancel(stats::voice::EndReason::ConnectionChanged) { self.emit_voice_record(record); }
         if s.stream() { self.stage(s, "video-session-closing"); }
-        if s.receive() && let Some(ssrc)=s.receive_requested_ssrc.take() {
-            let mut wants=json!({});wants[ssrc.to_string()]=json!(0);self.send(s.id,15,wants);
+        if s.receive() {
+            let mut wants = json!({});
+            for ssrc in [s.receive_requested_ssrc.take(), s.receive_audio_ssrc.take()].into_iter().flatten() {
+                wants[ssrc.to_string()] = json!(0);
+            }
+            if wants.as_object().is_some_and(|map| !map.is_empty()) { self.send(s.id, 15, wants); }
         }
         if !s.stream()&&s.camera_subscription_sent {self.send(s.id,15,json!({"any":0}));}
         let _ = self.stop_camera(s);
@@ -1940,13 +1963,7 @@ impl Host {
                 return Ok(());
             }
             Tag::MicLevel => {
-                if self
-                    .mic_last
-                    .is_some_and(|at| at.elapsed() < Duration::from_millis(75))
-                {
-                    return Ok(());
-                }
-                self.mic_last = Some(Instant::now());
+                let now = Instant::now();
                 let (level, db) = input_level(input_sample(&values).unwrap_or(-100.));
                 let meter_settings = self.mic_preview_settings.as_ref().unwrap_or(&self.settings);
                 let detected = manual_activity(meter_settings, level, db);
@@ -1956,7 +1973,7 @@ impl Host {
                 if let Some(id) = self.voice {
                     if let Some(mut session) = self.sessions.remove(&id) {
                         let eligible=self.mic_test.is_none()&&session.local_ready&&!session.closed&&!session.credentials.self_mute&&!session.credentials.self_deaf&&self.settings.input_volume>0.;
-                        let wanted=session.input_activity(Instant::now(),detected,level>0.,eligible);
+                        let wanted=session.input_activity(now,detected,level>0.,eligible);
                         let active=match self.transmit_gate(&mut session,wanted) {
                             Ok(active)=>if session.connected {active} else {wanted&&!session.credentials.self_mute&&!session.credentials.self_deaf&&self.mic_test.is_none()},
                             Err(error)=>{self.fail(&mut session,error);false},
@@ -1974,7 +1991,11 @@ impl Host {
                         if !session.closed {self.sessions.insert(id, session);}
                     }
                 }
-                if self.mic_test.is_some() || self.voice.is_some() {
+                // Rate-limit the visual meter after processing speech so a short
+                // consonant between two meter updates can open the transmit gate.
+                let meter_due = self.mic_last.is_none_or(|at| now.saturating_duration_since(at) >= Duration::from_millis(75));
+                if meter_due && (self.mic_test.is_some() || self.voice.is_some()) {
+                    self.mic_last = Some(now);
                     self.emit(json!({"event":if self.mic_test.is_some(){"micTest"}else{"inputLevel"},"active":self.mic_test.is_some(),"pending":false,"monitoring":self.voice.is_some(),"level":level,"db":db,"speaking":activity,"detected":detected,"transmitting":transmitting,"thresholdDb":threshold_db,"manual":manual,"token":self.mic_token,"localOnly":true,"temporaryDeaf":self.mic_test.is_some()&&self.voice.is_some()}));
                 }
                 return Ok(());
@@ -2109,6 +2130,9 @@ impl Host {
                 Tag::Speaking(_) => {
                     if s.connected {
                         let user = value.as_str().unwrap_or("");
+                        if let Some(flags) = s.share_speaking_update(user, values.get(1).unwrap_or(&Value::Null)) {
+                            self.send(s.id, 5, json!({"speaking":flags,"delay":0,"ssrc":s.ssrc}));
+                        }
                         if user != s.credentials.user_id {
                             if let Some(event) =
                                 s.speaking_event(user, values.get(1).is_some_and(truthy))
@@ -2157,7 +2181,7 @@ impl Host {
                     }
                 }
                 Tag::SoundshareFailed(_) => {
-                    if s.stream() && s.soundshare_requested {
+                    if s.stream() && s.soundshare_requested && !values.get(2).is_some_and(truthy) {
                         return Err(MediaError::new(
                             "SCREEN_AUDIO_FAILED",
                             "The requested screen audio source could not be attached.",
@@ -2650,6 +2674,9 @@ impl Host {
         Ok(())
     }
     fn clear_share(&mut self, s: &mut Session) -> Result<()> {
+        if std::mem::take(&mut s.share_speaking) {
+            self.send(s.id, 5, json!({"speaking":0,"delay":0,"ssrc":s.ssrc}));
+        }
         s.capture_active = false;
         s.soundshare_requested = false;
         s.soundshare_attached = false;

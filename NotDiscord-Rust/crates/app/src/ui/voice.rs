@@ -5,6 +5,10 @@ use serde_json::json;
 
 const CALL_HANG_UP_FILL: Color32 = Color32::from_rgb(177, 46, 70);
 
+fn is_full_screen_source(source: &str) -> bool {
+    source.starts_with("screen:") || source.starts_with("screen-handle:")
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum MediaTarget { Audio, Input, Output, Video }
 
@@ -558,7 +562,11 @@ impl NotDiscordUi {
             }
             ui.small("La prueba es local. En llamada se fuerza silencio y ensordecimiento temporal; se detiene la pantalla para no reenviar el loopback. Al detener o cerrar se restaura tu estado anterior.");
             ui.separator();ui.strong("Procesamiento de audio");
-            for (key,label) in [("NoiseSuppression","Supresión de ruido estándar"),("EchoCancellation","Cancelación de eco")] {
+            for (key,label) in [
+                ("NoiseSuppression","Supresión de ruido estándar"),
+                ("EchoCancellation","Cancelación de eco"),
+                ("AutomaticGainControl","Ajustar automáticamente la ganancia del micrófono"),
+            ] {
                 let mut value=field(settings,key).and_then(Value::as_bool).unwrap_or(true);if ui.checkbox(&mut value,label).changed() {settings[key]=Value::Bool(value);}
             }
             ui.separator();ui.strong("Activación de voz");
@@ -958,8 +966,9 @@ impl NotDiscordUi {
                                 for fps in [15, 30, 60] { ui.selectable_value(&mut self.share_fps, fps, format!("{fps} FPS")); }
                             });
                         });
-                        ui.checkbox(&mut self.share_audio, "Compartir audio");
-                        if self.share_audio { ui.checkbox(&mut self.share_loopback, "Incluir audio del sistema completo"); }
+                        let screen = self.call_picker_choice.as_deref().is_some_and(is_full_screen_source);
+                        ui.checkbox(&mut self.share_audio, if screen { "Compartir audio del sistema completo" } else { "Compartir audio" });
+                        if self.share_audio && !screen { ui.checkbox(&mut self.share_loopback, "Incluir audio del sistema completo"); }
                     }
                 }
                 CallSourceInventory::Denied => { ui.label("El sistema o el canal denegó el acceso a estas fuentes."); }
@@ -971,7 +980,7 @@ impl NotDiscordUi {
         });
         if let Some(source) = confirmation {
             let options = if kind == CallSourceKind::Screen {
-                serde_json::json!({"height":self.share_height,"fps":self.share_fps,"audio":self.share_audio,"loopback":self.share_loopback}).to_string()
+                serde_json::json!({"height":self.share_height,"fps":self.share_fps,"audio":self.share_audio,"loopback":self.share_audio && (is_full_screen_source(&source) || self.share_loopback)}).to_string()
             } else { String::new() };
             self.send_call_picker_action(action, &picker.scope, &source, options);
             self.call_picker_choice = None;

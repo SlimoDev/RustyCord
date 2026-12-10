@@ -1802,6 +1802,8 @@ impl NotDiscordUi {
         self.pictures.begin_frame();
         if !self.prefs.allow_gif_playback { self.pictures.stop_animation(); }
         self.pictures.set_download_limit(self.prefs.image_download_limit_bytes());
+        // Observe the end of composition even if the composer is hidden.
+        chat::composer_ime_active(ctx);
         if !minimized { chat::prepare_composer_input(ctx); }
         if let Some((path, _, _)) = &self.preview {
             for event in ctx.input(|i| i.events.clone()) {

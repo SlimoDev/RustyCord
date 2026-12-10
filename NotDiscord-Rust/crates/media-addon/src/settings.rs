@@ -12,6 +12,7 @@ pub struct AudioSettings {
     pub stream_volume_revision: u64,
     pub noise: bool,
     pub echo: bool,
+    pub automatic_gain: bool,
     pub ptt: bool,
     pub user_volumes: HashMap<String, f64>,
     pub user_volumes_revision: u64,
@@ -28,6 +29,7 @@ impl Default for AudioSettings {
             stream_volume_revision: 0,
             noise: true,
             echo: true,
+            automatic_gain: true,
             ptt: false,
             user_volumes: HashMap::new(),
             user_volumes_revision: 0,
@@ -77,6 +79,7 @@ impl AudioSettings {
         for (key, target) in [
             ("noiseSuppression", &mut s.noise),
             ("echoCancellation", &mut s.echo),
+            ("automaticGainControl", &mut s.automatic_gain),
             ("pushToTalk", &mut s.ptt),
         ] {
             if let Some(v) = p.get(key) {
@@ -92,10 +95,16 @@ impl AudioSettings {
         Ok(s)
     }
     pub fn json(&self) -> Value {
-        json!({"inputId":self.input,"outputId":self.output,"inputVolume":self.input_volume,"outputVolume":self.output_volume,"streamVolumePercent":self.stream_volume_percent,"streamVolumeRevision":self.stream_volume_revision,"inputSensitivityDb":self.sensitivity_db,"noiseSuppression":self.noise,"echoCancellation":self.echo,"pushToTalk":self.ptt})
+        json!({"inputId":self.input,"outputId":self.output,"inputVolume":self.input_volume,"outputVolume":self.output_volume,"streamVolumePercent":self.stream_volume_percent,"streamVolumeRevision":self.stream_volume_revision,"inputSensitivityDb":self.sensitivity_db,"noiseSuppression":self.noise,"echoCancellation":self.echo,"automaticGainControl":self.automatic_gain,"pushToTalk":self.ptt})
     }
     pub fn processing(&self) -> Value {
-        json!({"builtInEchoCancellation":true,"echoCancellation":self.echo,"noiseSuppression":self.noise,"automaticGainControl":true,"noiseCancellation":false})
+        json!({
+            "builtInEchoCancellation": self.echo,
+            "echoCancellation": self.echo,
+            "noiseSuppression": self.noise,
+            "automaticGainControl": self.automatic_gain,
+            "noiseCancellation": false
+        })
     }
     pub fn mode(&self) -> Value {
         // Both manual VAD and a physical PTT key use one native transmit gate.
@@ -118,6 +127,24 @@ mod tests {
                 .mode()["inputMode"],
             2
         );
+    }
+    #[test]
+    fn manual_gain_and_echo_switches_reach_native_processing() {
+        let defaults = AudioSettings::parse(&json!({})).unwrap().processing();
+        assert_eq!(defaults["automaticGainControl"], true);
+        for gain in [false, true] {
+            for echo in [false, true] {
+                let settings = AudioSettings::parse(&json!({
+                    "automaticGainControl": gain, "echoCancellation": echo, "noiseSuppression": false
+                })).unwrap();
+                let options = settings.processing();
+                assert_eq!(options["automaticGainControl"], gain);
+                assert_eq!(options["echoCancellation"], echo);
+                assert_eq!(options["builtInEchoCancellation"], echo);
+                assert_eq!(options["noiseSuppression"], false);
+                assert_eq!(AudioSettings::parse(&settings.json()).unwrap().processing(), options);
+            }
+        }
     }
     #[test]
     fn sensitivity_is_validated_and_native_transmission_uses_one_explicit_gate() {

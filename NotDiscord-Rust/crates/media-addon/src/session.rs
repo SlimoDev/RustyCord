@@ -55,7 +55,8 @@ impl ShareSelection {
             fps,
             audio,
             loopback,
-            pid: pid as u32,
+            // The native engine reserves 0 for detach and 1 for full-system capture.
+            pid: if audio && loopback { 1 } else { pid as u32 },
         })
     }
 }
@@ -75,6 +76,8 @@ pub struct Session {
     pub volumes: HashMap<String, f64>,
     pub volume_requests: HashMap<String, u64>,
     pub speaking: HashMap<String, bool>,
+    pub pending_speaking_flags: HashMap<String, u64>,
+    pub share_speaking: bool,
     pub transitions: HashSet<u16>,
     pub epoch: u64,
     pub failed_mls: u8,
@@ -83,6 +86,7 @@ pub struct Session {
     pub codecs: Vec<Value>,
     pub video_codec: Option<Value>,
     pub receive_requested_ssrc: Option<u64>,
+    pub receive_audio_ssrc: Option<u64>,
     pub camera_receive_users: HashSet<String>,
     pub camera_requested_ssrcs: HashSet<u64>,
     pub camera_subscription_sent: bool,
@@ -136,6 +140,8 @@ impl Session {
             volumes,
             volume_requests: HashMap::new(),
             speaking: HashMap::new(),
+            pending_speaking_flags: HashMap::new(),
+            share_speaking: false,
             transitions: HashSet::new(),
             epoch: 0,
             failed_mls: 0,
@@ -144,6 +150,7 @@ impl Session {
             codecs: vec![],
             video_codec: None,
             receive_requested_ssrc: None,
+            receive_audio_ssrc: None,
             camera_receive_users: HashSet::new(),
             camera_requested_ssrcs: HashSet::new(),
             camera_subscription_sent: false,
@@ -324,6 +331,18 @@ impl Session {
         self.connect_deadline = None;
         self.dave_deadline = None;
         true
+    }
+    pub fn share_speaking_update(&mut self, user: &str, flags: &Value) -> Option<u64> {
+        if user != self.credentials.user_id || !self.stream() || self.receive()
+            || !self.connected || !self.capture_active || !self.soundshare_requested {
+            return None;
+        }
+        // The native callback also fires for microphone activity on other sessions.
+        // Only the soundshare bit is valid for this outgoing Go Live SSRC.
+        let active = flags.as_u64().is_some_and(|bits| bits & 2 != 0);
+        if active == self.share_speaking { return None; }
+        self.share_speaking = active;
+        Some(if active { 2 } else { 0 })
     }
     pub fn cancel_share(&mut self) {
         self.share_selection = None;
@@ -544,7 +563,10 @@ mod tests {
             ShareSelection::parse(&json!({"sourceId":"window:12","audio":{"enabled":true}}))
                 .is_err()
         );
-        assert!(ShareSelection::parse(&json!({"sourceId":"screen-handle:12","audio":{"enabled":true,"loopback":true,"pid":0}})).is_ok());
+        let system = ShareSelection::parse(&json!({"sourceId":"screen-handle:12","audio":{"enabled":true,"loopback":true,"pid":0}})).unwrap();
+        assert_eq!(system.pid, 1);
+        let window = ShareSelection::parse(&json!({"sourceId":"window:12","audio":{"enabled":true,"pid":142}})).unwrap();
+        assert_eq!(window.pid, 142);
         assert!(
             ShareSelection::parse(&json!({"sourceId":"window:12","quality":{"fps":120}})).is_err()
         );
@@ -568,6 +590,24 @@ mod tests {
         assert_eq!(s.members["3"]["videoSsrcs"], json!([]));
         s.video_user("3", 7, 0, 0, &json!([]));
         assert_eq!(s.members["3"]["videoSsrcs"], json!([]));
+    }
+    #[test]
+    fn only_the_outgoing_encrypted_share_announces_its_own_sound() {
+        let mut s = session();
+        s.credentials.stream = true;
+        s.credentials.stream_owner = s.credentials.user_id.clone();
+        s.capture_active = true;
+        s.soundshare_requested = true;
+        assert_eq!(s.share_speaking_update("1", &json!(2)), None);
+        s.connected = true;
+        assert_eq!(s.share_speaking_update("1", &json!(1)), None);
+        assert_eq!(s.share_speaking_update("3", &json!(2)), None);
+        assert_eq!(s.share_speaking_update("1", &json!(3)), Some(2));
+        assert_eq!(s.share_speaking_update("1", &json!(2)), None);
+        assert_eq!(s.share_speaking_update("1", &json!(0)), Some(0));
+        s.soundshare_requested = false;
+        assert_eq!(s.share_speaking_update("1", &json!(2)), None);
+        assert!(s.send_mute());
     }
     #[test]
     fn receive_only_stream_stays_muted_even_after_dave() {

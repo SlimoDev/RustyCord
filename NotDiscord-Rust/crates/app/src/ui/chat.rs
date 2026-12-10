@@ -43,7 +43,7 @@ pub(super) fn suspend_interactions(ctx: &egui::Context) {
         data.remove::<HistoryMiddleScroll>(egui::Id::new("history-middle-scroll"));
         data.remove::<MessageActionRegion>(egui::Id::new("message-actions-region"));
         data.remove::<(egui::Id,bool)>(egui::Id::new("history-pointer-gesture"));
-        data.remove::<bool>(egui::Id::new("composer-ime-active"));
+        data.remove::<(u64, bool, bool)>(egui::Id::new("composer-ime-active"));
     });
     ctx.plugin::<egui::text_selection::LabelSelectionState>().lock().clear_selection();
 }
@@ -2086,10 +2086,16 @@ impl NotDiscordUi {
             self.composer_cursor = range.primary.index.min(draft.text.chars().count());
         }
         let undo_or_redo = super::mentions::undo_or_redo(ui.ctx());
+        let previous_mention = completion::draft_query(&draft, self.composer_cursor);
+        self.update_game_query(ui.ctx(),state,channel,draft.revision,previous_mention.as_ref().filter(|_|allowed&&!ime_active&&!self.mention_closed&&!self.background_blocked()).map(|(_,query)|query.as_str()));
+        sync_completion_query(ui.ctx(), editor_id, &previous_mention,
+            &mut self.mention_index, &mut self.mention_closed);
+        let previous_choices = previous_mention.as_ref().filter(|_| !self.mention_closed)
+            .map(|(_, query)| completion::cached_choices(ui.ctx(),query, state, 8)).unwrap_or_default();
         let contextual_enter = allowed && state.view == "chat" && !channel.is_empty()
             && !ime_active && self.submissions.len() < 64
             && (!draft.text.trim().is_empty() || !draft.paths.is_empty())
-            && (self.mention_closed || completion::draft_query(&draft, self.composer_cursor).is_none());
+            && previous_choices.is_empty();
         let paste_can_focus=allowed && !ime_active
             && super::input_ownership::composer_paste_focus_allowed(ui.ctx(),editor_id,initial_focus);
         if allowed && !self.background_blocked() && !egui::Popup::is_any_open(ui.ctx())
@@ -2111,12 +2117,6 @@ impl NotDiscordUi {
         let completion_keyboard = allowed && editor_owned_input && !ime_active
             && ui.ctx().input(|input| input.focused)
             && !self.background_blocked() && !egui::Popup::is_any_open(ui.ctx());
-        let previous_mention = completion::draft_query(&draft, self.composer_cursor);
-        self.update_game_query(ui.ctx(),state,channel,draft.revision,previous_mention.as_ref().filter(|_|allowed&&!ime_active&&!self.mention_closed&&!self.background_blocked()).map(|(_,query)|query.as_str()));
-        sync_completion_query(ui.ctx(), editor_id, &previous_mention,
-            &mut self.mention_index, &mut self.mention_closed);
-        let previous_choices = previous_mention.as_ref().filter(|_| !self.mention_closed)
-            .map(|(_, query)| completion::cached_choices(ui.ctx(),query, state, 8)).unwrap_or_default();
         // TextEdit otherwise gives Tab to focus traversal before the popup can
         // handle it. Reserve completion keys before constructing the editor;
         // clear egui's already queued traversal as well as consuming the event.
@@ -2174,7 +2174,7 @@ impl NotDiscordUi {
             && !ime_active
             && self.submissions.len() < 64
             && (!draft.text.trim().is_empty() || !draft.paths.is_empty())
-            && (self.mention_closed || completion::draft_query(&draft, self.composer_cursor).is_none());
+            && previous_choices.is_empty();
         let byte_limit = self.draft_input_limit(&draft, Some(channel), 0);
         let after_enter = ui.ctx().input_mut(|input| take_post_send_text(input, capture_ready,
             byte_limit.saturating_sub(draft.text.len())));
@@ -2972,7 +2972,7 @@ pub(super) fn prepare_composer_input(ctx: &egui::Context) {
 }
 
 fn composer_send_enter(input: &egui::InputState) -> bool {
-    input.focused && input.modifiers == egui::Modifiers::NONE
+    input.focused
         && input.events.iter().any(|event| matches!(event,
             egui::Event::Key { key: egui::Key::Enter, pressed: true, repeat: false, modifiers, .. }
             if *modifiers == egui::Modifiers::NONE))
@@ -2988,10 +2988,15 @@ fn consume_composer_send_enter(input: &mut egui::InputState) -> bool {
 
 pub(super) fn composer_ime_active(ctx: &egui::Context) -> bool {
     let key = egui::Id::new("composer-ime-active");
-    let mut active = ctx.data(|data| data.get_temp::<bool>(key)).unwrap_or(false);
+    let frame = ctx.cumulative_frame_nr();
+    let previous = ctx.data(|data| data.get_temp::<(u64, bool, bool)>(key));
+    if let Some((stored, _, blocked)) = previous && stored == frame {
+        return blocked;
+    }
+    let mut active = previous.is_some_and(|(_, active, _)| active);
     let mut blocked = active;
     ctx.input(|input| {
-        if !input.focused { active = false; }
+        if !input.focused { active = false; blocked = false; return; }
         // Raw events remain visible after another TextEdit has consumed its
         // IME events. A commit/disable frame still owns Enter for that pass.
         for event in &input.raw.events {
@@ -3001,7 +3006,7 @@ pub(super) fn composer_ime_active(ctx: &egui::Context) -> bool {
             }
         }
     });
-    ctx.data_mut(|data| data.insert_temp(key, active));
+    ctx.data_mut(|data| data.insert_temp(key, (frame, active, blocked)));
     blocked
 }
 
@@ -4699,6 +4704,17 @@ mod tests {
             assert!(commands.try_recv().is_err(), "{control}");
         }
     }
+    #[test]
+    fn enter_sends_an_unmatched_emoji_with_no_editor_focus() {
+        let (mut app, ctx, mut commands) = ui_harness();
+        let (_, state) = message_fixture();
+        let text = "literal :zzzzzzzunknown";
+        app.drafts.insert("200".into(), Draft { text: text.into(), ..Default::default() });
+        app.composer_cursor = text.chars().count();
+        chat_frame(&mut app, &ctx, &state, vec![key_event(egui::Key::Enter, true)]);
+        assert_eq!(commands.try_recv().unwrap().text, text);
+    }
+
     #[test]
     fn ime_owns_enter_across_composition_frames_and_shift_enter_keeps_its_newline() {
         let (mut app, ctx, mut commands) = ui_harness();

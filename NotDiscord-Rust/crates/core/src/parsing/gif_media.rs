@@ -59,40 +59,56 @@ fn animation_url(value: &Value) -> Option<String> {
 /// Reads only explicitly named animation fields. `preview`, `gifpreview`,
 /// `*_still` and video renditions are deliberately not fallback animations.
 pub fn provider_animation_source(value: &Value) -> Option<String> {
+    let mut oversized = None;
+    let mut candidate = |media: &Value| {
+        let source = animation_url(media).or_else(|| animation_url(media.get("webp")?))?;
+        // Tenor provides [width, height], while KLIPY/GIPHY publish named dimensions.
+        let too_large = media["dims"].as_array().into_iter().flatten().take(2)
+            .chain([&media["width"], &media["height"]])
+            .filter_map(|size| size.as_u64().or_else(|| size.as_str()?.parse().ok()))
+            .any(|size| size > 1024);
+        if too_large {
+            oversized.get_or_insert(source);
+            None
+        } else {
+            Some(source)
+        }
+    };
     for field in ["gif_src", "gifSrc"] {
-        if let Some(source) = animation_url(&value[field]) {
+        if let Some(source) = candidate(&value[field]) {
             return Some(source);
         }
     }
-    let formats = &value["media_formats"];
-    for field in [
-        "gif",
-        "mediumgif",
-        "tinygif",
-        "nanogif",
-        "gif_transparent",
-        "tinygif_transparent",
-        "nanogif_transparent",
-        "webp",
-        "webp_transparent",
-        "tinywebp_transparent",
-        "nanowebp_transparent",
-    ] {
-        if let Some(source) = animation_url(&formats[field]) {
+    let legacy = value["media"].as_array().into_iter().flatten().take(8);
+    for formats in std::iter::once(&value["media_formats"]).chain(legacy) {
+        for field in [
+            "gif", "mediumgif", "tinygif", "nanogif",
+            "gif_transparent", "tinygif_transparent", "nanogif_transparent",
+            "webp", "webp_transparent", "tinywebp_transparent", "nanowebp_transparent",
+        ] {
+            if let Some(source) = candidate(&formats[field]) {
+                return Some(source);
+            }
+        }
+    }
+    // GIPHY includes stills and videos alongside the animated image variants.
+    for size in ["fixed_width", "fixed_height", "downsized", "original", "fixed_width_small"] {
+        let image = &value["images"][size];
+        if let Some(source) = candidate(image) {
             return Some(source);
         }
     }
     for size in ["hd", "md", "sm", "xs"] {
         for format in ["gif", "webp"] {
-            if let Some(source) = animation_url(&value["file"][size][format]) {
+            if let Some(source) = candidate(&value["file"][size][format]) {
                 return Some(source);
             }
         }
     }
     for field in ["contentUrl", "src"] {
-        if let Some(source) = animation_url(&value[field]) {
+        if let Some(source) = candidate(&value[field]) {
             return Some(source);
         }
     }
-    None
+    oversized
 }
