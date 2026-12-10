@@ -2092,10 +2092,13 @@ impl NotDiscordUi {
             &mut self.mention_index, &mut self.mention_closed);
         let previous_choices = previous_mention.as_ref().filter(|_| !self.mention_closed)
             .map(|(_, query)| completion::cached_choices(ui.ctx(),query, state, 8)).unwrap_or_default();
+        // An unfocused, unfinished @mention still needs an explicit choice.
+        let pending_mention = !self.mention_closed && previous_mention.as_ref()
+            .is_some_and(|(_, query)| query.starts_with('@'));
         let contextual_enter = allowed && state.view == "chat" && !channel.is_empty()
             && !ime_active && self.submissions.len() < 64
             && (!draft.text.trim().is_empty() || !draft.paths.is_empty())
-            && previous_choices.is_empty();
+            && previous_choices.is_empty() && !pending_mention;
         let paste_can_focus=allowed && !ime_active
             && super::input_ownership::composer_paste_focus_allowed(ui.ctx(),editor_id,initial_focus);
         if allowed && !self.background_blocked() && !egui::Popup::is_any_open(ui.ctx())
