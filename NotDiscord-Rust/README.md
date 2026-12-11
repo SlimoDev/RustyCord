@@ -1,8 +1,10 @@
-# NotDiscord Rust 0.26.0
+# NotDiscord Rust 0.26.1
 
-[Descargar el instalador de NotDiscord 0.26.0 para Windows x64](https://github.com/SlimoDev/RustyCord/releases/download/NotDiscord-v0.26.0/NotDiscord-Setup-0.26.0.exe). También está disponible desde **Buscar actualizaciones**. El [acta de publicación](evidence/publication-0.26.0.json) identifica el commit compilado, el SHA-256 de la descarga y las comprobaciones realizadas.
+[Descargar el instalador de NotDiscord 0.26.1 para Windows x64](https://github.com/SlimoDev/RustyCord/releases/download/NotDiscord-v0.26.1/NotDiscord-Setup-0.26.1.exe). También está disponible desde **Buscar actualizaciones**. El [acta de publicación](evidence/publication-0.26.1.json) identifica el commit compilado, el SHA-256 de la descarga y las comprobaciones realizadas.
 
 Versión principal para Windows en Rust, rama `NotDiscord`. NotDiscord+ conserva su versión anterior en `codex/notdiscord-plus`; esta entrega no actualiza su rama ni su paquete.
+
+0.26.1 corrige la recepción de pantallas cuando el aviso de audio llega antes que el vídeo o cambia durante la transmisión.
 
 0.26.0 corrige el audio de pantalla compartida, la detección del inicio de la voz, el envío con Enter y la selección de animaciones de Tenor y GIPHY.
 
