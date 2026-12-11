@@ -913,10 +913,43 @@ pub fn run(env: Env) -> napi::Result<Value> {
             if !session.pending_speaking_flags.is_empty() { return Err(fail("Receiver deferred flags after UDP")); }
             session.local_ready = true;
             session.session_description = true;
+            host.video.visible = true;
+            let decoder_calls = Rc::new(RefCell::new(Vec::new()));
+            let calls = decoder_calls.clone();
+            let mut connection = checked(host.connections[&id].object(env))?;
+            connection.set_named_property("setDisableLocalVideo", env.create_function_from_closure("remoteDecoder", move |ctx| {
+                let disabled = ctx.get::<napi::JsBoolean>(1)?.get_value()?;
+                calls.borrow_mut().push(disabled);
+                if disabled || calls.borrow().len() > 1 {
+                    return Err(fail("Audio-only SSRC update attempted to reconfigure video"));
+                }
+                ctx.env.get_undefined()
+            })?)?;
             checked(host.sync_receive_video(&mut session))?;
             let Message::Text(wants) = messages.try_recv().map_err(|_|fail("Missing audio-only screen subscription"))? else { return Err(fail("Invalid screen subscription frame")); };
             let wants: Value = serde_json::from_str(&wants).map_err(|_|fail("Invalid screen subscription JSON"))?;
             if wants["op"] != 15 || wants["d"]["77"] != 100 { return Err(fail("Screen audio depends on a video SSRC")); }
+            for (op, data, expected_audio) in [
+                (12, json!({"user_id":"300","audio_ssrc":77,"video_ssrc":99,"rtx_ssrc":100}), "77"),
+                (5, json!({"user_id":"300","ssrc":88,"speaking":2}), "88"),
+            ] {
+                checked(host.frame(&mut session, Frame { op, data, bytes:vec![], seq:None }))?;
+                let Message::Text(wants) = messages.try_recv().map_err(|_|fail("Missing combined screen subscription"))? else { return Err(fail("Invalid screen subscription frame")); };
+                let wants: Value = serde_json::from_str(&wants).map_err(|_|fail("Invalid screen subscription JSON"))?;
+                if wants["op"] != 15 || wants["d"][expected_audio] != 100 || wants["d"]["99"] != 100
+                    || wants["d"]["pixelCounts"]["99"] != 640*360 || (op == 5 && wants["d"]["77"] != 0) {
+                    return Err(fail("Screen subscription lost audio or video on metadata change"));
+                }
+            }
+            if *decoder_calls.borrow() != [false] { return Err(fail("Expected exactly one video decoder activation")); }
+            checked(host.frame(&mut session, Frame {
+                op:12, data:json!({"user_id":"300","audio_ssrc":88,"video_ssrc":0,"streams":[]}), bytes:vec![], seq:None
+            }))?;
+            let Message::Text(wants) = messages.try_recv().map_err(|_|fail("Missing video unsubscription"))? else { return Err(fail("Invalid screen subscription frame")); };
+            let wants: Value = serde_json::from_str(&wants).map_err(|_|fail("Invalid screen subscription JSON"))?;
+            if wants["op"] != 15 || wants["d"]["99"] != 0 || wants["d"]["88"] != 100 {
+                return Err(fail("Screen video removal interrupted audio"));
+            }
             host.sessions.insert(id, session);
         }
         host.close_id(id);

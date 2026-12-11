@@ -1687,11 +1687,11 @@ impl Host {
     // active SSRC through voice opcode 15, independently of the main call.
     fn sync_receive_video(&mut self, s:&mut Session)->Result<()> {
         if !s.receive() || !s.local_ready || !s.session_description {return Ok(());}
-        let selected=if self.video_receive_enabled() {
-            s.members.get(&s.credentials.stream_owner)
-                .and_then(|user|user["videoSsrcs"].as_array())
-                .and_then(|streams|streams.iter().filter_map(Value::as_u64).find(|ssrc|*ssrc>0&&*ssrc<=u32::MAX as u64))
-        } else {None};
+        let available = s.members.get(&s.credentials.stream_owner)
+            .and_then(|user| user["videoSsrcs"].as_array())
+            .and_then(|streams| streams.iter().filter_map(Value::as_u64)
+                .find(|ssrc| (1..=u32::MAX as u64).contains(ssrc)));
+        let selected = available.filter(|_| self.video_receive_enabled());
         let audio = s.members.get(&s.credentials.stream_owner)
             .and_then(|member| member["ssrc"].as_u64())
             .filter(|ssrc| (1..=u32::MAX as u64).contains(ssrc));
@@ -1705,13 +1705,17 @@ impl Host {
             wants["pixelCounts"]=json!({});
             wants["pixelCounts"][ssrc.to_string()]=json!(640*360);
         }
-        if s.members.contains_key(&s.credentials.stream_owner) {
+        // Audio can arrive before the first video description or continue
+        // after its removal. Only an advertised decoder can change state.
+        if available.is_some() && selected != s.receive_requested_ssrc {
             self.conn_call(s.id,"setDisableLocalVideo",vec![json!(s.credentials.stream_owner),json!(selected.is_none())])?;
         }
         self.send(s.id,15,wants);
+        if selected.is_some() && selected != s.receive_requested_ssrc {
+            self.stage(s,"video-subscription-requested");
+        }
         s.receive_requested_ssrc=selected;
         s.receive_audio_ssrc=audio;
-        if selected.is_some() {self.stage(s,"video-subscription-requested");}
         Ok(())
     }
     fn sync_camera_video(&mut self,s:&mut Session)->Result<()> {

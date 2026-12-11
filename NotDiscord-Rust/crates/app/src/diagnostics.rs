@@ -67,6 +67,10 @@ fn join_milestone(value: &Value) -> Option<Code> {
         ("native", "audio-configured") => Some(Code::VoiceAudioConfigured),
         ("voice", "websocket-open") => Some(Code::VoiceSocketOpen),
         ("voice", "ready-received") => Some(Code::VoiceServerReady),
+        ("receive", "websocket-open") => Some(Code::WatchSocketOpen),
+        ("receive", "udp-ready") => Some(Code::WatchUdpReady),
+        ("receive", "connected") => Some(Code::WatchTransportConnected),
+        ("receive", "video-subscription-requested") => Some(Code::WatchVideoRequested),
         ("voice", "udp-ready") => Some(Code::VoiceUdpReady),
         ("voice", "mls-key-package-created") => Some(Code::VoiceKeyPrepared),
         _ => None,
@@ -92,6 +96,8 @@ pub(crate) fn voice_failure(code: &str) -> (Code, Option<&'static str>) {
 fn only_known_voice_milestones_and_failure_categories_are_retained() {
     let mut v = serde_json::json!({"kind":"voice", "stage":"udp-ready", "endpoint":"synthetic-private"});
     assert_eq!(join_milestone(&v), Some(Code::VoiceUdpReady));
+    v["kind"] = "receive".into();
+    assert_eq!(join_milestone(&v), Some(Code::WatchUdpReady));
     v["kind"] = "stream".into();
     assert_eq!(join_milestone(&v), None);
     assert_eq!(voice_failure("synthetic-private"), (Code::VoiceSessionFailed, None));
