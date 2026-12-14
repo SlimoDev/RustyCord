@@ -6,7 +6,10 @@ mod message_rich;
 pub use message_rich::{message_components, rich_embeds};
 #[path = "parsing/gif_media.rs"]
 mod gif_media;
-pub use gif_media::{animation_rendition, direct_animation, explicit_video, provider_animation_source};
+pub use gif_media::{
+    animation_rendition, direct_animation, explicit_video, gif_video_rendition,
+    provider_animation_source, provider_animation_sources,
+};
 
 pub fn s(value: &Value, key: &str) -> String {
     value
@@ -692,7 +695,8 @@ impl MediaDescriptor {
 }
 pub fn media_descriptor(file: &ChatAttachment) -> MediaDescriptor {
     let mut aliases = Vec::with_capacity(3);
-    for value in [&file.url].into_iter().chain(file.preview_url.as_ref()).chain(file.animation_url.as_ref()) {
+    for value in [&file.url].into_iter().chain(file.preview_url.as_ref()).chain(file.animation_url.as_ref())
+        .chain(file.animation_alternatives.iter().take(3)) {
         if !value.is_empty() && !aliases.iter().any(|known: &String| same_media_resource(known, value)) {
             aliases.push(value.clone());
         }
@@ -720,6 +724,24 @@ pub fn prefer_media_url<'a>(current: &'a str, candidate: &'a str) -> &'a str {
     let score = |url| { let expiry = signed_media_expiry(url); (expiry.is_none_or(|until| until > now), expiry.unwrap_or(0)) };
     if score(candidate) > score(current) { candidate } else { current }
 }
+// These are download routes, not logical identities. In particular do not
+// coalesce an images-ext proxy and its original using same_media_resource.
+fn alternative_downloads(
+    primary: Option<&str>,
+    choices: impl IntoIterator<Item = String>,
+    limit: usize,
+) -> Vec<String> {
+    let mut result = Vec::new();
+    for url in choices {
+        if Some(url.as_str()) == primary || result.contains(&url) { continue; }
+        if signed_media_expiry(&url).is_some_and(|expiry| expiry <= chrono::Utc::now().timestamp().max(0) as u64) {
+            continue;
+        }
+        result.push(url);
+        if result.len() == limit { break; }
+    }
+    result
+}
 pub fn deduplicate_media(files: Vec<ChatAttachment>) -> Vec<ChatAttachment> {
     let mut result: Vec<ChatAttachment> = Vec::new();
     for file in files {
@@ -730,8 +752,24 @@ pub fn deduplicate_media(files: Vec<ChatAttachment>) -> Vec<ChatAttachment> {
             if let Some(preview) = &file.preview_url {
                 old.preview_url = Some(old.preview_url.as_ref().map(|current| prefer_media_url(current, preview)).unwrap_or(preview).to_owned());
             }
-            if let Some(animation)=&file.animation_url{
-                old.animation_url=Some(old.animation_url.as_ref().map(|current|prefer_media_url(current,animation)).unwrap_or(animation).to_owned());
+            if let Some(animation) = file.animation_url {
+                let previous = old.animation_url.take();
+                let chosen = previous.as_ref()
+                    .map(|current| prefer_media_url(current, &animation).to_owned())
+                    .unwrap_or_else(|| animation.clone());
+                old.animation_alternatives = alternative_downloads(
+                    Some(&chosen),
+                    previous.into_iter().chain([animation])
+                        .chain(std::mem::take(&mut old.animation_alternatives))
+                        .chain(file.animation_alternatives),
+                    3,
+                );
+                old.animation_url = Some(chosen);
+            }
+            if !file.animation_videos.is_empty() {
+                old.animation_videos = alternative_downloads(
+                    None, std::mem::take(&mut old.animation_videos).into_iter().chain(file.animation_videos), 2,
+                );
             }
             if let Some(preview) = &old.preview_url {
                 if direct_animation(&old.url) && direct_animation(preview) { old.url = prefer_media_url(&old.url, preview).to_owned(); }
@@ -768,13 +806,17 @@ pub fn attachments(value: &Value) -> Vec<ChatAttachment> {
             let original_animation = direct_animation(&original) || gif_mime && opaque_discord_attachment(&original);
             let proxy_animation = direct_animation(&proxy);
             let animated = original_animation || proxy_animation;
-            let chosen = if original_animation && proxy_animation {
-                prefer_media_url(&original, &proxy).to_owned()
+            let both = original_animation && proxy_animation;
+            let chosen = if both {
+                prefer_media_url(&original, &proxy)
             } else if proxy_animation || !original_animation && !proxy.is_empty() {
-                proxy.clone()
+                &proxy
             } else {
-                original
-            };
+                &original
+            }.to_owned();
+            let alternatives = if both {
+                alternative_downloads(Some(&chosen), [original, proxy.clone()], 3)
+            } else { Vec::new() };
             let ct = if animated && (direct_gif(&chosen) || gif_mime && !direct_animation(&chosen)) {
                 "image/gif".into()
             } else if animated {
@@ -793,6 +835,8 @@ pub fn attachments(value: &Value) -> Vec<ChatAttachment> {
                 animated,
                 preview_url: (trusted_media(&proxy) && proxy != chosen && !explicit_video(&proxy)).then_some(proxy),
                 animation_url: animated.then_some(chosen),
+                animation_alternatives: alternatives,
+                animation_videos: Vec::new(),
             }
         })
         .collect()
@@ -805,36 +849,42 @@ pub fn embeds(value: &Value) -> Vec<ChatAttachment> {
         let page = s(v, "url");
         let gif_context = gif_page(&page) || s(v,"type")=="gifv";
         let video = &v["video"];
-        let animation = [
-            provider_animation_source(v).unwrap_or_default(),
-            s(image, "url"),
-            s(image, "proxy_url"),
-            s(video, "url"),
-            s(video, "proxy_url"),
-            page.clone(),
-        ]
-        .into_iter()
-        .enumerate()
-        .filter_map(|(index, url)| {
-            if direct_animation(&url) {
-                Some((0, url))
-            } else if (gif_context || index == 0) && animation_rendition(&url) {
-                Some((1, url))
-            } else {
-                None
+        let mut provider = provider_animation_sources(v).into_iter();
+        let mut choices: Vec<_> = provider.next().map(|url| (!direct_animation(&url), url)).into_iter().collect();
+        for url in [
+            s(image, "url"), s(image, "proxy_url"), s(video, "url"), s(video, "proxy_url"), page.clone(),
+        ] {
+            if url.is_empty() { continue; }
+            let direct = direct_animation(&url);
+            if direct || gif_context && animation_rendition(&url) {
+                choices.push((!direct, url));
             }
-        })
-        .reduce(|(rank, current), (next_rank, next)| {
-            if next_rank < rank {
-                (next_rank, next)
-            } else if next_rank == rank {
-                (rank, prefer_media_url(&current, &next).to_owned())
-            } else {
-                (rank, current)
+        }
+        // A thumbnail ending in .gif may be a single-frame poster.
+        if gif_context {
+            for url in [s(thumb, "proxy_url"), s(thumb, "url")] {
+                if direct_animation(&url) && url::Url::parse(&url).is_ok_and(|parsed| {
+                    parsed.query_pairs().any(|(key, val)| key.eq_ignore_ascii_case("animated")
+                        && val.eq_ignore_ascii_case("true"))
+                }) {
+                    choices.push((false, url));
+                }
             }
-        })
-        .map(|(_, url)| url);
+        }
+        choices.sort_by_key(|(indirect, _)| *indirect);
+        let animation = choices.first().map(|(_, first)| {
+            choices.iter().skip(1).fold(first.as_str(), |current, (_, next)| {
+                prefer_media_url(current, next)
+            }).to_owned()
+        });
         if gif_page(&page) || animation.is_some() {
+            let alternatives = alternative_downloads(
+                animation.as_deref(), choices.into_iter().map(|(_, url)| url).chain(provider), 3,
+            );
+            let videos = if gif_context {
+                alternative_downloads(None, [s(video, "proxy_url"), s(video, "url")].into_iter()
+                    .filter(|url| gif_video_rendition(url)), 2)
+            } else { Vec::new() };
             let poster = [thumb, image].into_iter().flat_map(|source| {
                 [s(source, "proxy_url"), s(source, "url")]
             }).find(|url| trusted_media(url) && !explicit_video(url));
@@ -850,6 +900,8 @@ pub fn embeds(value: &Value) -> Vec<ChatAttachment> {
                 animated: true,
                 preview_url: poster.or_else(|| animation.clone()),
                 animation_url: animation,
+                animation_alternatives: alternatives,
+                animation_videos: videos,
                 ..ChatAttachment::default()
             });
             continue;
@@ -1615,6 +1667,80 @@ mod tests {
         assert_eq!(parsed[0].url, original);
         assert_eq!(parsed[0].preview_url.as_deref(), Some(poster));
         assert_eq!(parsed[0].animation_url.as_deref(), Some(original));
+    }
+    #[test]
+    fn gif_routes_survive_logical_dedup_and_partial_updates() {
+        let original = "https://media.tenor.com/item/actual.gif";
+        let proxy = "https://images-ext-1.discordapp.net/external/abc/https/media.tenor.com/item/actual.gif";
+        let smaller = "https://media.tenor.com/item/tiny.gif";
+        let page = "https://tenor.com/view/item-123";
+        let parsed = message(&json!({"id":"30", "channel_id":"10", "embeds":[
+            {"type":"gifv", "url":page, "image":{"url":original, "proxy_url":proxy}},
+            {"url":page, "gif_src":smaller, "preview":"https://media.tenor.com/item/poster.gif"}
+        ]}));
+        let patched = update_message(&parsed, &json!({"pinned":true}));
+        assert!(same_media_resource(original, proxy));
+        assert_eq!(patched.attachments.len(), 1);
+        let file = &patched.attachments[0];
+        assert_eq!(file.animation_url.as_deref(), Some(original));
+        assert!(file.animation_alternatives.iter().any(|url| url == proxy));
+        assert!(file.animation_alternatives.iter().any(|url| url == smaller));
+        assert_eq!(file.animation_alternatives.len(), 2);
+        assert!(media_descriptor(file).matches_url(smaller));
+    }
+    #[test]
+    fn gif_attachment_routes_exclude_expired_and_still_transformations() {
+        let source = "https://cdn.discordapp.com/attachments/1/2/a.gif";
+        let proxy = "https://media.discordapp.net/attachments/1/2/a.gif";
+        let parsed = attachments(&json!([
+            {"url":source,"proxy_url":proxy},
+            {"url":source,"proxy_url":format!("{proxy}?animated=false")},
+            {"url":source,"proxy_url":format!("{proxy}?ex=1&hm=old")}
+        ]));
+        assert_eq!(parsed[0].animation_alternatives, [proxy]);
+        assert!(parsed[1].animation_alternatives.is_empty());
+        assert!(parsed[2].animation_alternatives.is_empty());
+        let old: ChatAttachment = serde_json::from_value(json!({"Url":source})).unwrap();
+        let saved = serde_json::to_value(old).unwrap();
+        assert!(saved.get("AnimationAlternatives").is_none() && saved.get("AnimationVideos").is_none());
+    }
+    #[test]
+    fn provider_variants_are_bounded_ordered_and_distinct() {
+        let first = "https://media.tenor.com/item/first.gif";
+        let proxy = "https://images-ext-2.discordapp.net/external/token/https/media.tenor.com/item/first.gif";
+        let medium = "https://media.tenor.com/item/medium.gif";
+        let small = "https://media.tenor.com/item/small.webp";
+        let data = json!({
+            "gif_src":{"url":first, "proxy_url":proxy},
+            "media_formats":{
+                "gif":{"url":first}, "tinygifpreview":{"url":"https://media.tenor.com/poster.gif"},
+                "mediumgif":{"url":medium}, "tinygif":{"url":"https://untrusted.example/test.gif"},
+                "nanogif":{"url":"https://media.tenor.com/still.gif?animated=false"},
+                "webp":{"url":small}
+            },
+            "src":"https://media.tenor.com/item/extra.gif"
+        });
+        assert_eq!(provider_animation_sources(&data), [first, proxy, medium, small]);
+    }
+    #[test]
+    fn gif_video_routes_are_separate_from_posters_and_reject_other_media() {
+        let original = "https://static.klipy.com/item.mp4";
+        let proxy = "https://images-ext-1.discordapp.net/external/hash/https/static.klipy.com/item.mp4";
+        let poster = "https://static.klipy.com/poster.gif";
+        let parsed = embeds(&json!([{
+            "url":"https://klipy.com/gifs/item", "type":"gifv",
+            "video":{"url":original, "proxy_url":proxy}, "thumbnail":{"url":poster}
+        }]));
+        assert_eq!(parsed[0].animation_videos, [proxy, original]);
+        assert_eq!(parsed[0].preview_url.as_deref(), Some(poster));
+        assert!(parsed[0].animation_url.is_none() && parsed[0].animation_alternatives.is_empty());
+        let ordinary = embeds(&json!([{"type":"video", "video":{"url":original}, "thumbnail":{"url":poster}}]));
+        assert!(ordinary.iter().all(|file| file.animation_videos.is_empty()));
+        for url in ["https://static.klipy.com/item.webm?format=mp4", "https://media.tenor.com/file.mp4?format=mp4&format=gif",
+            "https://static.klipy.com/file.mp4?animated=false", "https://untrusted.example/item.mp4",
+            "http://media.tenor.com/file.mp4", "https://images-ext-1.discordapp.net/private/movie.mp4"] {
+            assert!(!gif_video_rendition(url), "{url}");
+        }
     }
     #[test]
     fn gifv_uses_real_gif_over_video_and_webp_thumbnail() {

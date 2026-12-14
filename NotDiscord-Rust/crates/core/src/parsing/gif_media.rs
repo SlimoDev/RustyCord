@@ -12,6 +12,18 @@ pub fn explicit_video(value: &str) -> bool {
     })
 }
 
+/// Only for a GIF embed's separate video field. A different requested format,
+/// a still transformation or a filename supplied in a query is not an MP4.
+pub fn gif_video_rendition(value: &str) -> bool {
+    trusted_media(value) && url::Url::parse(value).is_ok_and(|url| {
+        url.path().rsplit_once('.').is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("mp4"))
+            && url.query_pairs().all(|(key, value)| {
+                (!key.eq_ignore_ascii_case("format") || value.eq_ignore_ascii_case("mp4"))
+                    && (!key.eq_ignore_ascii_case("animated") || value.eq_ignore_ascii_case("true"))
+            })
+    })
+}
+
 pub fn direct_animation(value: &str) -> bool {
     direct_gif(value)
         || animation_rendition(value)
@@ -59,25 +71,34 @@ fn animation_url(value: &Value) -> Option<String> {
 /// Reads only explicitly named animation fields. `preview`, `gifpreview`,
 /// `*_still` and video renditions are deliberately not fallback animations.
 pub fn provider_animation_source(value: &Value) -> Option<String> {
+    provider_animation_sources(value).into_iter().next()
+}
+
+/// Keep a short list of distinct downloads, in provider preference order.
+/// A proxy can be usable even when the corresponding original returns 403.
+pub fn provider_animation_sources(value: &Value) -> Vec<String> {
+    let mut choices = Vec::new();
     let mut oversized = None;
     let mut candidate = |media: &Value| {
-        let source = animation_url(media).or_else(|| animation_url(media.get("webp")?))?;
+        if media.is_null() || choices.len() >= 4 {
+            return;
+        }
         // Tenor provides [width, height], while KLIPY/GIPHY publish named dimensions.
         let too_large = media["dims"].as_array().into_iter().flatten().take(2)
             .chain([&media["width"], &media["height"]])
             .filter_map(|size| size.as_u64().or_else(|| size.as_str()?.parse().ok()))
             .any(|size| size > 1024);
-        if too_large {
-            oversized.get_or_insert(source);
-            None
-        } else {
-            Some(source)
+        for source in [media, &media["proxy_url"], &media["webp"]].into_iter().filter_map(animation_url) {
+            if too_large {
+                oversized.get_or_insert(source);
+            } else if !choices.contains(&source) {
+                choices.push(source);
+                if choices.len() == 4 { break; }
+            }
         }
     };
     for field in ["gif_src", "gifSrc"] {
-        if let Some(source) = candidate(&value[field]) {
-            return Some(source);
-        }
+        candidate(&value[field]);
     }
     let legacy = value["media"].as_array().into_iter().flatten().take(8);
     for formats in std::iter::once(&value["media_formats"]).chain(legacy) {
@@ -86,29 +107,23 @@ pub fn provider_animation_source(value: &Value) -> Option<String> {
             "gif_transparent", "tinygif_transparent", "nanogif_transparent",
             "webp", "webp_transparent", "tinywebp_transparent", "nanowebp_transparent",
         ] {
-            if let Some(source) = candidate(&formats[field]) {
-                return Some(source);
-            }
+            candidate(&formats[field]);
         }
     }
     // GIPHY includes stills and videos alongside the animated image variants.
     for size in ["fixed_width", "fixed_height", "downsized", "original", "fixed_width_small"] {
-        let image = &value["images"][size];
-        if let Some(source) = candidate(image) {
-            return Some(source);
-        }
+        candidate(&value["images"][size]);
     }
     for size in ["hd", "md", "sm", "xs"] {
         for format in ["gif", "webp"] {
-            if let Some(source) = candidate(&value["file"][size][format]) {
-                return Some(source);
-            }
+            candidate(&value["file"][size][format]);
         }
     }
     for field in ["contentUrl", "src"] {
-        if let Some(source) = candidate(&value[field]) {
-            return Some(source);
-        }
+        candidate(&value[field]);
     }
-    oversized
+    if choices.is_empty() {
+        choices.extend(oversized);
+    }
+    choices
 }

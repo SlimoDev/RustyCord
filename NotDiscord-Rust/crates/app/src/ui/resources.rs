@@ -15,13 +15,15 @@ pub(super) fn cdn_ready() -> bool { admission::cdn_ready() }
 pub(super) fn cdn_rate_limited(headers: &reqwest::header::HeaderMap) { admission::rate_limited(headers); }
 #[path = "resources/gif_source.rs"]
 mod gif_source;
+#[path = "resources/gif_video.rs"]
+mod gif_video;
 #[path = "resources/gif_body.rs"]
 mod gif_body;
 #[path = "resources/webp_animation.rs"]
 mod webp_animation;
 #[path = "resources/animation_clock.rs"]
 mod animation_clock;
-pub use gif_source::{remember_source,resolved_url};
+pub use gif_source::{known_animation, remember_source, remember_variants, resolved_url};
 #[cfg(test)]
 use gif_source::media_from_html;
 #[path = "resources/deleted_preview.rs"]
@@ -504,11 +506,6 @@ fn download_bytes_cancellable(url: &str, limit: u64, cancelled: impl Fn() -> boo
     let length = response.content_length();
     response_bytes_cancellable(response, length, limit, cancelled)
 }
-fn download_animation(url: &str, limit: u64, cancelled: impl Fn() -> bool) -> Result<gif_body::AnimationBody, String> {
-    let response = animation_response(url, &cancelled)?;
-    let length = response.content_length();
-    gif_body::AnimationBody::read(response, length, limit, Some(&std::env::temp_dir()), cancelled)
-}
 /// Clipboard receives the original pixels; display thumbnails use a separate, smaller decode.
 pub fn decode_original(value: &str, limit: u64) -> PictureResult {
     let (spool, _) = download_spool(value, limit.clamp(1, MAX_ENCODED), || false)?;
@@ -912,12 +909,7 @@ impl Pictures {
                 }
                 let cancelled = || epoch.load(Ordering::Acquire) != generation;
                 let frames = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    let body = download_animation(&url, animation_limit.load(Ordering::Acquire), cancelled)?;
-                    let animation = body.decode(surface, cancelled)?;
-                    if animation.frames.len() == 1 {
-                        return Err("El origen devolvió un solo fotograma. Puedes ver la imagen fija o abrir el original.".into());
-                    }
-                    Ok(animation)
+                    gif_source::play(&url, surface, animation_limit.load(Ordering::Acquire), cancelled)
                 })).unwrap_or_else(|_|Err("No se pudo decodificar este GIF. Puedes reintentar o abrir el original.".into()));
                 if epoch.load(Ordering::Acquire) != generation { continue; }
                 if done.send((generation, url, frames)).is_err() {
@@ -1542,6 +1534,7 @@ impl Pictures {
     /// textures. Ordinary navigation still uses stop() to preserve its LRU.
     pub fn clear_account(&mut self) {
         self.stop();
+        gif_source::clear_session();
         self.custom_animations.clear_account();
         self.textures = HashMap::new();
         self.deleted_previews = deleted_preview::Cache::default();

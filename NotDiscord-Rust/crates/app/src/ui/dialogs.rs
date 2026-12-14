@@ -1,5 +1,5 @@
 use super::*;
-use crate::pickers::{CatalogRequest, GifCategory, GifItem, GifPage};
+use crate::pickers::{CatalogRequest, GifCategory, GifItem, GifPage, GifVariants};
 use eframe::egui::{self, Vec2};
 
 #[derive(Clone, Default)]
@@ -41,6 +41,9 @@ pub(super) struct GifPickerView {
     channel: String,
     limit: usize,
     items: Vec<PickerValue>,
+    // Only the current accepted page owns these URLs. Re-register on demand
+    // so an eviction of the shared session cache does not break a later play.
+    variants: HashMap<String, GifVariants>,
     categories: Vec<GifCategory>,
     error: Option<String>,
     pending: bool,
@@ -67,6 +70,7 @@ impl GifPickerView {
         self.request_id.clear();
         self.limit = 20;
         self.items.clear();
+        self.variants.clear();
         self.categories.clear();
         self.error = None;
         self.pending = false;
@@ -74,6 +78,17 @@ impl GifPickerView {
         self.local_dirty = true;
         self.reset_scroll = true;
         true
+    }
+
+    fn remember_item(&self, item: &PickerValue) {
+        let variants = self.variants.get(&item.value);
+        resources::remember_variants(
+            &item.value,
+            &item.animation_url,
+            variants.map_or(&[], |set| set.alternatives.as_slice()),
+            variants.map_or(&[], |set| set.videos.as_slice()),
+            &item.image_url,
+        );
     }
 
     fn accepts(&self, request: &CatalogRequest) -> bool {
@@ -651,6 +666,38 @@ mod tests {
         assert!(!picker.gif_view.pending);
         assert_eq!(commands.try_recv().unwrap().kind, "gif-catalog-cancel");
         assert!(commands.try_recv().is_err(), "Recientes uses local history only");
+    }
+    #[test]
+    fn only_current_catalog_owns_variants_and_plays_by_page() {
+        let (mut app, _, mut commands) = super::super::tests::harness();
+        let state = super::super::tests::signed_in("synthetic-gif-owner");
+        app.picker_account = PaintScope::of(&state).owner;
+        app.state.notification_generation = state.notification_generation;
+        app.open_picker(true, &state);
+        assert_eq!(commands.try_recv().unwrap().kind, "picker-history");
+        let stamp: CatalogRequest = serde_json::from_str(&commands.try_recv().unwrap().extra).unwrap();
+        let page = format!("https://tenor.com/view/fixture-{}", uuid::Uuid::new_v4());
+        let media = "https://media.tenor.com/fixture.gif";
+        let fallback = "https://media.tenor.com/tiny.gif";
+        let catalog = crate::pickers::parse(&serde_json::json!([{
+            "url":page,"media_formats":{"gif":{"url":media},"tinygif":{"url":fallback}}
+        }]), "trending", 20).unwrap();
+        let mut response = serde_json::json!({"stamp":stamp,"page":catalog});
+        response["stamp"]["owner"] = "different-owner".into();
+        app.receive_gif_catalog(&response);
+        assert!(app.picker.as_ref().unwrap().gif_view.variants.is_empty());
+        assert!(resources::known_animation(&page).is_none());
+        response["stamp"]["owner"] = stamp.owner.into();
+        app.receive_gif_catalog(&response);
+        let view = &mut app.picker.as_mut().unwrap().gif_view;
+        let item = &view.items[0];
+        assert_eq!(gif_picker_animation(item), Some(page.as_str()));
+        assert_eq!(view.variants[&page].alternatives, [fallback]);
+        assert!(!serde_json::to_string(item).unwrap().contains(fallback));
+        view.remember_item(item);
+        assert_eq!(resources::known_animation(&page).as_deref(), Some(media));
+        view.navigate(GifMode::Recent, String::new());
+        assert!(view.variants.is_empty());
     }
     #[test]
     fn gif_gallery_fixture_paints_without_network_or_catalog_commands() {
@@ -2234,9 +2281,15 @@ impl NotDiscordUi {
             return;
         }
         let mut seen = HashSet::new();
-        view.items = page.items.into_iter().filter_map(|item| {
+        view.variants.clear();
+        view.items = page.items.into_iter().filter_map(|mut item| {
+            let variants = std::mem::take(&mut item.variants);
             let value = gif_item_value(item);
-            seen.insert(value.descriptor().logical_id).then_some(value)
+            if !seen.insert(value.descriptor().logical_id) { return None; }
+            if !variants.is_empty() {
+                view.variants.insert(value.value.clone(), variants);
+            }
+            Some(value)
         }).collect();
         view.categories = page.categories;
         view.has_more = page.has_more;
@@ -2315,7 +2368,16 @@ impl NotDiscordUi {
         let mut values = match view.mode {
             GifMode::Recent => self.picker_history.gif_recent.clone(),
             GifMode::Favorites => {
-                let mut values: Vec<_> = self.remote_gif_favorites.iter().map(gif_picker_value).collect();
+                view.variants.clear();
+                let mut values: Vec<_> = self.remote_gif_favorites.iter().map(|item| {
+                    let value = gif_picker_value(item);
+                    if let Some(variants) = item.get("Variants")
+                        .and_then(|raw| serde_json::from_value::<GifVariants>(raw.clone()).ok())
+                    {
+                        view.variants.insert(value.value.clone(), variants);
+                    }
+                    value
+                }).collect();
                 for value in &self.picker_history.gif_favorites {
                     let descriptor = value.descriptor();
                     if !self.picker_history.gif_remote_removals.iter()
@@ -2694,8 +2756,8 @@ impl NotDiscordUi {
                                                             .filter(|playing| playing.value == item.value && self.viewer.is_none())
                                                             .map(|playing| playing.source.as_str());
                                                         let playable = gif_picker_animation(item);
-                                                        let hover_source = hover_preview.then_some(playable).flatten();
-                                                        let (selected, failed) = self.draw_gif_thumbnail(ui, source, playback_source, hover_source, title, size, "Vista previa no disponible");
+                                                        let hover_item = playable.filter(|_| hover_preview).map(|url| (&*view, item, url));
+                                                        let (selected, failed) = self.draw_gif_thumbnail(ui, source, playback_source, hover_item, title, size, "Vista previa no disponible");
                                                         ui.horizontal(|ui| {
                                                             if let Some(playable) = playable {
                                                                 let occupied = self.pictures.animation_occupied();
@@ -2718,6 +2780,7 @@ impl NotDiscordUi {
                                                                     .on_hover_text(label).on_disabled_hover_text(disabled_reason);
                                                                 response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, label));
                                                                 if response.clicked() {
+                                                                    view.remember_item(item);
                                                                     playback_action = Some(GifPickerPlayback {
                                                                         value: item.value.clone(),
                                                                         source: playable.into(),
@@ -2754,7 +2817,7 @@ impl NotDiscordUi {
                 });
         }
         if open && let Some(value) = choice {
-            resources::remember_source(&value.value, &value.animation_url);
+            view.remember_item(&value);
             self.pick(value, true, state, None);
             open = false;
         }
@@ -2776,7 +2839,7 @@ impl NotDiscordUi {
         ui: &mut egui::Ui,
         source: Option<&str>,
         playback: Option<&str>,
-        hover_source: Option<&str>,
+        hover_item: Option<(&GifPickerView, &PickerValue, &str)>,
         title: &str,
         size: Vec2,
         unavailable: &str,
@@ -2788,8 +2851,14 @@ impl NotDiscordUi {
         }
         let painter = ui.painter_at(rect);
         painter.rect_filled(rect, 8, if response.hovered() { self.theme.hover } else { self.theme.surface });
-        let hover = hover_source.filter(|_| response.hovered()
-            && ui.input(|input| input.focused) && !self.pictures.animation_occupied());
+        let hover = hover_item.filter(|_| response.hovered()
+            && ui.input(|input| input.focused) && !self.pictures.animation_occupied())
+            .map(|(view, item, url)| {
+                if !self.pictures.animation_active(url, resources::GifSurface::PickerHover) {
+                    view.remember_item(item);
+                }
+                url
+            });
         if let Some(url) = hover {
             self.pictures.play_gif(url, resources::GifSurface::PickerHover);
         }
@@ -3496,13 +3565,13 @@ fn gif_thumbnail_source(value: &PickerValue) -> Option<&str> {
 
 fn gif_picker_animation(value: &PickerValue) -> Option<&str> {
     use notdiscord_core::parsing::{animation_rendition, direct_animation, opaque_discord_attachment};
-    if crate::pickers::safe_link(&value.animation_url) && animation_rendition(&value.animation_url) {
-        Some(&value.animation_url)
-    } else if crate::pickers::is_page(&value.value)
+    if crate::pickers::is_page(&value.value)
         || (crate::pickers::safe_link(&value.value)
             && (direct_animation(&value.value) || opaque_discord_attachment(&value.value)))
     {
         Some(&value.value)
+    } else if crate::pickers::safe_link(&value.animation_url) && animation_rendition(&value.animation_url) {
+        Some(&value.animation_url)
     } else {
         None
     }

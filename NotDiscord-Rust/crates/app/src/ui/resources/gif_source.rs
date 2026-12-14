@@ -1,7 +1,11 @@
 //! Resolves provider pages without confusing their poster with their animation.
 //! The shared HTTP client never contains a Discord token or browser cookies.
 use super::*;
-use notdiscord_core::parsing::{animation_rendition, provider_animation_source};
+use notdiscord_core::parsing::{animation_rendition, gif_page, gif_video_rendition,
+    opaque_discord_attachment, provider_animation_sources};
+#[path = "gif_playback.rs"]
+mod playback;
+pub(super) use playback::play;
 
 const PAGE_BYTES: u64 = 2 * 1024 * 1024;
 #[derive(Default, Clone)]
@@ -9,6 +13,7 @@ struct Sources {
     poster: Option<String>,
     animation: Option<String>,
     video_only: bool,
+    extra: Vec<String>,
 }
 #[derive(Default)]
 struct Entry {
@@ -16,6 +21,10 @@ struct Entry {
     checked: Option<Instant>,
     error: Option<String>,
     failed_rendition: Option<String>,
+    // Keep the advertised URLs even after a failure. A page can be blocked
+    // independently of its CDN. The preferred rendition must have decoded.
+    advertised: Vec<String>,
+    preferred: Option<String>,
     pending: bool,
 }
 #[derive(Default)]
@@ -40,8 +49,39 @@ impl Sources {
         }
     }
 }
+pub(super) fn clear_session() {
+    cache().entries.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    cache().changed.notify_all();
+}
+pub fn known_animation(url: &str) -> Option<String> {
+    let entries = cache().entries.lock().unwrap_or_else(|e| e.into_inner());
+    let entry = entries.get(url)?;
+    entry.preferred.as_ref().filter(|s| animation_rendition(s))
+        .or(entry.sources.animation.as_ref()).cloned()
+}
 pub fn remember_source(page: &str, media: &str) -> bool {
-    if !notdiscord_core::parsing::gif_page(page) || !allowed(media) || !animation_rendition(media) {
+    remember_variants(page, media, &[], &[], "")
+}
+pub fn remember_variants(page: &str, media: &str, alternatives: &[String], videos: &[String], poster: &str) -> bool {
+    if !gif_page(page) && !(allowed(page) && (animation_rendition(page) || opaque_discord_attachment(page))) {
+        return false;
+    }
+    let mut advertised = Vec::<String>::new();
+    let mut add = |url: &str, video: bool| {
+        if !url.is_empty() && allowed(url)
+            && (if video { gif_video_rendition(url) } else { animation_rendition(url) })
+            && !advertised.iter().any(|old| old == url) {
+            advertised.push(url.to_owned());
+        }
+    };
+    add(media, false);
+    for rendition in alternatives.iter().take(3) { add(rendition, false); }
+    for video in videos.iter().take(2) { add(video, true); }
+    // A thumbnail with an animated file format is only a candidate. A
+    // single-frame response can never become a successful playback.
+    let declared = animation_rendition(media).then_some(media);
+    add(poster, false);
+    if advertised.is_empty() || (advertised.len() == 1 && advertised[0] == page) {
         return false;
     }
     let mut entries = cache()
@@ -61,10 +101,24 @@ pub fn remember_source(page: &str, media: &str) -> bool {
         }
     }
     let entry = entries.entry(page.into()).or_default();
-    if entry.sources.animation.as_deref() == Some(media) || entry.failed_rendition.as_deref() == Some(media) {
+    if advertised.iter().all(|url| entry.advertised.contains(url))
+        && declared.is_none_or(|url| entry.sources.animation.as_deref() == Some(url)
+            || entry.failed_rendition.as_deref() == Some(url)) {
         return false;
     }
-    entry.sources.animation = Some(media.into());
+    // A later view may only have a poster. Keep the alternatives previously
+    // supplied for the same item, within the original per-item bound.
+    for old in &entry.advertised {
+        if advertised.len() == 7 { break; }
+        if !advertised.contains(old) { advertised.push(old.clone()); }
+    }
+    if let Some(primary) = declared.filter(|url| entry.failed_rendition.as_deref() != Some(*url)) {
+        entry.sources.animation = Some(primary.into());
+    }
+    if entry.preferred.as_ref().is_some_and(|url| !advertised.contains(url)) {
+        entry.preferred = None;
+    }
+    entry.advertised = advertised;
     entry.checked = Some(Instant::now());
     entry.error = None;
     cache().changed.notify_all();
@@ -172,14 +226,13 @@ pub(super) fn resolve(
         .entries
         .lock()
         .unwrap_or_else(|error| error.into_inner());
-    let entry = entries.entry(value.into()).or_default();
-    entry.pending = false;
     if cancelled() {
-        entry.checked = None;
-        entry.error = None;
+        if let Some(entry) = entries.get_mut(value) { entry.pending = false; }
         cache.changed.notify_all();
         return Err("Carga de animación cancelada.".into());
     }
+    let entry = entries.entry(value.into()).or_default();
+    entry.pending = false;
     entry.checked = Some(Instant::now());
     match result {
         Ok(sources) => {
@@ -190,9 +243,10 @@ pub(super) fn resolve(
                 entry.sources.poster = sources.poster;
             }
             entry.sources.video_only = sources.video_only;
+            entry.sources.extra = sources.extra;
             entry.error=entry.sources.animation.is_none().then(||if entry.sources.video_only{
-                "El proveedor sólo publicó una variante MP4/WebM; no entregó una animación GIF/WebP compatible. La vista previa sigue disponible. Puedes reintentar o abrir el original.".into()
-            }else{"La página no publicó un enlace de animación GIF/WebP. Se conserva su vista previa; puedes reintentar o abrir el original.".into()});
+                "El proveedor solo publicó vídeo. No hay una versión GIF o WebP disponible.".into()
+            }else{"La página no publicó una animación compatible. Puedes abrir el original.".into()});
         }
         Err(error) => entry.error = Some(error),
     }
@@ -223,7 +277,7 @@ pub(super) fn provider_error(status: reqwest::StatusCode) -> Option<String> {
     (!status.is_success()).then(|| {
         let code = status.as_u16();
         match code {
-            401|403=>format!("El proveedor devolvió HTTP {code} y no permite resolver o descargar la animación. Puedes reintentar o abrir el original; la vista previa no demuestra que la animación esté disponible."),
+            401|403=>format!("El proveedor rechazó la carga (HTTP {code}). Reintenta o abre el original."),
             404|410=>format!("El proveedor devolvió HTTP {code}: el enlace multimedia puede haber caducado. Puedes reintentar o abrir el original."),
             429=>"El proveedor limitó las consultas multimedia (HTTP 429). Espera antes de reintentar.".into(),
             _=>format!("El proveedor multimedia devolvió HTTP {code}. Puedes reintentar."),
@@ -328,6 +382,9 @@ fn from_html(html: &str, page: &str) -> Sources {
                     sources.animation.get_or_insert(content);
                 } else if notdiscord_core::parsing::explicit_video(&content) {
                     sources.video_only = true;
+                    if gif_video_rendition(&content) && sources.extra.len() < 2 && !sources.extra.contains(&content) {
+                        sources.extra.push(content);
+                    }
                 }
             }
             _ => {}
@@ -386,11 +443,20 @@ fn find_page_media(
                     .any(|url| notdiscord_core::parsing::same_media_resource(url, page));
             let content = object.get("contentUrl").and_then(|v| v.as_str());
             if matches || main_entity {
-                if let Some(source) = provider_animation_source(value) {
-                    sources.animation.get_or_insert(source);
+                for source in provider_animation_sources(value) {
+                    if sources.animation.is_none() {
+                        sources.animation = Some(source);
+                    } else if sources.extra.len() < 5 && sources.animation.as_ref() != Some(&source)
+                        && !sources.extra.contains(&source) {
+                        sources.extra.push(source);
+                    }
                 }
                 if content.is_some_and(|url| allowed(url) && notdiscord_core::parsing::explicit_video(url)) {
                     sources.video_only = true;
+                    if let Some(url) = content.filter(|url| gif_video_rendition(url) && sources.extra.len() < 5
+                        && !sources.extra.iter().any(|s| s == url)) {
+                        sources.extra.push(url.into());
+                    }
                 }
             }
             for (key, child) in object {

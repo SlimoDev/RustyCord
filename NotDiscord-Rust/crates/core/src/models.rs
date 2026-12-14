@@ -319,6 +319,12 @@ pub struct ChatAttachment {
     /// Actual animation rendition supplied by the message/provider, independent
     /// of its still thumbnail. A filename extension alone is not this metadata.
     pub animation_url: Option<String>,
+    /// Other advertised GIF/WebP downloads for this item, excluding posters.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub animation_alternatives: Vec<String>,
+    /// GIF embeds may publish MP4 renditions. Never feed these to a GIF decoder.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub animation_videos: Vec<String>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize, Default, PartialEq)]
 #[serde(default, rename_all = "PascalCase")]

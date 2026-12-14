@@ -866,8 +866,12 @@ impl NotDiscordUi {
                                             .is_some_and(|t| t.starts_with("image/"))
                                             || a.width > 0 && a.height > 0;
                                         if image {
-                                            if let Some(source) = a.animation_url.as_deref() {
-                                                if resources::remember_source(&a.url, source) {
+                                            if a.animated {
+                                                if resources::remember_variants(
+                                                    &a.url, a.animation_url.as_deref().unwrap_or_default(),
+                                                    &a.animation_alternatives, &a.animation_videos,
+                                                    a.preview_url.as_deref().unwrap_or_default(),
+                                                ) {
                                                     self.pictures.retry(&a.url, 384);
                                                     self.pictures.retry(&a.url, 1600);
                                                 }

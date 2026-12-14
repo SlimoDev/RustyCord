@@ -178,9 +178,10 @@ impl NotDiscordUi {
             let url = prefer_media_url(&attachment.url, &component.url);
             let poster = attachment.preview_url.as_deref()
                 .map_or(url, |poster| prefer_media_url(poster, &component.url));
-            if let Some(source) = attachment.animation_url.as_deref() {
-                resources::remember_source(url, prefer_media_url(source, &component.url));
-            }
+            let primary = attachment.animation_url.as_deref()
+                .map(|source| prefer_media_url(source, &component.url)).unwrap_or_default();
+            resources::remember_variants(url, primary, &attachment.animation_alternatives,
+                &attachment.animation_videos, poster);
             self.media_card(ui, url, poster,
                 true, "GIF", Some((attachment.width.max(0) as u32, attachment.height.max(0) as u32)));
             return;

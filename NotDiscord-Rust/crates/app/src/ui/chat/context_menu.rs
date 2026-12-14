@@ -10,7 +10,38 @@ pub(super) enum Target {
 }
 
 pub(super) fn gif_value(url: &str, poster: &str, name: &str) -> PickerValue {
-    PickerValue { value: url.into(), name: short(name, 150), image_url: poster.into(), ..Default::default() }
+    // A chat favorite may be replayed after restarting. Keep the public
+    // rendition without resolving a provider page on the UI thread.
+    let animation_url = if crate::pickers::is_page(url) {
+        resources::known_animation(url).filter(|source| public_animation(source)).unwrap_or_default()
+    } else {
+        String::new()
+    };
+    PickerValue { value: url.into(), name: short(name, 150), image_url: poster.into(), animation_url, ..Default::default() }
+}
+
+fn public_animation(source: &str) -> bool {
+    notdiscord_core::parsing::animation_rendition(source)
+        && url::Url::parse(source).is_ok_and(|parsed| {
+            parsed.query().is_none() && parsed.fragment().is_none()
+                && parsed.host_str().is_some_and(notdiscord_core::parsing::is_media_host)
+        })
+}
+
+#[cfg(test)]
+#[test]
+fn favorite_retains_public_animation_but_not_temporary_download_links() {
+    let page = format!("https://tenor.com/view/test-{}", uuid::Uuid::new_v4());
+    let poster = "https://media.tenor.com/poster.png";
+    let animation = "https://media.tenor.com/animation.gif";
+    resources::remember_variants(&page, animation, &[], &[], poster);
+    let value = gif_value(&page, poster, "GIF");
+    assert_eq!(value.value, page);
+    assert_eq!(value.image_url, poster);
+    assert_eq!(value.animation_url, animation);
+    assert!(!public_animation("https://media.tenor.com/animation.gif?signature=temporary"));
+    assert!(!public_animation("https://cdn.discordapp.com/attachments/1/2/a.gif?ex=1&hm=x"));
+    assert!(!public_animation("https://media.tenor.com/video.mp4"));
 }
 
 #[derive(Clone)]

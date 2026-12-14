@@ -58,6 +58,28 @@ pub struct GifItem {
     pub width: i32,
     pub height: i32,
     pub animation_url: String,
+    // Catalog metadata only. Never serialize these alternatives to picker history.
+    #[serde(default, skip_serializing_if = "GifVariants::is_empty")]
+    pub variants: GifVariants,
+}
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct GifVariants {
+    pub alternatives: Vec<String>,
+    pub videos: Vec<String>,
+}
+impl GifVariants {
+    pub fn is_empty(&self) -> bool {
+        self.alternatives.is_empty() && self.videos.is_empty()
+    }
+
+    fn from_sources(link: &str, alternatives: Vec<String>, src: String) -> Self {
+        let videos = if is_page(link) && notdiscord_core::parsing::gif_video_rendition(&src) {
+            vec![src]
+        } else {
+            Vec::new()
+        };
+        Self { alternatives, videos }
+    }
 }
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]
 #[serde(rename_all = "PascalCase")]
@@ -204,7 +226,8 @@ pub fn parse(value: &Value, mode: &str, limit: usize) -> Result<GifPage, String>
         .iter()
         .take(100)
         .filter_map(|v| {
-            let animation = notdiscord_core::parsing::provider_animation_source(v).unwrap_or_default();
+            let mut sources = notdiscord_core::parsing::provider_animation_sources(v).into_iter();
+            let animation = sources.next().unwrap_or_default();
             let src = ["gif_src", "gifSrc", "src"].into_iter()
                 .map(|key| rendition(&v[key]))
                 .find(|s| !s.is_empty())
@@ -222,6 +245,7 @@ pub fn parse(value: &Value, mode: &str, limit: usize) -> Result<GifPage, String>
                 .find(|title| !title.trim().is_empty()).unwrap_or_else(|| "GIF".into());
             Some(GifItem {
                 id: text(v, "id"),
+                variants: GifVariants::from_sources(&link, sources.collect(), rendition(&v["src"])),
                 url: link,
                 title,
                 thumbnail_url,
@@ -295,6 +319,7 @@ pub fn favorites(encoded: &str) -> Result<Vec<GifItem>, String> {
                     order,
                     GifItem {
                         id: link.clone(),
+                        variants: GifVariants::from_sources(&link, Vec::new(), src.clone()),
                         url: link,
                         thumbnail_url: thumbnail,
                         title: "Guardado en Discord".into(),
@@ -567,6 +592,31 @@ mod tests {
         assert_eq!(page.items[0].url, "https://tenor.com/view/a");
         assert!(page.items[0].thumbnail_url.is_empty());
         assert!(page.items[0].animation_url.is_empty());
+    }
+    #[test]
+    fn catalog_retains_declared_variants_separately_from_previews_and_video() {
+        let original = "https://media.tenor.com/demo.gif";
+        let proxy = "https://images-ext-1.discordapp.net/external/test/https/media.tenor.com/demo.gif";
+        let video = "https://media.tenor.com/demo.mp4";
+        let poster = "https://media.tenor.com/poster.gif";
+        let data = serde_json::json!([{
+            "url":"https://tenor.com/view/demo-123", "src":video, "preview":poster,
+            "media_formats":{
+                "gif":{"url":original,"proxy_url":proxy},
+                "gifpreview":{"url":poster},
+                "tinygif":{"url":"https://example.invalid/unrelated.gif"}
+            }
+        },{
+            "url":original,"src":video
+        }]);
+        let page = parse(&data, "search", 20).unwrap();
+        let restored: GifPage = serde_json::from_value(serde_json::to_value(page).unwrap()).unwrap();
+        let item = &restored.items[0];
+        assert_eq!(item.thumbnail_url, poster);
+        assert_eq!(item.animation_url, original);
+        assert_eq!(item.variants.alternatives, [proxy]);
+        assert_eq!(item.variants.videos, [video]);
+        assert!(restored.items[1].variants.videos.is_empty());
     }
     #[test]
     fn shared_gif_provider_metadata_works_in_picker_and_chat() {
