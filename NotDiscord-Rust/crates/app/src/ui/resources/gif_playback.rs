@@ -145,7 +145,7 @@ pub(in crate::ui::resources) fn play(
             }
             let video = gif_video_rendition(url);
             let max = if video {
-                remaining.min(25 * 1024 * 1024)
+                remaining.min(gif_video::MAX_BYTES as u64)
             } else {
                 remaining
             };
