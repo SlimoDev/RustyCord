@@ -11,6 +11,8 @@ use tokio::time::Instant;
 
 const WAIT_LIMIT: Duration = Duration::from_secs(90);
 const ATTEMPT_LIMIT: Duration = Duration::from_secs(45);
+// Keep the 30s cooldown and give manual actions priority over the new preflight.
+const REJOIN_DELAY: Duration = Duration::from_secs(35);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Mode {
@@ -107,6 +109,52 @@ mod tests {
         assert_eq!(done.action.kind, kind);
         assert!(c.accepts(&done));
         c.complete(done.action, done.result.unwrap()).await.unwrap();
+    }
+    #[tokio::test(start_paused = true)]
+    async fn gateway_resume_keeps_an_independent_healthy_uplink() {
+        let (mut c, calls, mut wire, owner) = fixture();
+        c.state.screen_sharing = true;
+        c.state.connection_phase = ConnectionPhase::Recovering;
+        pump(&mut c).await;
+        c.state.connection_phase = ConnectionPhase::Synchronized;
+        pump(&mut c).await;
+        assert!(c.state.voice_connected && c.state.screen_sharing);
+        assert!(calls.lock().unwrap().is_empty() && wire.try_recv().is_err());
+        owner.abort();
+    }
+    #[tokio::test(start_paused = true)]
+    async fn failed_socket_resume_rechecks_membership_once_after_cooldown() {
+        for reason in ["session-invalid", "network", "cancel", "terminal"] {
+            let (c, _, _replies) = Controller::test_fixture_with_replies();
+            let (mut c, _, mut wire, owner) = initialize_fixture(c);
+            c.api = Some(Api::new("synthetic-rejoin-credential".into()).unwrap());
+            c.state.direct_messages.push(NavItem { id:"2".into(), kind:"group".into(), ..Default::default() });
+            c.media_event(interrupted()).await.unwrap();
+            pump(&mut c).await;
+            let mut failure = failed_resume();
+            if reason == "network" {
+                failure["closeCode"] = Value::Null;
+                failure["recoveryClass"] = json!("resume-candidate");
+                failure["reason"]["code"] = json!("VOICE_SOCKET_NETWORK");
+            } else if reason == "terminal" {
+                failure["closeCode"] = json!(4004);
+                failure["recoveryClass"] = json!("terminal");
+            }
+            c.media_event(failure).await.unwrap();
+            pump(&mut c).await;
+            assert!(wire.try_recv().is_err());
+            if reason == "cancel" {
+                c.gateway_voice_owner_ended();
+            }
+            tokio::time::advance(Duration::from_secs(35)).await;
+            pump(&mut c).await;
+            if matches!(reason, "session-invalid" | "network") {
+                assert!(wire_frame(&mut wire).await["d"]["channel_id"].is_null());
+                assert!(c.voice_lifecycle.switching.is_some());
+            }
+            assert!(wire.try_recv().is_err());
+            owner.abort();
+        }
     }
     #[tokio::test(start_paused = true)]
     async fn plan_dic02_same_call_rejoins_once_after_real_close_and_membership_confirmation() {
@@ -744,6 +792,9 @@ pub(super) struct VoiceRecovery {
     ready: Option<Value>,
     restore_camera: String,
     restore_share: Option<UiAction>,
+    // A rejected socket resume may be followed by one new preflight after
+    // teardown and cooldown. Manual cancellation drops this owner.
+    rejoin_after: Option<Instant>,
 }
 impl VoiceRecovery {
     pub(super) fn pending(&self) -> bool {
@@ -787,6 +838,7 @@ fn safe_reason(value: &Value) -> String {
     // Fixed classes only; never preserve an arbitrary native/server payload.
     match value["reason"]["code"].as_str().unwrap_or("") {
         "VOICE_ENCRYPTION_TIMEOUT" => "La negociación del audio cifrado agotó el tiempo de espera.",
+        "VOICE_TX_STALLED" => "La voz dejó de salir hacia el servidor.",
         "VOICE_HEARTBEAT_TIMEOUT" => "El servidor de voz dejó de confirmar los latidos.",
         "VOICE_SOCKET_NETWORK" => "Se interrumpió la conexión de red del servidor de voz.",
         "VOICE_WRITE_TIMEOUT" => "La señalización de voz no terminó de escribirse a tiempo.",
@@ -799,6 +851,12 @@ fn safe_reason(value: &Value) -> String {
         },
     }
     .into()
+}
+pub(in crate::controller) fn transient_transport_loss(value: &Value) -> bool {
+    value["closeCode"].is_null()
+        && value["recoveryClass"] != "terminal"
+        && matches!(value["reason"]["code"].as_str(),
+            Some("VOICE_SOCKET_NETWORK" | "VOICE_HEARTBEAT_TIMEOUT" | "VOICE_WRITE_TIMEOUT" | "VOICE_SOCKET_TIMEOUT"))
 }
 fn fresh_candidate(value: &Value) -> bool {
     // A timeout while waiting for the peer's keys has no usable cipher to
@@ -854,6 +912,7 @@ impl Controller {
             guild: self.voice_guild.clone(),
             media_session: session,
             old_share: self.voice_lifecycle.native_share,
+            rejoin_after: None,
             transport_generation,
             expected_generation: None,
             mode,
@@ -875,9 +934,7 @@ impl Controller {
             } else {
                 String::new()
             },
-            restore_share: self
-                .state
-                .screen_sharing
+            restore_share: (self.state.screen_sharing && !self.state.screen_paused)
                 .then(|| self.voice_lifecycle.selected_share.clone())
                 .flatten(),
         });
@@ -1018,7 +1075,10 @@ impl Controller {
                 .as_ref()
                 .is_some_and(|recovery| recovery.pending()));
         }
-        if special || terminal && fresh_candidate(value) {
+        let resume_lost = self.voice_lifecycle.transport_recovery.as_ref().is_some_and(|recovery|
+            recovery.phase == Phase::Resuming && (terminal || state == "interrupted")
+                && (fresh_candidate(value) || transient_transport_loss(value)));
+        if special || terminal && fresh_candidate(value) || resume_lost {
             let prior = self.voice_lifecycle.transport_recovery.as_ref();
             if prior.is_some_and(|recovery| recovery.phase == Phase::Stopped) {
                 return Ok(true);
@@ -1031,6 +1091,10 @@ impl Controller {
                 }
             }
             let recovery = self.voice_lifecycle.transport_recovery.as_mut().unwrap();
+            if resume_lost {
+                self.schedule_rejoin_after_resume();
+                return Ok(true);
+            }
             if recovery.phase == Phase::Resuming || recovery.phase == Phase::FreshWaiting {
                 if state != "resuming" {
                     self.stop_transport_recovery("El intento de recuperación de voz falló. No se emitirá otra conexión automáticamente.");
@@ -1094,6 +1158,15 @@ impl Controller {
         }
         Ok(false)
     }
+    fn schedule_rejoin_after_resume(&mut self) {
+        if self.api.is_some() && !self.voice_membership_gone() && !self.recovery.power_suspended {
+            self.voice_lifecycle.transport_recovery.as_mut().unwrap().rejoin_after =
+                Some(Instant::now() + REJOIN_DELAY);
+            self.stop_transport_recovery("No se pudo reanudar la voz. En 35 segundos se comprobará el acceso para volver a conectar una vez.");
+        } else {
+            self.stop_transport_recovery("No se pudo reanudar la sesión de voz.");
+        }
+    }
     fn stop_transport_recovery(&mut self, message: &str) {
         let Some(recovery) = self.voice_lifecycle.transport_recovery.as_mut() else {
             return;
@@ -1116,7 +1189,11 @@ impl Controller {
         self.state.voice_connecting = false;
         self.state.camera_preparing = false;
         self.state.screen_preparing = false;
-        self.state.call_status_label = "Recuperación de voz detenida".into();
+        self.state.call_status_label = if recovery.rejoin_after.is_some() {
+            "Esperando para volver a conectar la voz…"
+        } else {
+            "Recuperación de voz detenida"
+        }.into();
         let reason = parsing::limited(&recovery.reason, 256);
         self.cancel_screen_recovery();
         self.close_receiver();
@@ -1142,6 +1219,15 @@ impl Controller {
         self.voice_lifecycle.transport_recovery.as_ref()
             .is_some_and(|recovery| recovery.membership_gone)
     }
+    fn cancel_scheduled_rejoin(&mut self) {
+        if self.voice_lifecycle.transport_recovery.as_mut()
+            .and_then(|recovery| recovery.rejoin_after.take()).is_some()
+        {
+            self.state.call_status_label = "Recuperación de voz detenida".into();
+            self.report_voice_error("Se canceló la reconexión automática de voz al cambiar la sesión.");
+            self.refresh_call();
+        }
+    }
     pub(super) fn record_stopped_voice_membership(&mut self, gone: bool) -> bool {
         let Some(recovery) = self.voice_lifecycle.transport_recovery.as_mut()
             .filter(|recovery| matches!(recovery.phase, Phase::Stopping | Phase::Stopped))
@@ -1149,6 +1235,9 @@ impl Controller {
             return false;
         };
         recovery.membership_gone = gone;
+        if gone {
+            self.cancel_scheduled_rejoin();
+        }
         true
     }
     pub(super) fn voice_rejoin_state(&self) -> VoiceRejoinState {
@@ -1194,6 +1283,7 @@ impl Controller {
         self.sync_transport_gate();
     }
     pub(in crate::controller) fn gateway_voice_owner_ended(&mut self) {
+        self.cancel_scheduled_rejoin();
         if self.voice_lifecycle.transport_recovery.is_none() {
             self.begin_transport_recovery(
                 Mode::Resume,
@@ -1212,6 +1302,7 @@ impl Controller {
                 }
                 self.recovery.power_episode = episode;
                 self.recovery.power_suspended = true;
+                self.cancel_scheduled_rejoin();
                 diagnostics::record(
                     Component::Controller,
                     Code::PowerSuspended,
@@ -1328,12 +1419,11 @@ impl Controller {
             self.state.voice_rejoin = rejoin;
             self.publish();
         }
-        if self
-            .voice_lifecycle
-            .transport_recovery
-            .as_ref()
-            .is_none_or(|recovery| recovery.phase == Phase::Restored)
-            && self.state.connection_phase.suspended()
+        // The voice socket and encrypted UDP session have their own liveness
+        // signals. A short Gateway RESUME must not tear down a healthy share.
+        // Windows suspend and terminal Gateway owner loss are handled separately.
+        if matches!(self.state.connection_phase, ConnectionPhase::Cooldown | ConnectionPhase::RetryAvailable)
+            && self.voice_lifecycle.transport_recovery.as_ref().is_none_or(|r| r.phase == Phase::Restored)
             && self.state.voice_connected
             && self.begin_transport_recovery(
                 Mode::Resume,
@@ -1350,6 +1440,32 @@ impl Controller {
         let Some(recovery) = self.voice_lifecycle.transport_recovery.as_ref() else {
             return Ok(());
         };
+        if recovery.phase == Phase::Stopped && let Some(at) = recovery.rejoin_after {
+            let now = Instant::now();
+            let current = recovery.account == self.me() && recovery.generation == self.generation
+                && recovery.attempt == self.voice_attempt && recovery.channel == self.voice_channel
+                && self.media.is_none() && recovery.media_epoch.wrapping_add(1) == self.voice_lifecycle.media_epoch
+                && recovery.guild == self.voice_guild && !recovery.membership_gone
+                && self.voice_lifecycle.rejoin.as_ref().is_some_and(|target| {
+                    target.channel == recovery.channel && target.guild == recovery.guild
+                })
+                && self.state.signed_in && self.voice_permissions().0
+                && !self.recovery.power_suspended && self.voice_lifecycle.mic_prior_deaf.is_none();
+            if !current || now >= at + WAIT_LIMIT {
+                self.voice_lifecycle.transport_recovery.as_mut().unwrap().rejoin_after = None;
+                self.state.call_status_label = "Recuperación de voz detenida".into();
+                self.report_voice_error("No fue posible confirmar el acceso para volver a conectar la voz.");
+                self.refresh_call();
+            } else if now >= at && rejoin == VoiceRejoinState::Ready {
+                self.voice_lifecycle.transport_recovery.as_mut().unwrap().rejoin_after = None;
+                if let Err(reason) = self.retry_stopped_voice().await {
+                    self.state.call_status_label = "Recuperación de voz detenida".into();
+                    self.report_voice_error(&reason);
+                    self.refresh_call();
+                }
+            }
+            return Ok(());
+        }
         if !recovery.pending() {
             return Ok(());
         }
@@ -1473,7 +1589,11 @@ impl Controller {
             return Ok(());
         }
         if !recovery.power_suspended && Instant::now() >= recovery.deadline {
-            self.stop_transport_recovery("La recuperación no terminó dentro de su plazo; no se emitirá otra conexión automáticamente.");
+            if recovery.phase == Phase::Resuming {
+                self.schedule_rejoin_after_resume();
+            } else {
+                self.stop_transport_recovery("La recuperación no terminó dentro de su plazo. No se emitirá otra conexión automáticamente.");
+            }
             return Ok(());
         }
         if recovery.ready.is_some() && recovery.work.is_none() {
@@ -1517,7 +1637,9 @@ impl Controller {
             .as_ref()
             .and_then(|gateway| gateway.try_voice_recovery())
         else {
-            self.stop_transport_recovery("El episodio compartido ya consumió su intento o sigue bloqueado. No se abrió otro transporte.");
+            // Another part can still hold the lease, or the previous recovery
+            // may still be earning its stability window. Admission is checked
+            // again by the actor, under the original deadline and generation.
             return Ok(());
         };
         let recovery = self.voice_lifecycle.transport_recovery.as_mut().unwrap();
@@ -1608,7 +1730,17 @@ impl Controller {
                 .as_ref()
                 .is_some_and(|current| current.id == action.id && current.text == action.text)
         {
-            self.voice_lifecycle.pending_share = Some((action, std::time::Instant::now()));
+            // A retained Go Live key must be retired before a new inventory
+            // can authorize the original window and process again.
+            if self.stream_key.is_empty() || self.stop_share().await.is_ok() {
+                self.voice_lifecycle.verify_share_source = true;
+                self.voice_lifecycle.pending_share = Some((action, std::time::Instant::now()));
+                self.state.screen_preparing = true;
+            } else {
+                self.voice_lifecycle.selected_share = None;
+                self.state.screen_preparing = false;
+                self.status("La pantalla anterior no confirmó el cierre. Vuelve a seleccionar la fuente.");
+            }
         }
         recovery.restore_camera.clear();
         self.voice_lifecycle.transport_recovery = Some(recovery);

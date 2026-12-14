@@ -1025,7 +1025,97 @@ pub fn run(env: Env) -> napi::Result<Value> {
         if observed.iter().filter(|event|event["event"]=="transportError"&&event["code"]=="VOICE_HEARTBEAT_TIMEOUT").count()!=1
             || !observed.iter().any(|event|event["state"]=="interrupted") || !host.sessions.contains_key(&id)||!host.connections.contains_key(&id)
             ||host.sockets.contains_key(&id) {return Err(fail("Tick/reader timeout ordering changed retention or duplicated transport failure"));}
+        // Replace only the socket. Exercise the real OP7 and OP9 processing
+        // with the same native session, including the failed-handshake case.
+        let stopped = host.stopped_sockets.remove(&id).ok_or_else(|| fail("Missing suspended socket"))?;
+        host.runtime.block_on(stopped.wait());
+        let (replacement, mut outbound) = voice_socket::offline_generation(host.runtime.handle(), 1);
+        checked(host.recoveries.borrow_mut().get_mut(&id).unwrap().protocol.begin_resume(1))?;
+        host.sockets.insert(id, replacement);
+        host.socket_open(id, 1);
+        let network_failure = || voice_socket::Failure::new("read", MediaError::new("VOICE_SOCKET_NETWORK", "offline"));
+        host.socket_error(id, 0, network_failure());
+        if !host.sessions.contains_key(&id) || outbound.cancelled() {
+            return Err(fail("Stale failure ended the replacement socket"));
+        }
+        if tick_first {
+            host.socket_error(id, 1, network_failure());
+            host.socket_error(id, 1, network_failure());
+        } else {
+            host.settings = AudioSettings::default();
+            let main = host.sessions.get_mut(&id).unwrap();
+            main.credentials.self_mute = false;
+            main.ssrc = 555;
+            main.camera_subscription_sent = true;
+            host.socket_frame(id, 1, Frame {op:8, data:json!({"heartbeat_interval":5000}), bytes:vec![], seq:None});
+            let speech = || vec![json!(-8.), json!(true)];
+            checked(host.native_event(Tag::MicLevel, speech()))?;
+            if host.sessions[&id].transmit_gate { return Err(fail("Voice transmitted before OP9")); }
+            host.socket_frame(id, 1, Frame {op:9, data:Value::Null, bytes:vec![], seq:None});
+            checked(host.native_event(Tag::MicLevel, speech()))?;
+            checked(host.native_event(Tag::MicLevel, speech()))?;
+            let mut announcements = 0;
+            while let Ok(Message::Text(packet)) = outbound.try_recv() {
+                let body: Value = serde_json::from_str(&packet).map_err(|_| fail("Invalid resume message"))?;
+                if body["op"] == 5 && body["d"]["speaking"] == 1 && body["d"]["ssrc"] == 555 {
+                    announcements += 1;
+                }
+            }
+            if !host.sessions[&id].transmit_gate || announcements != 1 {
+                return Err(fail("Continued speech did not reopen the gate and announce the current SSRC exactly once"));
+            }
+            checked(host.native_event(Tag::ConnectionFailed(id), vec![]))?;
+        }
+        let failed = consume_output(&receiver)?.into_iter().filter(|event| event["event"]=="voiceState"
+            && event["state"]=="error" && event["transportGeneration"]==1
+            && event["recoveryClass"]=="fresh-candidate").count();
+        if failed != 1 || host.sessions.contains_key(&id) || !outbound.cancelled() {
+            return Err(fail("Replacement socket or native UDP failure did not retire exactly one retained session"));
+        }
         host.close_all();settle_offline_closes(&mut host)?;
+    }
+    // Drive the production callback with an active source, steady outbound
+    // counters and a healthy signalling connection. No wall-clock sleeps.
+    for (id, screen, code) in [(92, false, "VOICE_TX_STALLED"), (93, true, "SHARE_TX_STALLED")] {
+        let mut session = make_session(id, screen, "100")?;
+        session.session_description = true;
+        session.connected = true;
+        session.dave_ready = true;
+        session.local_ready = true;
+        session.credentials.self_mute = false;
+        session.operation_token = 42;
+        session.capture_active = screen;
+        session.add_user("300", 555);
+        if screen { host.share = Some(id); } else { host.voice = Some(id); }
+        let now = Instant::now();
+        session.input_activity(now, true, true, true);
+        session.transmit_gate = !screen;
+        for ago in [9, 6, 3] {
+            let at = now - Duration::from_secs(ago);
+            let id = session.outgoing.poll(at, true).ok_or_else(|| fail("Missing sender sample"))?;
+            if session.outgoing.finish(id, at, Some(88)) { return Err(fail("Premature stall")); }
+        }
+        let query = session.outgoing.poll(now, true).ok_or_else(|| fail("Missing final sample"))?;
+        let epoch = session.epoch;
+        host.sessions.insert(id, session);
+        host.connections.insert(id, make_connection(id)?);
+        host.recoveries.borrow_mut().insert(id, crate::host::applied_frames::Recovery::default());
+        let (socket, _messages) = voice_socket::offline(host.runtime.handle());
+        host.sockets.insert(id, socket);
+        for _ in receiver.try_iter() {}
+        let tag = Tag::SenderProgress { session: id, epoch, generation: 0, query, screen };
+        checked(host.native_event(tag.clone(), vec![json!(88)]))?;
+        checked(host.native_event(tag, vec![json!(88)]))?;
+        let failures = consume_output(&receiver)?.into_iter().filter(|event| {
+            event["reason"]["code"] == code && event["mediaSession"] == id &&
+                if screen { event["event"] == "shareState" && event["token"] == 42 }
+                else { event["event"] == "voiceState" && event["recoveryClass"] == "fresh-candidate" }
+        }).count();
+        if failures != 1 || host.sessions.contains_key(&id) {
+            return Err(fail("Sender stall did not retire exactly one session"));
+        }
+        host.close_all();
+        settle_offline_closes(&mut host)?;
     }
     let calls = events.borrow();
     let required_disables = calls

@@ -79,6 +79,7 @@ fn join_milestone(value: &Value) -> Option<Code> {
 
 pub(crate) fn voice_failure(code: &str) -> (Code, Option<&'static str>) {
     match code {
+        "VOICE_TX_STALLED" => (Code::VoiceSendStalled, Some("El micrófono detecta voz, pero los paquetes de audio dejaron de salir.")),
         "VOICE_CONNECT_TIMEOUT" => (Code::VoiceConnectTimeout, Some("El servidor de voz no completó la conexión a tiempo.")),
         "VOICE_ENCRYPTION_TIMEOUT" => (Code::VoiceEncryptionTimeout, Some("Se agotó el tiempo de espera del cifrado de voz.")),
         "MLS_FAILED" | "MLS_VALIDATION_FAILED" | "MLS_RESUME_INVALID" | "DAVE_REQUIRED"
@@ -126,6 +127,9 @@ pub fn media_event_scoped(value: &Value, scope: u64) {
         "voiceLedger"=>{
             if let Some(bits)=ledger_summary(value) {log::record(Component::Voice,Code::VoiceLedgerPending,Phase::Dispatch,bits);}
         },
+        "shareState" if value["state"] == "error" && value["reason"]["code"] == "SHARE_TX_STALLED" => {
+            log::record(Component::Media, Code::ScreenSendStalled, Phase::Stop, 0);
+        }
         "voiceState" if value["state"] == "error" => {
             let (code, _) = voice_failure(value["reason"]["code"].as_str().unwrap_or_default());
             log::record(Component::Voice,code,Phase::Stop,0);

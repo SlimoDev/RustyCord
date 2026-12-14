@@ -145,6 +145,8 @@ pub(super) struct VoiceLifecycle {
     share_request:Option<tokio::sync::watch::Receiver<bool>>,
     selected_camera:String,
     selected_share:Option<UiAction>,
+    share_recovery_at: Option<tokio::time::Instant>,
+    verify_share_source: bool,
     input_capture_sequence:u64,
     input_capture:Option<(u64,u64)>,
     transport_recovery:Option<voice_recovery::VoiceRecovery>,
@@ -1552,6 +1554,30 @@ impl Controller {
             self.complete_call_source_inventory(&action, unwrapped(&value));
             return Ok(());
         }
+        if action.kind == "__voice-data" && action.id == "recover-share-source" {
+            if meta["share"].as_u64() != Some(self.voice_lifecycle.share_attempt) {
+                return Ok(());
+            }
+            let Some(source) = self.voice_lifecycle.selected_share.clone() else { return Ok(()) };
+            let settings: Value = serde_json::from_str(&source.text).unwrap_or_default();
+            let available = unwrapped(&value).ok().is_some_and(|entries| {
+                entries.as_array().is_some_and(|sources| sources.iter().any(|item| {
+                    let pid = item["pid"].as_u64().unwrap_or_default();
+                    item["id"] == source.id && settings["pid"].as_u64() == Some(pid)
+                        && (pid > 0 || source.id.starts_with("screen:") || source.id.starts_with("screen-handle:"))
+                }))
+            });
+            self.state.screen_preparing = false;
+            if !available || !self.state.voice_encryption_ready || self.state.connection_phase.suspended()
+                || self.voice_lifecycle.share_closing.is_some() || !self.stream_key.is_empty()
+                || self.require_voice_video().is_err() {
+                self.voice_lifecycle.selected_share = None;
+                self.status("Vuelve a seleccionar la pantalla. No se pudo confirmar la fuente anterior.");
+                self.refresh_call();
+                return Ok(());
+            }
+            return self.start_call_capture(&source).await;
+        }
         if action.kind=="__voice-data"&&action.id=="input-diagnostic" {self.complete_input_diagnostic(&action,&value);return Ok(());}
         if action.kind=="__voice-data"&&action.id=="share-gateway-start" {
             if meta["share"].as_u64()!=Some(self.voice_lifecycle.share_attempt){return Ok(());}
@@ -2009,6 +2035,8 @@ impl Controller {
         let share_request=self.voice_lifecycle.share_request.take();
         let watch_requests=self.voice_lifecycle.watch_requests.values().map(|(_,barrier)|barrier.clone()).collect::<Vec<_>>();
         self.voice_lifecycle.selected_camera.clear();self.voice_lifecycle.selected_share=None;
+        self.voice_lifecycle.share_recovery_at = None;
+        self.voice_lifecycle.verify_share_source = false;
         if let Some((scope,capture))=self.voice_lifecycle.input_capture.take(){crate::diagnostics::end_voice_capture(scope,capture);}
         self.cancel_screen_recovery();
         self.voice_lifecycle.sources.clear();
@@ -2279,7 +2307,12 @@ impl Controller {
         for (kind,expired) in [("camera",expired_camera),("screen",expired_screen)] {
             if !expired {continue;}
             if kind=="camera" {self.voice_lifecycle.pending_camera=None;self.state.camera_preparing=false;}
-            else {self.voice_lifecycle.pending_share=None;self.state.screen_preparing=false;}
+            else {
+                self.voice_lifecycle.pending_share = None;
+                self.voice_lifecycle.selected_share = None;
+                self.voice_lifecycle.verify_share_source = false;
+                self.state.screen_preparing = false;
+            }
             self.stop_local_call_preview(Some(kind))?;
             let key=format!("{}:{}",self.voice_channel,self.me());
             self.voice_lifecycle.pending_views.retain(|view_key,view|view_key!=&key||view.kind!=kind);
@@ -3452,7 +3485,17 @@ impl Controller {
             }
             "STREAM_DELETE" => {
                 let key = s(value, "stream_key");
-                if self.acknowledge_share_close(&key){return Ok(());}
+                if self.acknowledge_share_close(&key) {
+                    if self.voice_lifecycle.verify_share_source && value["reason"] != "user_requested" {
+                        self.voice_lifecycle.verify_share_source = false;
+                        self.voice_lifecycle.pending_share = None;
+                        self.voice_lifecycle.selected_share = None;
+                        self.state.screen_preparing = false;
+                        self.report_voice_error(ShareDeleteCause::parse(&value["reason"]).message());
+                        self.refresh_call();
+                    }
+                    return Ok(());
+                }
                 let expected=value["reason"]=="user_requested"&&self.voice_lifecycle.watch_stops.get(&key).is_some_and(|stop|stop.pending>0);
                 if expected {
                     let stop=self.voice_lifecycle.watch_stops.get_mut(&key).unwrap();stop.pending-=1;
@@ -3736,9 +3779,14 @@ impl Controller {
         self.recover_screen_view(key,"La suscripción de pantalla terminó sin una retirada confirmada del emisor.").await
     }
     async fn stop_share(&mut self) -> Result<(), String> {
-        if self.voice_lifecycle.share_closing.is_some(){return Ok(());}
-        self.stop_local_call_preview(Some("screen"))?;
         self.voice_lifecycle.pending_share = None;
+        self.voice_lifecycle.verify_share_source = false;
+        self.state.screen_preparing = false;
+        if self.voice_lifecycle.share_closing.is_some() {
+            self.refresh_call();
+            return Ok(());
+        }
+        self.stop_local_call_preview(Some("screen"))?;
         let view_key=format!("{}:{}",self.voice_channel,self.me());
         self.voice_lifecycle.pending_views.retain(|key,view|key!=&view_key||view.kind!="screen");
         self.voice_lifecycle.view_intents.retain(|key,view|key!=&view_key||view.kind!="screen");
@@ -4101,10 +4149,30 @@ impl Controller {
                 // already confirmed capture/publication offer.
                 self.state.screen_preparing=transient&&!self.state.screen_sharing;
                 if matches!(state.as_str(), "error" | "stopped" | "disconnected") {
-                    self.voice_lifecycle.selected_share=None;
+                    let now = tokio::time::Instant::now();
+                    let retry = state != "stopped"
+                        && (matches!(value["reason"]["code"].as_str(), Some("SHARE_TX_STALLED" | "UDP_FAILED"))
+                            || voice_recovery::transient_transport_loss(&value)
+                            || matches!(value["recoveryClass"].as_str(), Some("fresh-candidate" | "session-invalid")))
+                        && self.state.screen_sharing && !self.state.screen_paused
+                        && self.state.voice_encryption_ready
+                        && self.voice_lifecycle.native_share.is_some()
+                        && self.voice_lifecycle.native_share == value["mediaSession"].as_u64()
+                        && self.voice_lifecycle.share_recovery_at.is_none_or(|previous| {
+                            now.saturating_duration_since(previous) >= Duration::from_secs(60)
+                        });
+                    let previous = self.voice_lifecycle.selected_share.take()
+                        .filter(|action| retry && action.id == self.stream_source);
                     let reason=parsing::limited(value["reason"]["message"].as_str().unwrap_or("La publicación de pantalla terminó."),256);
                     self.stop_share().await?;
-                    if state!="stopped"{self.status(&format!("Pantalla interrumpida: {reason}"));}
+                    if let Some(source) = previous {
+                        self.voice_lifecycle.share_recovery_at = Some(now);
+                        self.voice_lifecycle.selected_share = Some(source.clone());
+                        self.voice_lifecycle.pending_share = Some((source, Instant::now()));
+                        self.voice_lifecycle.verify_share_source = true;
+                        self.state.screen_preparing = true;
+                        self.status("Recuperando la pantalla compartida…");
+                    } else if state!="stopped"{self.status(&format!("Pantalla interrumpida: {reason}"));}
                 }
                 self.refresh_call();
             }
@@ -4263,13 +4331,25 @@ impl Controller {
                 self.status("La selección de cámara caducó. Vuelve a elegirla para activarla.");
             }
         }
-        if let Some((action, selected)) = self.voice_lifecycle.pending_share.take() {
+        if self.voice_lifecycle.share_closing.is_none()
+            && !self.state.connection_phase.suspended()
+            && let Some((action, selected)) = self.voice_lifecycle.pending_share.take() {
             self.state.screen_preparing = false;
             if selected.elapsed() <= Duration::from_secs(90) {
+                if std::mem::take(&mut self.voice_lifecycle.verify_share_source) {
+                    if self.voice_lifecycle.selected_share.as_ref().is_some_and(|source|
+                        source.id == action.id && source.text == action.text) {
+                        self.launch_media("__voice-data", "recover-share-source", "listSources", json!({}))?;
+                        self.state.screen_preparing = true;
+                    }
+                    return Ok(());
+                }
                 if let Err(error) = self.start_call_capture(&action).await {
                     self.status(&error);
                 }
             } else {
+                self.voice_lifecycle.verify_share_source = false;
+                self.voice_lifecycle.selected_share = None;
                 self.stop_local_call_preview(Some("screen"))?;
                 self.status("La selección de pantalla caducó. Vuelve a elegirla para compartir.");
             }

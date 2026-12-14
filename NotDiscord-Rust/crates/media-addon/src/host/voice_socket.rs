@@ -296,6 +296,11 @@ impl OfflineReceiver {
 }
 #[cfg(feature = "native-probe")]
 pub(super) fn offline(runtime: &tokio::runtime::Handle) -> (Socket, OfflineReceiver) {
+    offline_generation(runtime, 0)
+}
+
+#[cfg(feature = "native-probe")]
+pub(super) fn offline_generation(runtime: &tokio::runtime::Handle, generation: u64) -> (Socket, OfflineReceiver) {
     let (outbox, receiver) = Outbox::channel();
     let cancel = Arc::new(Cancellation::default());
     let task = runtime.spawn(std::future::pending::<()>());
@@ -306,7 +311,7 @@ pub(super) fn offline(runtime: &tokio::runtime::Handle) -> (Socket, OfflineRecei
             task: Some(task),
             heartbeat: Arc::new(Heartbeat::default()),
             failed: AtomicBool::new(false),
-            generation: 0,
+            generation,
         },
         OfflineReceiver { receiver, cancel },
     )

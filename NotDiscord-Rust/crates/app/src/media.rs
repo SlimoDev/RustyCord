@@ -747,6 +747,12 @@ where R:AsyncRead+Unpin,W:AsyncWrite+Unpin {
           // Authorize immediately before writing the enable command. The first
           // raw frame may precede its JSON response on the independent lane.
           if let Err(error)=prepare_video_request(&request.kind,&request.args,frames.as_ref(),video_namespace){let _=request.done.send(Err(error));continue}
+          // The frame writer and the JSON reply run on separate threads.
+          // Once shutdown starts, only the bounded control exchange and the
+          // process owner can confirm or fail it. All other requests still
+          // treat a lost video lane as fatal to this receiver.
+          let shutdown = request.kind == "shutdown";
+          if shutdown { video_failure = None; }
           // One deadline covers writing and reading. A partial write is an
           // unknown result: retire this pipe and retain the request until the
           // process owner confirms exit; never reuse its framing for a retry.
@@ -770,7 +776,6 @@ where R:AsyncRead+Unpin,W:AsyncWrite+Unpin {
             Ok(Err(error))=>(Some(ControlExit::new("HOST_CONTROL_READ_FAILED",error.clone(),false)),Err(error)),
             Err(_)=>(Some(ControlExit::new("HOST_CONTROL_TIMEOUT","El receptor no confirmó una orden a tiempo.",false)),Err("El host multimedia agotó el tiempo de espera.".into())),
           };
-          let shutdown=request.kind=="shutdown";
           if let Some(reason)=terminal {break reason.with_pending(request.done)}
           let _=request.done.send(result);
           if shutdown {break ControlExit::new("HOST_SHUTDOWN","El receptor confirmó su cierre.",true)}
@@ -995,6 +1000,40 @@ mod tests {
         assert!(stopped.starts_with("HOST_CONTROL_CAPACITY:"));assert!(bridge.close.is_cancelled());
         assert!(bridge.overloaded.load(std::sync::atomic::Ordering::Acquire));
         assert_eq!(pending.try_recv().unwrap().kind,"first");assert!(pending.try_recv().is_err());
+    }
+    #[tokio::test]
+    async fn closing_video_lane_before_control_reply_is_expected_only_during_shutdown() {
+        for command in ["watchStream", "shutdown"] {
+            let (pipe, peer) = tokio::io::duplex(1024);
+            let (reader, writer) = tokio::io::split(pipe);
+            let (peer_reader, mut peer_writer) = tokio::io::split(peer);
+            let (requests, rx) = mpsc::channel(1);
+            let (events, _events) = events::channel();
+            let (done, reply) = oneshot::channel();
+            let (failure, video) = oneshot::channel();
+            requests.send(Request { kind: command.into(), args: json!({}), done, cancel: None }).await.unwrap();
+            let task = tokio::spawn(serve_scoped_deadline(
+                BufReader::new(reader), writer, rx, events, None, 1 << 32, 0, Some(video), Duration::from_secs(2),
+            ));
+            let request = read_frame(&mut BufReader::new(peer_reader)).await.unwrap().unwrap();
+            assert_eq!(request["command"], command);
+            let _ = failure.send("frame writer closed".into());
+            if command == "shutdown" {
+                // The frame thread can exit while the control reply is queued.
+                tokio::task::yield_now().await;
+                let ack = json!({"id":request["id"],"ok":true,"result":{"state":"closed"}});
+                let _ = peer_writer.write_all(format!("{ack}\n").as_bytes()).await;
+            }
+            let exit = task.await.unwrap();
+            if command == "shutdown" {
+                assert!(exit.intentional, "{}", exit.code);
+                assert_eq!(reply.await.unwrap().unwrap()["state"], "closed");
+            } else {
+                assert_eq!(exit.code, "VIDEO_PIPE_FAILED");
+                assert!(!exit.intentional);
+                assert_eq!(exit.pending.len(), 1);
+            }
+        }
     }
     #[tokio::test]
     async fn a_partial_stalled_write_expires_without_releasing_its_unknown_completion() {

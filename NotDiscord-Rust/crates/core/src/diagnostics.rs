@@ -18,6 +18,7 @@ pub enum Code { Started, CleanShutdown, PreviousUnclean, Recoverable, TaskFailed
     VoiceInputCaptureStarted, VoiceInputSample, VoiceInputCaptureFinished,
     PowerSuspended, PowerResumed, PowerObserverUnavailable, GatewayExitCause, GatewayExitTiming, GatewayExitOwner, VoiceLedgerPending,
     WatchSocketOpen, WatchUdpReady, WatchTransportConnected, WatchVideoRequested,
+    VoiceSendStalled, ScreenSendStalled,
     MediaCommandRejected, VoiceSocketOpen, VoiceConnectTimeout, VoiceAudioConfigured, VoiceServerReady, VoiceUdpReady, VoiceKeyPrepared,
     VoiceEncryptionTimeout, VoiceEncryptionRejected, VoiceUdpFailed, VoiceNativeFailed, VoiceSessionFailed }
 

@@ -75,6 +75,11 @@ impl Host {
             if let Some(recovery) = self.recoveries.borrow_mut().get_mut(&s.id) {
                 recovery.interrupted = false; recovery.reason = None; recovery.close_code = None;
             }
+            // The new signalling socket has never received these video
+            // subscriptions. Retain desired sources but republish their SSRCs.
+            s.camera_subscription_sent = false;
+            s.receive_requested_ssrc = None;
+            s.receive_audio_ssrc = None;
             self.check_connected(s)?;
         } else if !self.sockets.contains_key(&s.id) && self.recoveries.borrow().get(&s.id)
             .is_some_and(|recovery| recovery.interrupted && recovery.idle() && !recovery.protocol.is_resuming()) {
@@ -135,14 +140,22 @@ impl Host {
     }
     pub(super) fn transport_failure(&mut self, s: &mut Session, generation: u64, failure: voice_socket::Failure) {
         let id=s.id;
-        if self.recoveries.borrow().get(&id).is_none_or(|r|r.protocol.generation()!=generation || r.interrupted) {return;}
+        // `interrupted` stays set until the replacement receives OP9. A
+        // failure on that socket is a new result, not a duplicate of the
+        // original disconnect. Never try to resume the same session twice.
+        let resuming = {
+            let recoveries = self.recoveries.borrow();
+            let Some(recovery) = recoveries.get(&id) else { return; };
+            if !recovery.protocol.accepts(generation) { return; }
+            recovery.protocol.is_resuming()
+        };
         let class = failure.disposition();
         let close = failure.close_code.map(|code| code.value());
         self.emit(json!({"event":"transportError","mediaSession":id,"phase":failure.phase,
             "code":failure.error.code,"closeCode":close,"transportGeneration":generation}));
         // resumeVoice also requires negotiated keys. Holding an unkeyed
         // session here can never make it eligible once the socket is gone.
-        let resumable = class == RecoveryClass::ResumeCandidate && s.session_description && s.dave_ready
+        let resumable = !resuming && class == RecoveryClass::ResumeCandidate && s.session_description && s.dave_ready
             && self.connections.contains_key(&id);
         if resumable {
             if let Err(error) = self.suspend_session(s, failure.error, close) { self.fail(s, error); }

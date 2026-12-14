@@ -30,6 +30,55 @@ fn picker_action(scope: &CallSourceScope, kind: &str, id: &str) -> UiAction {
 }
 
 #[tokio::test]
+async fn stalled_share_reopens_only_the_same_authorized_source_after_both_acks() {
+    for case in ["same", "other-process", "cancel", "late-cancel"] {
+        let mut f = CallFixture::new();
+        f.c.state.connection_phase = ConnectionPhase::Synchronized;
+        let pid = if case == "other-process" { 38 } else { 37 };
+        let (main, calls) = MediaBridge::fake(move |command, _| match command {
+            "stopShare" => Ok(json!({})),
+            "listSources" => Ok(json!([{"id":"window:1","pid":pid}])),
+            _ => panic!("Unexpected command during share recovery: {command}"),
+        });
+        f.main = main.clone(); f.main_calls = calls; f.c.media = Some(main);
+        f.c.state.screen_sharing = true;
+        f.c.stream_source = "window:1".into(); f.c.stream_key = OWN_SCREEN.into();
+        f.c.stream_server = "400".into(); f.c.stream_started = true;
+        f.c.voice_lifecycle.share_attempt = 5; f.c.voice_lifecycle.native_share = Some(90);
+        let mut choice = UiAction::id("start-share", "window:1");
+        choice.text = json!({"height":720,"fps":30,"pid":37,"audio":false,"loopback":false}).to_string();
+        f.c.voice_lifecycle.selected_share = Some(choice);
+        f.c.media_event(json!({"event":"shareState","state":"error","mediaSession":90,
+            "reason":{"code":"SHARE_TX_STALLED"}})).await.unwrap();
+        f.payload(19).await;
+        f.finish("share").await;
+        f.c.resume_explicit_capture().await.unwrap();
+        assert_eq!(f.main_calls.lock().unwrap().as_slice(), ["stopShare"]);
+        if case == "cancel" {
+            f.c.media_action(&UiAction::new("stop-share")).await.unwrap();
+        }
+        f.c.voice_dispatch("STREAM_DELETE", &json!({"stream_key":OWN_SCREEN,"reason":"user_requested"})).await.unwrap();
+        f.c.resume_explicit_capture().await.unwrap();
+        if case == "late-cancel" {
+            f.c.media_action(&UiAction::new("stop-share")).await.unwrap();
+        }
+        if case != "cancel" {
+            f.finish("recover-share-source").await;
+        }
+        if case == "same" {
+            f.payload(18).await;
+            assert_eq!(f.c.stream_source, "window:1");
+            assert_eq!(f.c.stream_quality["audio"], false);
+            assert_eq!(f.c.stream_quality["loopback"], false);
+        } else {
+            assert!(f.c.stream_source.is_empty() && !f.c.state.screen_preparing);
+        }
+        assert!(f.wire.try_recv().is_err());
+        f.voice_and_camera_survive();
+    }
+}
+
+#[tokio::test]
 async fn source_picker_header_and_panel_coalesce_without_capturing() {
     for kind in ["dm", "group"] {
         let mut f = CallFixture::new();

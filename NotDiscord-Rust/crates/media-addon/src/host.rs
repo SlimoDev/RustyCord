@@ -63,6 +63,7 @@ pub enum Tag {
     MicLevel,
     Stats { request: Value, session: u64 },
     InputDiagnosticStats { session: u64, capture: u64, query: u64 },
+    SenderProgress { session: u64, epoch: u64, generation: u64, query: u64, screen: bool },
     Applied(applied_frames::Ticket, Box<Tag>),
 }
 pub enum Event {
@@ -405,6 +406,22 @@ impl Host {
         self.env
             .create_function_from_closure("mediaCallback", move |ctx| {
                 if sender.is_closing() { return ctx.env.get_undefined(); }
+                if let Tag::SenderProgress { screen, .. } = &tag {
+                    // Only enqueue the packet count. Unsupported stats must never
+                    // consume the control queue or terminate a healthy call.
+                    let packets = ctx.get::<JsUnknown>(0).ok()
+                        .and_then(|arg| native::read_value(*ctx.env, arg).ok())
+                        .and_then(|value| match value {
+                            Value::String(text) if text.len() <= protocol::MAX_FRAME =>
+                                serde_json::from_str::<Value>(&text).ok(),
+                            object @ Value::Object(_) => Some(object),
+                            _ => None,
+                        })
+                        .and_then(|raw| stats::outgoing::outgoing_packets(&raw, *screen));
+                    let _ = sender.call(Event::Callback(tag.clone(), vec![json!(packets)]),
+                        ThreadsafeFunctionCallMode::NonBlocking);
+                    return ctx.env.get_undefined();
+                }
                 let mut values = Vec::new();
                 for i in 0..ctx.length.min(8) {
                     let value = ctx.get::<JsUnknown>(i)?;
@@ -1111,7 +1128,8 @@ impl Tag {
             | Self::Proposals(i, ..)
             | Self::Commit(i, ..)
             | Self::Transition(i, ..) => Some(*i),
-            Self::Stats { session, .. } | Self::InputDiagnosticStats { session, .. } => Some(*session),
+            Self::Stats { session, .. } | Self::InputDiagnosticStats { session, .. }
+            | Self::SenderProgress { session, .. } => Some(*session),
             Self::Applied(ticket, _) => Some(ticket.session),
             _ => None,
         }
@@ -1807,7 +1825,17 @@ impl Host {
         Ok(())
     }
     fn fail(&mut self, s: &mut Session, error: MediaError) {
-        self.emit(s.state_event("error", Some(error)));
+        // A lost native UDP connection cannot be rescued by replacing only
+        // its signalling socket. The controller owns any fresh allocation.
+        let fresh = !s.stream() && s.session_description && s.dave_ready
+            && (matches!(error.code, "UDP_FAILED" | "VOICE_TX_STALLED")
+                || error.code == "VOICE_CONNECT_TIMEOUT" && self.recoveries.borrow().get(&s.id)
+                    .is_some_and(|recovery| recovery.protocol.is_resuming()));
+        let mut event = s.state_event("error", Some(error));
+        if fresh {
+            event["recoveryClass"] = json!("fresh-candidate");
+        }
+        self.emit(event);
         self.close(s, false);
     }
     fn close(&mut self, s: &mut Session, notify: bool) {
@@ -1915,6 +1943,23 @@ impl Host {
                     value,
                     matches!(tag, Tag::Configure { .. }),
                 );
+            }
+            Tag::SenderProgress { session, epoch, generation, query, .. } => {
+                let Some(mut s) = self.sessions.remove(&session) else { return Ok(()) };
+                let now = Instant::now();
+                let current = self.sender_generation(&s, now) == Some(generation) && s.epoch == epoch;
+                let packets = value.as_u64().filter(|_| current);
+                if s.outgoing.finish(query, now, packets) {
+                    let error = if s.stream() {
+                        MediaError::new("SHARE_TX_STALLED", "Se interrumpió el envío de la pantalla.")
+                    } else {
+                        MediaError::new("VOICE_TX_STALLED", "Se interrumpió el envío del micrófono.")
+                    };
+                    self.fail(&mut s, error);
+                } else {
+                    self.sessions.insert(session, s);
+                }
+                return Ok(());
             }
             Tag::Stats { request, session } => {
                 if self.stats_leases.get(&session) == Some(&request) { self.stats_leases.remove(&session); }
@@ -2695,6 +2740,24 @@ impl Host {
         self.stage(s,"share-capture-cleared");
         result
     }
+    fn sender_generation(&self, s: &Session, now: Instant) -> Option<u64> {
+        if !s.connected || s.closed || !s.local_ready || !s.dave_ready || s.receive() {
+            return None;
+        }
+        if s.stream() {
+            if !s.capture_active || s.clearing_source || s.members.is_empty() { return None; }
+        } else {
+            let input = s.input_state(now, self.mic_test.is_some(), self.settings.input_volume);
+            if !input.input_eligible || !input.gate_open || !input.desired || !s.input_has_signal {
+                return None;
+            }
+        }
+        let recoveries = self.recoveries.borrow();
+        let recovery = recoveries.get(&s.id)?;
+        (!recovery.interrupted && recovery.protocol.can_transmit(s.dave_ready, self.connections.contains_key(&s.id)))
+            .then(|| recovery.protocol.generation())
+    }
+
     fn tick(&mut self) {
         self.preview_tick();
         let now = Instant::now();
@@ -2708,6 +2771,7 @@ impl Host {
         for event in ledger_events {self.emit(event);}
         let ids: Vec<_> = self.sessions.keys().copied().collect();
         let mut diagnostic_queries = Vec::new();
+        let mut progress_queries = Vec::new();
         for id in ids {
             if let Some(mut s) = self.sessions.remove(&id) {
                 let result = (|| {
@@ -2768,8 +2832,29 @@ impl Host {
                     }
                 }
                 if !s.closed {
+                    if let Some(generation) = self.sender_generation(&s, now) {
+                        let available = !self.stats_leases.contains_key(&id)
+                            && !s.input_capture.active() && !s.input_capture.pending();
+                        if let Some(query) = s.outgoing.poll(now, available) {
+                            progress_queries.push((id, s.epoch, generation, query, s.stream()));
+                        }
+                    } else if !s.connected || !s.dave_ready || s.stream() || s.send_mute()
+                        || self.mic_test.is_some() || self.settings.input_volume == 0. {
+                        s.outgoing.reset();
+                    }
                     self.sessions.insert(id, s);
                 }
+            }
+        }
+        for (session, epoch, generation, query, screen) in progress_queries {
+            let tag = Tag::SenderProgress { session, epoch, generation, query, screen };
+            let result = self.conn(session).and_then(|conn| {
+                if conn.has_named_property("getFilteredStats").unwrap_or(false) {
+                    self.conn_callback(session, "getFilteredStats", vec![self.json(json!(7))?], tag)
+                } else { self.conn_callback(session, "getStats", vec![], tag) }
+            });
+            if result.is_err() && let Some(s) = self.sessions.get_mut(&session) {
+                s.outgoing.finish(query, now, None);
             }
         }
         for (session, capture, query) in diagnostic_queries {
@@ -2816,7 +2901,8 @@ impl Host {
         }
     }
     fn stats_start(&mut self, id: Value) -> Result<()> {
-        if !self.stats_leases.is_empty() || self.voice.and_then(|id| self.sessions.get(&id))
+        if !self.stats_leases.is_empty() || self.sessions.values().any(|s| s.outgoing.busy())
+            || self.voice.and_then(|id| self.sessions.get(&id))
             .is_some_and(|s| s.input_capture.active() || s.input_capture.pending()) {
             return Err(MediaError::new("NATIVE_STATS_BUSY", "Espera a que termine la consulta nativa de estadísticas."));
         }
@@ -2886,7 +2972,7 @@ impl Host {
                 // A stale cancellation must not revoke a replacement run.
                 s.input_capture.cancel_capture(capture, stats::voice::EndReason::Cancelled)
             } else {
-                if self.stats_leases.contains_key(&id) || !self.connections.contains_key(&id)
+                if self.stats_leases.contains_key(&id) || s.outgoing.busy() || !self.connections.contains_key(&id)
                     || !s.input_capture.start(capture, Instant::now()) {
                     return Err(MediaError::new("NATIVE_STATS_BUSY", "La conexión nativa no está disponible para otra captura de diagnóstico."));
                 }

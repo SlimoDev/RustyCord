@@ -2,6 +2,7 @@ use serde_json::{Value, json};
 use std::time::{Duration, Instant};
 #[path = "../../core/src/voice_diagnostics.rs"]
 pub mod voice;
+pub mod outgoing;
 use voice::{AudioCounters, EndReason, InputState, Observation, VoiceRecord, VoiceSample};
 
 /// One optional, explicitly started observation of the main voice connection.
