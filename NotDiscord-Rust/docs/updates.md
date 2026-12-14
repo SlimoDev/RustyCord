@@ -1,10 +1,12 @@
 # Versiones e instalación de NotDiscord
 
-El actualizador ofrece [NotDiscord 0.27.0 para Windows x64](https://github.com/SlimoDev/RustyCord/releases/tag/NotDiscord-v0.27.0). El [acta de publicación](../evidence/publication-0.27.0.json) registra el tamaño y el SHA-256 verificados antes de anunciar el instalador.
+El actualizador ofrece [NotDiscord 0.28.0 para Windows x64](https://github.com/SlimoDev/RustyCord/releases/tag/NotDiscord-v0.28.0). El [acta de publicación](../evidence/publication-0.28.0.json) registra el tamaño y el SHA-256 verificados antes de anunciar el instalador.
 
 Esta entrega actualiza sólo **NotDiscord estándar**. NotDiscord+ conserva su rama,
 ejecutable y accesos directos anteriores; todavía no participa en el actualizador
 ni en la configuración y exclusión bidireccionales nuevas.
+
+0.28.0 mejora la reproducción de GIF en el chat, el visor y el selector. Si una URL devuelve HTTP 403, se prueban otras variantes declaradas para el mismo GIF. Windows puede reproducir las versiones MP4 H.264 compatibles sin sonido mediante Media Foundation. Si el proveedor deniega todas las variantes, se mantiene la vista previa disponible.
 
 0.27.0 recupera el envío de voz y pantalla cuando los contadores de paquetes se detienen con una fuente activa. Comprueba que la ventana y el proceso sigan siendo los mismos antes de volver a compartir.
 

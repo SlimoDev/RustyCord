@@ -1,8 +1,10 @@
-# NotDiscord Rust 0.27.0
+# NotDiscord Rust 0.28.0
 
-[Descargar el instalador de NotDiscord 0.27.0 para Windows x64](https://github.com/SlimoDev/RustyCord/releases/download/NotDiscord-v0.27.0/NotDiscord-Setup-0.27.0.exe). También está disponible desde **Buscar actualizaciones**. El [acta de publicación](evidence/publication-0.27.0.json) identifica el commit compilado, el SHA-256 de la descarga y las comprobaciones realizadas.
+[Descargar el instalador de NotDiscord 0.28.0 para Windows x64](https://github.com/SlimoDev/RustyCord/releases/download/NotDiscord-v0.28.0/NotDiscord-Setup-0.28.0.exe). También está disponible desde **Buscar actualizaciones**. El [acta de publicación](evidence/publication-0.28.0.json) identifica el commit compilado, el SHA-256 de la descarga y las comprobaciones realizadas.
 
 Versión principal para Windows en Rust, rama `NotDiscord`. NotDiscord+ conserva su versión anterior en `codex/notdiscord-plus`; esta entrega no actualiza su rama ni su paquete.
+
+0.28.0 mejora la reproducción de GIF en el chat, el visor y el selector. Si una URL devuelve HTTP 403, se prueban otras variantes declaradas para el mismo GIF. Windows puede reproducir las versiones MP4 H.264 compatibles sin sonido mediante Media Foundation. Si el proveedor deniega todas las variantes, se mantiene la vista previa disponible.
 
 0.27.0 recupera el envío de voz y pantalla cuando los contadores de paquetes se detienen con una fuente activa. Comprueba que la ventana y el proceso sigan siendo los mismos antes de volver a compartir.
 
