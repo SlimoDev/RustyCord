@@ -1,8 +1,10 @@
-# NotDiscord Rust 0.28.0
+# NotDiscord Rust 0.28.1
 
-[Descargar el instalador de NotDiscord 0.28.0 para Windows x64](https://github.com/SlimoDev/RustyCord/releases/download/NotDiscord-v0.28.0/NotDiscord-Setup-0.28.0.exe). También está disponible desde **Buscar actualizaciones**. El [acta de publicación](evidence/publication-0.28.0.json) identifica el commit compilado, el SHA-256 de la descarga y las comprobaciones realizadas.
+[Descargar el instalador de NotDiscord 0.28.1 para Windows x64](https://github.com/SlimoDev/RustyCord/releases/download/NotDiscord-v0.28.1/NotDiscord-Setup-0.28.1.exe). También está disponible desde **Buscar actualizaciones**. El [acta de publicación](evidence/publication-0.28.1.json) identifica el commit compilado, el SHA-256 de la descarga y las comprobaciones realizadas.
 
 Versión principal para Windows en Rust, rama `NotDiscord`. NotDiscord+ conserva su versión anterior en `codex/notdiscord-plus`; esta entrega no actualiza su rama ni su paquete.
+
+0.28.1 permite reproducir GIF en vídeo de mayor resolución o duración. Ajusta el tamaño y la cantidad de fotogramas guardados sin acelerar el vídeo. La caché de fotogramas sigue limitada a 8 MiB, o 2 MiB al pasar el ratón por el selector.
 
 0.28.0 mejora la reproducción de GIF en el chat, el visor y el selector. Si una URL devuelve HTTP 403, se prueban otras variantes declaradas para el mismo GIF. Windows puede reproducir las versiones MP4 H.264 compatibles sin sonido mediante Media Foundation. Si el proveedor deniega todas las variantes, se mantiene la vista previa disponible.
 
