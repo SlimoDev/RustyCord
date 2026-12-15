@@ -3,5 +3,12 @@
   "variant": "standard",
   "branch": "NotDiscord",
   "version": "0.29.0",
-  "release": null
+  "release": {
+    "kind": "installer",
+    "tag": "NotDiscord-v0.29.0",
+    "url": "https://github.com/SlimoDev/RustyCord/releases/download/NotDiscord-v0.29.0/NotDiscord-Setup-0.29.0.exe",
+    "bytes": 120008401,
+    "sha256": "ae801df09ced9ba90c8b552e6395b3fd91f359ff9168a71c22e6368b5124d1ba",
+    "executable_sha256": "aba5d870006d736006d6fc62358acd9abdd809bd8247bd558b76aa596f081ee1"
+  }
 }
