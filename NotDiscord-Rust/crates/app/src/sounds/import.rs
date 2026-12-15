@@ -1,4 +1,5 @@
-//! Import once on explicit selection. Compressed codecs never run in playback.
+//! Import on explicit selection. Soundboard clips share the same bounded
+//! decoder in memory, before submitting PCM to the output device.
 use super::*;
 use sha2::{Digest, Sha256};
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -336,7 +337,7 @@ fn wav_header(frames: usize) -> [u8; 44] {
     h
 }
 struct Normalizer<'a> {
-    output: &'a mut std::fs::File,
+    output: &'a mut dyn Write,
     rate: usize,
     seen: usize,
     next: usize,
@@ -392,14 +393,55 @@ impl Normalizer<'_> {
     }
 }
 fn decode_compressed(
-    mut input: std::fs::File,
+    input: std::fs::File,
     ext: &str,
     event: SoundEvent,
     output: &mut std::fs::File,
     cancel: &AtomicBool,
     start: Instant,
 ) -> Result<usize, String> {
-    let verified = preflight_compressed(&mut input, ext, event.file_limit())?;
+    let mut bytes = Vec::new();
+    input.take(event.file_limit() + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| "No se pudo comprobar el audio.")?;
+    let verified = preflight_compressed(bytes, ext, event.file_limit())?;
+    decode_verified(verified, ext, |_| RATE * event.max_seconds(), output, || check_cancel(cancel, start))
+}
+
+pub(super) fn decode_soundboard(
+    bytes: Vec<u8>,
+    cancel: &tokio_util::sync::CancellationToken,
+) -> Result<Clip, String> {
+    let start = Instant::now();
+    let ext = if bytes.starts_with(b"OggS") { "ogg" } else { "mp3" };
+    let verified = preflight_compressed(bytes, ext, FILE_LIMIT)?;
+    let mut pcm = Vec::new();
+    // Discord accepts 5.2 seconds. Some containers include encoder delay
+    // and a padded final block. Allow two MP3 frames or one Vorbis block
+    // when decoding, never play more than the advertised duration.
+    let limit = RATE * 52 / 10;
+    let padding = if ext == "mp3" { 2304 * RATE } else { 2048 * RATE };
+    let frames = decode_verified(verified, ext, |rate| limit + padding.div_ceil(rate), &mut pcm, || {
+        if cancel.is_cancelled() || start.elapsed() > Duration::from_secs(3) {
+            return Err("Se interrumpió la preparación del sonido.".into());
+        }
+        Ok(())
+    })?;
+    if frames == 0 {
+        return Err("El sonido no contiene audio.".into());
+    }
+    let samples = pcm.chunks_exact(2).take(limit).map(|p| i16::from_le_bytes([p[0], p[1]])).collect();
+    Ok(Clip { samples, stream: None })
+}
+
+fn decode_verified(
+    verified: Vec<u8>,
+    ext: &str,
+    frame_limit: impl FnOnce(usize) -> usize,
+    output: &mut dyn Write,
+    check: impl Fn() -> Result<(), String>,
+) -> Result<usize, String> {
+    check()?;
     let stream = MediaSourceStream::new(
         Box::new(std::io::Cursor::new(verified)),
         MediaSourceStreamOptions {
@@ -460,9 +502,10 @@ fn decode_compressed(
     if !(8000..=96000).contains(&rate) || !(1..=2).contains(&channels) {
         return Err("Usa audio mono/estéreo entre 8 y 96 kHz.".into());
     }
+    let limit = frame_limit(rate);
     if params
         .n_frames
-        .is_some_and(|n| n > rate as u64 * event.max_seconds() as u64 + rate as u64 / 4)
+        .is_some_and(|n| n > (rate * limit / RATE + rate / 4) as u64)
     {
         return Err("El audio supera la duración permitida.".into());
     }
@@ -475,12 +518,12 @@ fn decode_compressed(
         seen: 0,
         next: 0,
         previous: 0,
-        limit: RATE * event.max_seconds(),
+        limit,
         bytes: Vec::with_capacity(8192),
     };
     let mut packets = 0usize;
     loop {
-        check_cancel(cancel, start)?;
+        check()?;
         let packet = match format.next_packet() {
             Ok(p) => p,
             Err(DecodeError::IoError(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
@@ -518,15 +561,10 @@ fn decode_compressed(
 // The codec's metadata options are advisory in 0.5.5. Validate container and
 // declared tag sizes before its probe can allocate from those declarations.
 fn preflight_compressed(
-    input: &mut std::fs::File,
+    mut bytes: Vec<u8>,
     ext: &str,
     limit: u64,
 ) -> Result<Vec<u8>, String> {
-    let mut bytes = Vec::new();
-    (&mut *input)
-        .take(limit + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|_| "No se pudo comprobar el audio.")?;
     if bytes.len() > limit as usize {
         return Err("El archivo cambió o supera el límite de tamaño.".into());
     }
@@ -1060,6 +1098,34 @@ mod tests {
         b[37] = 255;
         assert!(preflight_vorbis(&b).is_err());
     }
+    #[test]
+    fn soundboard_upload_keeps_original_bytes_and_rejects_wrong_container_or_size() {
+        let root = root();
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("tone.OGG");
+        let bytes = include_bytes!("../../tests/fixtures/audio/synthetic-0.25s.ogg");
+        std::fs::write(&path, bytes).unwrap();
+        assert_eq!(read_board_upload(&path).unwrap().as_slice(), bytes.as_slice());
+        std::fs::write(&path, include_bytes!("../../tests/fixtures/audio/synthetic-0.25s.mp3")).unwrap();
+        assert!(read_board_upload(&path).is_err());
+        std::fs::write(&path, vec![0; 512 * 1024 + 1]).unwrap();
+        assert!(read_board_upload(&path).unwrap_err().contains("512"));
+        assert!(read_board_upload(&root).is_err());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn soundboard_accepts_more_than_five_seconds_but_rejects_excess_audio() {
+        // Omit the fixture's 417-byte Xing frame to avoid reusing its
+        // original duration. Each copy adds 11 frames at 44.1 kHz.
+        let fixture = include_bytes!("../../tests/fixtures/audio/synthetic-0.25s.mp3");
+        let audio = &fixture[417..];
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let clip = decode_soundboard(audio.repeat(18), &cancel).unwrap();
+        assert!(clip.frames() > RATE * 5 && clip.frames() <= RATE * 52 / 10);
+        assert!(decode_soundboard(audio.repeat(20), &cancel).is_err());
+    }
+
     #[test]
     fn real_mp3_and_ogg_synthetic_tones_convert_and_are_reused_without_decoder() {
         for (extension, bytes) in [

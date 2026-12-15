@@ -121,6 +121,7 @@ impl NotDiscordUi {
         if let Some(dialog)=&self.dialog {
             let id=match dialog {
                 Dialog::GameProfile(_) => "game-profile",
+                Dialog::Soundboard => "soundboard-dialog",
                 Dialog::Settings=>"settings-dialog", Dialog::Sounds=>"sound-settings", Dialog::Media=>"media-settings",
                 Dialog::Members=>"channel-members-dialog", Dialog::DmProfile=>"dm-profile-dialog",
                 Dialog::GuildInvite(_)=>"guild-invite-dialog", Dialog::Sources=>"share-source-selector",

@@ -99,6 +99,7 @@ pub(super) fn begin(app:&NotDiscordUi,ctx:&egui::Context,state:&AppSnapshot) {
         Dialog::Prompt {action,..}=>format!("prompt:{}:{}:{}",action.kind,action.channel_id,action.id),
         Dialog::Settings=>"settings".into(),Dialog::Sounds=>"sounds".into(),Dialog::Media=>"media".into(),
         Dialog::Forward(message)=>format!("forward:{}",message.id),
+        Dialog::Soundboard=>format!("soundboard:{}",state.call_instance_id),
         _=>"other-dialog".into(),
     });
     let scope=egui::Id::new((state.notification_generation,state.current_user.as_ref().map(|user|user.id.as_str()),

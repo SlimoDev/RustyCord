@@ -15,6 +15,7 @@ mod text_viewer;
 mod stickers;
 mod txt_import;
 mod sound_settings;
+mod soundboard;
 mod media_limit;
 mod dialogs;
 mod guild_settings;
@@ -26,6 +27,8 @@ mod moderation;
 mod group_members;
 mod notification_activation;
 mod resources;
+pub(crate) fn cdn_ready() -> bool { resources::cdn_ready() }
+pub(crate) fn cdn_rate_limited(headers: &reqwest::header::HeaderMap) { resources::cdn_rate_limited(headers); }
 mod game_mentions;
 mod performance;
 mod profile_editor;
@@ -251,6 +254,7 @@ enum Dialog {
     GameProfile(String),
     Settings,
     Sounds,
+    Soundboard,
     Media,
     Members,
     DmProfile,
@@ -392,6 +396,7 @@ pub struct NotDiscordUi {
     call_picker_preview_paused: bool,
     picker: Option<Picker>,
     sticker_picker: Option<stickers::Picker>,
+    soundboard: Option<soundboard::Panel>,
     time_picker: Option<timestamps::Picker>,
     picker_history: PickerHistory,
     remote_gif_favorites: Vec<Value>,
@@ -594,6 +599,7 @@ impl NotDiscordUi {
             call_picker_preview_paused: false,
             picker: None,
             sticker_picker: None,
+            soundboard: None,
             time_picker: None,
             picker_history: PickerHistory::default(),
             remote_gif_favorites: Vec::new(),
@@ -1023,6 +1029,7 @@ impl NotDiscordUi {
                         let owned = self.owned_temporary.iter().cloned().collect::<Vec<_>>();
                         self.cleanup_temporary(&owned);
                         self.picker_account = account.into();
+                        self.soundboard = None;
                         self.picker_history = PickerHistory::default();
                         self.remote_gif_favorites.clear();
                         self.gif_favorites = Default::default();
@@ -1137,6 +1144,7 @@ impl NotDiscordUi {
         }
     }
     fn data_update(&mut self, kind: &str, data: Value) {
+        if kind == "soundboard" { self.receive_soundboard(data); return; }
         if kind == "sticker-picker" { self.receive_sticker_picker(data); return; }
         if kind == "presence-result" { self.presence_result(&data); return; }
         if kind == "presence-discrepancy" { self.presence_discrepancy(&data); return; }
@@ -1793,6 +1801,7 @@ impl NotDiscordUi {
             });
         }
         if !matches!(self.dialog,Some(Dialog::Sounds)) {self.sound_importer.cancel();}
+        self.sync_soundboard(minimized);
         if let Some(result)=self.sound_importer.poll() {
             match result {
                 Ok(imported)=>{let mut setting=self.sound_preferences.setting(imported.event);setting.file=Some(imported.path);setting.source_name=imported.source_name;self.sound_preferences.events.insert(imported.event,setting);self.sounds.clear_cache();self.dialog_error=if imported.reused{"Sonido importado reutilizado. Guarda para conservarlo."}else{"Sonido convertido. Guarda para conservarlo."}.into();},

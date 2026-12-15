@@ -516,6 +516,7 @@ pub(super) enum Icon {
     AddMember,
     Mic,
     Headphones,
+    Soundboard,
     Activity,
     Settings,
     Search,
@@ -643,6 +644,11 @@ pub(super) fn paint_icon(p: &egui::Painter, rect: egui::Rect, icon: Icon, color:
             } else {
                 line((5., 9.), (12., 16.));
                 line((12., 16.), (19., 9.));
+            }
+        }
+        Icon::Soundboard => {
+            for (x, height) in [(3., 3.), (7.5, 7.), (12., 10.), (16.5, 5.), (21., 2.)] {
+                p.line_segment([point(x, 12. - height), point(x, 12. + height)], egui::Stroke::new(2.4, color));
             }
         }
         Icon::Check => {
@@ -3114,8 +3120,8 @@ impl NotDiscordUi {
         let detail = format!("{destination} · {count} {}", if count == 1 { "participante" } else { "participantes" });
         let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 18.), egui::Sense::hover());
         fitted_text(ui, rect, &detail, 12., self.theme.muted);
-        let [_, _, screen, camera, hang_up] = super::voice::call_controls(ui, state, mic_test_blocks_calls(ui.ctx()));
-        self.draw_call_controls(ui, state, &[camera, screen, hang_up], if desktop { 34. } else { 44. });
+        let [_, _, screen, camera, sounds, hang_up] = super::voice::call_controls(ui, state, mic_test_blocks_calls(ui.ctx()));
+        self.draw_call_controls(ui, state, &[camera, screen, sounds, hang_up], if desktop { 34. } else { 44. });
     }
 
     fn draw_connection_notice(&mut self, ui: &mut egui::Ui, state: &AppSnapshot, compact: bool) {

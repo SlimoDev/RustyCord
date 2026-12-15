@@ -365,19 +365,23 @@ impl NotDiscordUi {
         let scope = ui.make_persistent_id(("call-controls", state.notification_generation,
             &state.call_guild_id, &state.call_channel_id, state.call_instance_id));
         for (row, controls) in controls.chunks(layout.columns).enumerate() {
-            let wide = self.prefs.discord_layout && layout.columns == 5 && controls.len() == 5
-                && matches!(controls[4].icon, Icon::HangUp)
-                && rect.width() >= layout.span(5) + 48.;
+            let wide = self.prefs.discord_layout && controls.len() == 6
+                && matches!(controls[5].icon, Icon::HangUp)
+                && rect.width() >= layout.span(controls.len()) + 48.;
             let span = layout.span(controls.len()) + if wide { 36. } else { 0. };
             let left = rect.center().x - span / 2.;
             let top = rect.top() + row as f32 * (layout.size + CallControlsLayout::GAP);
             for (index, control) in controls.iter().enumerate() {
                 let x = left + index as f32 * (layout.size + CallControlsLayout::GAP);
-                let target = if wide && index == 4 {
+                let target = if wide && matches!(control.icon, Icon::HangUp) {
                     egui::Rect::from_min_size(egui::pos2(x+8.,top),egui::vec2(layout.size+28.,layout.size))
                 } else {egui::Rect::from_min_size(egui::pos2(x, top), egui::Vec2::splat(layout.size))};
                 if control.icon_button(ui, target, scope.with(control.action), &self.theme, self.prefs.discord_layout).clicked() {
-                    self.simple(control.action);
+                    if matches!(control.icon, Icon::Soundboard) {
+                        self.open_soundboard(state);
+                    } else {
+                        self.simple(control.action);
+                    }
                 }
             }
         }
@@ -1901,7 +1905,7 @@ impl CallControl {
     }
 }
 
-pub(super) fn call_controls(ui: &egui::Ui, state: &AppSnapshot, testing: bool) -> [CallControl; 5] {
+pub(super) fn call_controls(ui: &egui::Ui, state: &AppSnapshot, testing: bool) -> [CallControl; 6] {
     let permissions = ui.ctx().data(|data| data.get_temp::<Value>(egui::Id::new("voice-permissions"))).unwrap_or(Value::Null);
     let may_speak = permissions["speak"].as_bool().unwrap_or(true);
     let may_video = permissions["video"].as_bool().unwrap_or(true);
@@ -1947,6 +1951,14 @@ pub(super) fn call_controls(ui: &egui::Ui, state: &AppSnapshot, testing: bool) -
             active: camera,
         },
         CallControl {
+            label: "Panel de sonidos",
+            tooltip: "Abrir panel de sonidos",
+            disabled_reason: connecting,
+            action: "soundboard-open",
+            icon: Icon::Soundboard,
+            active: false,
+        },
+        CallControl {
             label: "Salir de la llamada",
             tooltip: "Salir de la llamada",
             disabled_reason: None,
@@ -1968,7 +1980,8 @@ impl CallControlsLayout {
     const GAP: f32 = 8.;
 
     fn new(width: f32, count: usize, max_size: f32) -> Self {
-        let columns = ((width + Self::GAP) / (Self::MIN_SIZE + Self::GAP))
+        let min_size = Self::MIN_SIZE.min(max_size);
+        let columns = ((width + Self::GAP) / (min_size + Self::GAP))
             .floor().clamp(1., count.max(1) as f32) as usize;
         let gaps = Self::GAP * (columns - 1) as f32;
         let size = ((width - gaps) / columns as f32).clamp(1., max_size);
@@ -3617,9 +3630,9 @@ mod tests {
                         && panel.contains_rect(button.rect) => Some((shape.clip_rect, button.rect)),
                     _ => None,
                 }).collect();
-                assert_eq!(buttons.len(), 5, "Missing call controls: {buttons:?}");
+                assert_eq!(buttons.len(), 6, "Missing call controls: {buttons:?}");
                 assert!(buttons.iter().all(|(clip, rect)| clip.intersect(central).contains_rect(*rect)));
-                assert!(((buttons[0].1.left() + buttons[4].1.right()) / 2. - panel.center().x).abs() < 1.);
+                assert!(((buttons[0].1.left() + buttons[5].1.right()) / 2. - panel.center().x).abs() < 1.);
                 let shape=output.shapes.iter().find_map(|shape|match &shape.shape {
                     egui::Shape::Text(text) if text.galley.job.text=="El chat permanece visible"=>Some((shape.clip_rect,text)),_=>None
                 }).expect("Missing chat text");

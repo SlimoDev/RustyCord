@@ -693,6 +693,7 @@ fn retained_dispatch(kind: &str) -> bool {
             | "CHANNEL_PINS_UPDATE"
             | "VOICE_STATE_UPDATE"
             | "VOICE_SERVER_UPDATE"
+            | "VOICE_CHANNEL_EFFECT_SEND"
             | "STREAM_CREATE"
             | "STREAM_UPDATE"
             | "STREAM_SERVER_UPDATE"

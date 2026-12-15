@@ -8,6 +8,8 @@ mod stream_sources;
 mod source_lifecycle;
 #[path = "voice_recovery.rs"]
 mod voice_recovery;
+#[path = "soundboard.rs"]
+mod soundboard;
 #[path = "input_diagnostic.rs"]
 mod input_diagnostic;
 #[path = "call_source_picker.rs"]
@@ -53,6 +55,46 @@ async fn prepare_opened(slot:OpenSlot,opened:Result<OpenedMedia,String>,commands
 mod preparation_tests {
     use super::*;
     #[tokio::test]
+    async fn cold_join_allows_each_host_stage_once_and_cancels_a_stalled_opening() {
+        let (mut c, _) = Controller::test_fixture();
+        c.voice_lifecycle.request_pending = true;
+        c.voice_lifecycle.request_channel = "200".into();
+        c.state.voice_connecting = true;
+        // Stand in for a probe already in flight. Never start a process or open a device.
+        let start = Instant::now();
+        let progress = MediaHostProgress::starting(start);
+        c.voice_lifecycle.opening = Some(Arc::new(Mutex::new(None)));
+        c.voice_lifecycle.opening_progress = Some(progress.clone());
+        let cancel = c.voice_lifecycle.opening_cancel.child_token();
+        let mut preflight = UiAction::id("__voice-preflight", "200");
+        preflight.extra = c.voice_attempt.to_string();
+        preflight.text = json!({"isDm":true,"guild":"","name":"Synthetic"}).to_string();
+        c.voice_complete(preflight, json!({"ok":true,"result":{}})).await.unwrap();
+
+        let mut now = start + crate::media::HOST_HANDSHAKE_TIMEOUT;
+        assert!(!c.voice_lifecycle.join_expired(now)); // previously expired at 20s
+        assert!(c.voice_lifecycle.join_expired(now + MediaHostProgress::MARGIN));
+        for _ in 0..3 {
+            progress.next_command(now);
+            now += crate::media::CONTROL_TIMEOUT;
+            assert!(!c.voice_lifecycle.join_expired(now));
+            assert!(c.voice_lifecycle.join_expired(now + MediaHostProgress::MARGIN));
+        }
+        assert_eq!(c.voice_lifecycle.resume.len(), 1);
+        assert_eq!(c.voice_lifecycle.resume[0].kind, "__voice-requested");
+        let ceiling = c.voice_lifecycle.join_wait.as_ref().unwrap().deadline;
+        progress.next_command(ceiling);
+        assert!(c.voice_lifecycle.join_expired(ceiling));
+
+        // An expired stage must cancel even if total time remains.
+        *progress.0.lock().unwrap() = Instant::now();
+        c.expire_voice_join().await;
+        assert!(cancel.is_cancelled());
+        assert!(c.state.voice_error.contains("motor local"));
+        assert!(c.voice_lifecycle.resume.is_empty() && c.voice_lifecycle.opening.is_none());
+        assert!(c.voice_lifecycle.opening_progress.is_none() && !c.voice_lifecycle.request_pending);
+    }
+    #[tokio::test]
     async fn local_capacity_clears_only_the_current_camera_preparation_without_ending_voice(){
         let (mut c,_)=Controller::test_fixture();c.voice_attempt=10;c.voice_lifecycle.camera_attempt=3;
         c.state.camera_preparing=true;c.voice_lifecycle.pending_camera=Some(("fixture-camera".into(),Instant::now()));
@@ -94,10 +136,29 @@ impl ShareDeleteCause {
     }
 }
 type OpenSlot = Arc<Mutex<Option<Result<OpenedMedia, String>>>>;
+// The first join may need a full handshake, then capabilities, configureAudio
+// and setVideoVisible in order. Keep a per-stage watchdog and a fixed overall
+// ceiling. A fresh clock per opening prevents late work from extending a retry.
+#[derive(Clone)]
+struct MediaHostProgress(Arc<Mutex<Instant>>);
+impl MediaHostProgress {
+    const MARGIN: Duration = Duration::from_secs(5);
+    fn total_timeout() -> Duration {
+        crate::media::HOST_HANDSHAKE_TIMEOUT + crate::media::CONTROL_TIMEOUT * 3 + Self::MARGIN
+    }
+    fn starting(now: Instant) -> Self {
+        Self(Arc::new(Mutex::new(now + crate::media::HOST_HANDSHAKE_TIMEOUT + Self::MARGIN)))
+    }
+    fn next_command(&self, now: Instant) {
+        *self.0.lock().unwrap() = now + crate::media::CONTROL_TIMEOUT + Self::MARGIN;
+    }
+}
 #[derive(Default)]
 pub(super) struct VoiceLifecycle {
+    board: soundboard::Board,
     pub(super) media_epoch: u64,
     opening: Option<OpenSlot>,
+    opening_progress: Option<MediaHostProgress>,
     opening_cancel: tokio_util::sync::CancellationToken,
     resume: VecDeque<UiAction>,
     request_pending: bool,
@@ -303,6 +364,12 @@ impl CallMembership {
 struct StreamIdentity { server: String, channel: Option<String> }
 struct WatchStop { attempt:u64, written:bool, pending:u64, local_closed:bool, write_failed:bool }
 impl VoiceLifecycle {
+    fn join_expired(&self, now: Instant) -> bool {
+        self.join_wait.as_ref().is_some_and(|wait| {
+            now >= wait.deadline || (matches!(wait.phase, VoiceJoinPhase::MediaHost)
+                && self.opening_progress.as_ref().is_some_and(|progress| now >= *progress.0.lock().unwrap()))
+        })
+    }
     fn request_current(&self, attempt: u64, current: u64, id: &str) -> bool {
         attempt == current && self.request_pending && self.request_channel == id
     }
@@ -462,6 +529,8 @@ impl Controller {
         forward_media_events(self.completion.clone(),rx,self.generation,epoch,None);
         let slot: OpenSlot = Arc::new(Mutex::new(None));
         self.voice_lifecycle.opening = Some(slot.clone());
+        let progress = MediaHostProgress::starting(Instant::now());
+        self.voice_lifecycle.opening_progress = Some(progress.clone());
         let root = self.root.clone();
         let data = self.data.clone();
         let settings = self.media_parameters_for(&self.media_preferences);
@@ -472,6 +541,7 @@ impl Controller {
         self.launch(action, None, async move {
             let operation = async {
                 let media = MediaBridge::start(&root, &data, events, ctx).await?;
+                progress.next_command(Instant::now());
                 let capabilities = media.command("capabilities", json!({})).await?;
                 if !b(&capabilities, "voice")
                     || !b(&capabilities, "electronHost")
@@ -480,6 +550,7 @@ impl Controller {
                     media.close();
                     return Err("El motor no admite voz cifrada en este host.".into());
                 }
+                progress.next_command(Instant::now());
                 if let Err(error)=media.command("configureAudio", settings).await {media.close();return Err(error);}
                 Ok(OpenedMedia {
                     media,
@@ -523,7 +594,7 @@ impl Controller {
         }
     }
     pub(super) async fn expire_voice_join(&mut self) {
-        if self.voice_lifecycle.join_wait.as_ref().is_some_and(|wait| Instant::now() >= wait.deadline) {
+        if self.voice_lifecycle.join_expired(Instant::now()) {
             let wait = self.voice_lifecycle.join_wait.take().unwrap();
             let message = wait.phase.timeout_message(!self.voice_session.is_empty(), !self.voice_endpoint.is_empty() && !self.voice_token.is_empty());
             self.stop_voice().await;
@@ -533,8 +604,8 @@ impl Controller {
     fn wait_voice_join(&mut self, phase: VoiceJoinPhase, seconds: u64) {
         self.voice_lifecycle.join_wait = Some(VoiceJoinWait { phase, deadline: Instant::now() + Duration::from_secs(seconds) });
     }
-    fn voice_permissions(&self) -> (bool, bool, bool) {
-        if self.voice_guild.is_empty() { return (true, true, true); }
+    fn voice_guild_access(&self) -> Option<(&GuildAccess, &Value)> {
+        if self.voice_guild.is_empty() { return None; }
         let current_catalog=self.state.selected_guild_id==self.voice_guild
             && !self.guild_load.is_loading(&self.voice_guild) && self.guild_acl.is_some();
         let retained_current=self.voice_lifecycle.active_acl_scope.as_ref().is_some_and(|scope|
@@ -544,12 +615,19 @@ impl Controller {
             (self.guild_acl.as_ref(), self.channels.get(&self.voice_channel))
         } else if retained_current {
             (self.voice_lifecycle.active_acl.as_ref(), Some(&self.voice_lifecycle.active_channel))
-        } else {return (false,false,false);};
-        let Some((acl, raw)) = acl.zip(raw) else { return (false, false, false); };
+        } else {return None;};
+        let (acl, raw) = acl.zip(raw)?;
         if s(raw,"id")!=self.voice_channel||!matches!(i(raw,"type"),2|13)
-            ||!s(raw,"guild_id").is_empty()&&s(raw,"guild_id")!=self.voice_guild {return (false,false,false);}
-        let bits = acl.channel_permissions(raw);
-        let connect = acl.evaluate(raw, None).can_view && bits & (1 << 20) != 0;
+            ||!s(raw,"guild_id").is_empty()&&s(raw,"guild_id")!=self.voice_guild {return None;}
+        acl.evaluate(raw, None).can_view.then_some((acl,raw))
+    }
+    fn voice_permission_bits(&self) -> u64 {
+        if self.voice_guild.is_empty() { return u64::MAX; }
+        self.voice_guild_access().map_or(0, |(acl,raw)|acl.channel_permissions(raw))
+    }
+    fn voice_permissions(&self) -> (bool, bool, bool) {
+        let bits = self.voice_permission_bits();
+        let connect = bits & (1 << 20) != 0;
         (connect, connect && bits & (1 << 21) != 0, connect && bits & (1 << 9) != 0)
     }
     pub(super) fn retain_active_voice_permissions(&mut self) {
@@ -1120,6 +1198,18 @@ impl Controller {
             self.data("sound", json!({"event":if active {"ptt_activate"} else {"ptt_deactivate"}}));
         }
     }
+    fn clear_voice_preflight(&mut self) {
+        self.voice_lifecycle.rejoin_cancel.cancel();
+        self.voice_lifecycle.request_pending = false;
+        self.voice_lifecycle.join_wait = None;
+        self.voice_lifecycle.pending_views.clear();
+        self.voice_lifecycle.view_intents.clear();
+        self.voice_lifecycle.request_channel.clear();
+        self.voice_lifecycle.request_guild.clear();
+        self.state.voice_connecting = false;
+        self.pending_video = false;
+        self.refresh_call();
+    }
     pub(super) async fn voice_failed(&mut self, action: &UiAction) {
         if action.kind == "__voice-data" && action.id == "call-source-picker" {
             self.complete_call_source_inventory(action, Err("Falló el inventario local.".into()));
@@ -1128,15 +1218,7 @@ impl Controller {
         if action.kind == "__voice-preflight"
             && action.extra.parse::<u64>().ok() == Some(self.voice_attempt)
         {
-            self.voice_lifecycle.rejoin_cancel.cancel();
-            self.voice_lifecycle.request_pending = false;
-            self.voice_lifecycle.join_wait = None;
-            self.voice_lifecycle.pending_views.clear();
-            self.voice_lifecycle.view_intents.clear();
-            self.voice_lifecycle.request_channel.clear();
-            self.state.voice_connecting = false;
-            self.pending_video = false;
-            self.refresh_call();
+            self.clear_voice_preflight();
         } else {
             let meta: Value = serde_json::from_str(&action.extra).unwrap_or_default();
             if meta["media"].as_u64() == Some(self.voice_lifecycle.media_epoch)
@@ -1243,6 +1325,10 @@ impl Controller {
         action: UiAction,
         value: Value,
     ) -> Result<(), String> {
+        if action.kind == "__voice-data" && action.id.starts_with("soundboard-") {
+            self.board_complete(&action, value);
+            return Ok(());
+        }
         if action.kind=="__voice-data" && matches!(action.id.as_str(),"opened"|"receiver-opened") {
             let receiver=action.id=="receiver-opened";
             let meta:Value=serde_json::from_str(&action.extra).unwrap_or_default();
@@ -1256,6 +1342,11 @@ impl Controller {
             let mut done=action;done.id=if receiver {"receiver-prepared"} else {"prepared"}.into();
             let mut commands=vec![("setVideoVisible",json!({"visible":self.voice_lifecycle.video_visible!=Some(false)}))];
             if receiver {commands.push(("configureReceiver",self.receiver_parameters()));}
+            if !receiver && opened.is_ok() {
+                if let Some(progress) = &self.voice_lifecycle.opening_progress {
+                    progress.next_command(Instant::now());
+                }
+            }
             self.launch_owned_close(done,prepare_opened(slot,opened,commands));
             return Ok(());
         }
@@ -1275,12 +1366,10 @@ impl Controller {
             if action.extra.parse::<u64>().ok() != Some(self.voice_lifecycle.media_epoch) {
                 return Ok(());
             }
-            let opened = self
-                .voice_lifecycle
-                .opening
-                .take()
-                .and_then(|slot| slot.lock().unwrap().take())
-                .ok_or("El servicio multimedia no confirmó su inicio.")?;
+            self.voice_lifecycle.opening_progress = None;
+            let Some(slot) = self.voice_lifecycle.opening.take() else { return Ok(()); };
+            let opened = slot.lock().unwrap().take()
+                .unwrap_or_else(|| Err("El servicio multimedia no confirmó su inicio.".into()));
             match opened {
                 Ok(opened) => {
                     self.state.voice_available = b(&opened.capabilities, "voice");
@@ -1297,24 +1386,34 @@ impl Controller {
                         self.data("devices", inventory_failure(&error));
                     }
                     self.voice_lifecycle.resume.clear();
-                    self.voice_lifecycle.request_pending = false;
-                    self.voice_lifecycle.join_wait = None;
-                    self.voice_lifecycle.request_channel.clear();
-                    self.state.voice_connecting = false;
-                    self.state.voice_available = false;
+                    if joining_voice {
+                        self.clear_voice_preflight();
+                    }
+                    self.state.voice_available = MediaBridge::is_available(&self.root);
                     self.refresh_call();
                     return Err(error);
                 }
             }
             let actions = self.voice_lifecycle.resume.drain(..).collect::<Vec<_>>();
+            let mut failure = None;
             for next in actions {
-                if next.kind == "__voice-requested" {
-                    Box::pin(self.voice_complete(next, json!({"ok":true,"result":{}}))).await?;
+                // A stale device/preview action must not discard an independent join.
+                let joining = next.kind == "__voice-requested";
+                let result = if joining {
+                    Box::pin(self.voice_complete(next, json!({"ok":true,"result":{}}))).await
                 } else {
-                    Box::pin(self.media_action(&next)).await?;
+                    Box::pin(self.media_action(&next)).await.map(|_| ())
+                };
+                if let Err(error) = result {
+                    if joining {
+                        self.report_voice_error(&error);
+                        failure = Some(error);
+                    } else {
+                        failure.get_or_insert(error);
+                    }
                 }
             }
-            return Ok(());
+            return failure.map_or(Ok(()), Err);
         }
         // Enumeration is scoped to its own request and media host, not to a
         // call attempt: joining a call must not strand settings in Loading.
@@ -1378,10 +1477,13 @@ impl Controller {
             }
             next.text = info.to_string();
             if self.media.is_none() {
-                self.wait_voice_join(VoiceJoinPhase::MediaHost, 20);
+                self.wait_voice_join(VoiceJoinPhase::MediaHost, MediaHostProgress::total_timeout().as_secs());
                 self.state.call_status_label="Preparando el motor local de voz…".into();
                 self.refresh_call();
-                self.queue_media(next).await?;
+                if let Err(error) = self.queue_media(next).await {
+                    self.clear_voice_preflight();
+                    return Err(error);
+                }
             } else {
                 Box::pin(self.voice_complete(next, json!({"ok":true,"result":{}}))).await?;
             }
@@ -1441,6 +1543,12 @@ impl Controller {
                 self.refresh_call();
                 return Err("Los permisos o el contexto del canal de voz cambiaron antes de conectar.".into());
             }
+            // The Gateway may have gone offline during a cold media startup.
+            // No join was written yet, so do not arm ringing or schedule a leave.
+            let Some(gateway) = self.gateway.clone().filter(|g| g.is_ready() && !self.transport_suspended()) else {
+                self.clear_voice_preflight();
+                return Err("La conexión con Discord cambió durante el inicio de voz. Vuelve a unirte cuando se restablezca.".into());
+            };
             self.voice_channel = action.id.clone();
             self.wait_voice_join(VoiceJoinPhase::Gateway, 15);
             self.voice_guild = guild;
@@ -1501,7 +1609,6 @@ impl Controller {
             }
             self.prepare_private_call(&info["recipients"]);
             self.refresh_call();
-            let gateway = self.gateway.clone().ok_or("Gateway no disponible.")?;
             let command = self.voice_state_update(false);
             self.voice_lifecycle.gateway_voice_audio = Some(self.gateway_audio());
             let mut done = UiAction::id("__voice-requested", "gateway");
@@ -2027,6 +2134,7 @@ impl Controller {
         self.stop_voice_internal(true).await;
     }
     async fn stop_voice_internal(&mut self, leave: bool) {
+        self.voice_lifecycle.board.reset();
         let membership_gone = self.voice_membership_gone();
         self.voice_lifecycle.rejoin_cancel.cancel();
         self.voice_lifecycle.rejoin = None;
@@ -2090,6 +2198,7 @@ impl Controller {
         self.voice_lifecycle.pending_ring.clear();
         self.voice_lifecycle.resume.clear();
         self.voice_lifecycle.opening_cancel.cancel();
+        self.voice_lifecycle.opening_progress = None;
         self.voice_lifecycle.opening_cancel=tokio_util::sync::CancellationToken::new();
         if let Some(slot)=self.voice_lifecycle.opening.take() {
             if let Some(Ok(opened))=slot.lock().unwrap().take() {
@@ -2759,6 +2868,10 @@ impl Controller {
         Ok(())
     }
     pub(super) async fn media_action(&mut self, action: &UiAction) -> Result<bool, String> {
+        if action.kind.starts_with("soundboard-") {
+            self.board_action(action);
+            return Ok(true);
+        }
         if self.input_diagnostic_action(action)?{return Ok(true);}
         match action.kind.as_str() {
             "call-source-cancel" | "call-source-preview" | "call-source-preview-stop" | "start-camera" | "start-share" => {
@@ -3267,6 +3380,10 @@ impl Controller {
         Ok(())
     }
     pub(super) async fn voice_dispatch(&mut self, kind: &str, value: &Value) -> Result<(), String> {
+        if kind == "VOICE_CHANNEL_EFFECT_SEND" {
+            self.board_effect(value);
+            return Ok(());
+        }
         self.incoming_media_dispatch(kind, value);
         match kind {
             "VOICE_STATE_UPDATE" => {
@@ -3384,6 +3501,9 @@ impl Controller {
                         return Ok(());
                     }
                     if channel == self.voice_channel {
+                        if let Some(suppressed) = value["suppress"].as_bool() {
+                            self.voice_lifecycle.board.suppressed = suppressed;
+                        }
                         if let Some(session)=value.get("session_id").and_then(Value::as_str).filter(|session|!session.is_empty() && session.len()<=512) {
                             self.voice_session = session.to_owned();
                         }
@@ -3396,7 +3516,7 @@ impl Controller {
                 if self.voice_channel.is_empty() {
                     return Ok(());
                 }
-                if !self.voice_guild.is_empty() && s(value, "guild_id") != self.voice_guild {
+                if s(value, "guild_id") != self.voice_guild {
                     return Ok(());
                 }
                 if self.voice_guild.is_empty()
@@ -4403,6 +4523,7 @@ impl Controller {
             if self.state.voice_encryption_ready&&!self.state.call_pending_invitees.is_empty(){self.state.call_status_label.push_str(" · Esperando participantes");}
         }
         let (connect, speak, video) = self.voice_permissions();
+        self.board_sync();
         self.data("voice-permissions", json!({"connect":connect,"speak":speak,"video":video}));
         self.state.camera_available &= video;
         self.state.screen_available &= video;
@@ -4873,6 +4994,55 @@ mod tests {
         c.resume_pending_views().await.unwrap();
         wait_calls(&calls,1).await;
         assert_eq!(c.voice_lifecycle.last_permissions,Some((true,false,false)));
+    }
+    #[tokio::test]
+    async fn cold_preparation_isolates_preview_failure_and_rechecks_gateway_before_join() {
+        for kind in ["dm", "group", "voice"] {
+            for lost in [false, true] {
+                let (mut c, _, mut replies) = target();
+                c.voice_channel.clear();
+                c.voice_session.clear();
+                c.api = Some(Api::new("SYNTHETIC-OFFLINE-ONLY-NOT-A-USER-ACCOUNT".into()).unwrap());
+                let (gateway, mut wire, task) = GatewayHandle::offline_recorder(c.api.as_ref().unwrap().safety());
+                c.gateway = Some(gateway.clone());
+                let item = NavItem { id: "200".into(), kind: kind.into(), ..Default::default() };
+                if kind == "voice" {
+                    guild_permissions_fixture(&mut c, (1<<10)|(1<<20)|(1<<21));
+                    c.state.channels.push(item);
+                } else {
+                    c.state.direct_messages.push(item);
+                    c.voice_lifecycle.preflight_fixture = Some(("200".into(), json!({"ringable":true})));
+                }
+                let slot: OpenSlot = Arc::new(Mutex::new(None));
+                c.voice_lifecycle.opening = Some(slot.clone());
+                c.voice_lifecycle.resume.push_back(UiAction::new("start-camera-preview"));
+                c.join_voice("200", false).await.unwrap();
+                reply(&mut c,&mut replies).await.unwrap();
+                assert!(c.voice_lifecycle.request_pending && wire.try_recv().is_err());
+                let (media,_) = MediaBridge::fake(|_,_| panic!("unexpected native command"));
+                *slot.lock().unwrap()=Some(Ok(OpenedMedia{media,capabilities:json!({"voice":true})}));
+                let mut ready=UiAction::id("__voice-data","prepared");
+                ready.extra=c.voice_lifecycle.media_epoch.to_string();
+                if lost {gateway.stop();}
+                let error=c.voice_complete(ready.clone(),Value::Null).await.unwrap_err();
+                c.voice_complete(ready,Value::Null).await.unwrap();
+                assert!(!c.voice_lifecycle.request_pending && c.voice_lifecycle.resume.is_empty());
+                if lost {
+                    assert!(error.contains("Discord") && c.state.voice_error.contains("Discord"));
+                    assert!(c.voice_channel.is_empty() && !c.state.voice_connecting);
+                    assert!(c.voice_lifecycle.leaving.is_none() && c.voice_lifecycle.pending_ring.is_empty());
+                } else {
+                    assert!(error.contains("cámara"));
+                    reply_named(&mut c,&mut replies,"gateway").await;
+                    let sent=tokio::time::timeout(Duration::from_secs(1),wire.recv()).await.unwrap().unwrap();
+                    assert_eq!(sent["op"],4);
+                    assert_eq!(sent["d"]["channel_id"],"200");
+                }
+                gateway.stop();
+                task.await.unwrap();
+                assert!(wire.try_recv().is_err());
+            }
+        }
     }
     #[tokio::test]
     async fn audio_controls_across_join_are_serialized_for_direct_group_and_guild_calls() {

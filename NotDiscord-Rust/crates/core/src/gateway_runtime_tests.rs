@@ -137,6 +137,38 @@ fn runner_with_signal(
     (task, gate, cancel, is_ready, output, commands)
 }
 
+#[tokio::test]
+async fn soundboard_dispatch_preserves_call_scope_and_effect_volume() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut limits = policy();
+    limits.hello = Duration::from_secs(2);
+    limits.ready = Duration::from_secs(2);
+    limits.connect = Duration::from_secs(2);
+    let (task, _, cancel, _, mut output, _commands) = runner(&listener, 32, limits);
+    let mut socket = loopback(&listener).await;
+    // This fixture validates dispatch, so keep heartbeat deadlines outside its budget.
+    let hello = json!({"op":10, "d":{"heartbeat_interval":10000}});
+    socket.send(Message::Text(hello.to_string().into())).await.unwrap();
+    assert_eq!(packet(&mut socket).await["op"], 2);
+    ready(&mut socket).await;
+    let effect = json!({"guild_id":"22", "channel_id":"30", "user_id":"40",
+        "sound_id":1, "sound_volume":0.6});
+    let packet = json!({"op":0,"s":8,"t":"VOICE_CHANNEL_EFFECT_SEND","d":effect});
+    socket.send(Message::Text(packet.to_string().into())).await.unwrap();
+    let data = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if let GatewayEvent::Dispatch { kind, data } = output.recv().await.unwrap()
+                && kind == "VOICE_CHANNEL_EFFECT_SEND"
+            {
+                break data;
+            }
+        }
+    }).await.unwrap();
+    cancel.cancel();
+    tokio::time::timeout(Duration::from_secs(2), task).await.unwrap().unwrap();
+    assert_eq!(data, effect);
+}
+
 #[test]
 fn closes_preserve_resume_reidentify_and_terminal_decisions() {
     assert_eq!(close_action(4000), CloseAction::Resume);
@@ -464,6 +496,9 @@ async fn continuous_incoming_data_cannot_starve_voice_commands_or_heartbeat_acks
                 .to_string()
                 .into(),
         );
+        // Both endpoints share one Tokio worker. Keep sending without sleeps,
+        // but let the synthetic peer service ACKs before its socket buffer fills.
+        let mut burst = 0;
         loop {
             let next = if ack_rx.try_recv().is_ok() {
                 Message::Text(json!({"op":11}).to_string().into())
@@ -471,6 +506,11 @@ async fn continuous_incoming_data_cannot_starve_voice_commands_or_heartbeat_acks
                 message.clone()
             };
             tokio::select! {biased;_=stop.cancelled()=>break,result=sink.send(next)=>if result.is_err(){break;}}
+            burst += 1;
+            if burst == 8 {
+                burst = 0;
+                tokio::task::yield_now().await;
+            }
         }
     });
     let (done, sent) = oneshot::channel();

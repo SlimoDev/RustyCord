@@ -1497,6 +1497,7 @@ impl NotDiscordUi {
             }
             Dialog::Settings => self.draw_appearance_settings(ctx, state, &mut open),
             Dialog::Sounds => self.draw_sound_settings(ctx, &mut open),
+            Dialog::Soundboard => self.draw_soundboard(ctx, state, &mut open),
             Dialog::Sources => {open=self.draw_source_selector(ctx,state);}
             Dialog::Cameras | Dialog::CamerasPreview => {open=self.draw_camera_selector(ctx,state,matches!(dialog,Dialog::CamerasPreview));}
             Dialog::Media => self.draw_media_settings(ctx, state),

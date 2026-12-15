@@ -28,6 +28,10 @@ static CAPTURE_GATE: std::sync::OnceLock<Arc<tokio::sync::Semaphore>> = std::syn
 static RECEIVER_GATE: std::sync::OnceLock<Arc<tokio::sync::Semaphore>> = std::sync::OnceLock::new();
 const MAX_RESPONSE: usize = 262144;
 const MAX_REQUEST: usize = 1024 * 1024;
+const HOST_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+const HOST_READY_TIMEOUT: Duration = Duration::from_secs(10);
+pub(crate) const HOST_HANDSHAKE_TIMEOUT: Duration = HOST_CONNECT_TIMEOUT.saturating_add(HOST_READY_TIMEOUT);
+pub(crate) const CONTROL_TIMEOUT: Duration = Duration::from_secs(35);
 // Video namespace zero is shared by every primary host. Diagnostics need a
 // distinct owner even when a replacement restarts its capture token at one.
 fn next_diagnostic_scope() -> u64 {
@@ -254,7 +258,7 @@ impl MediaBridge {
         let job = ProcessJob::attach(expected)?;
         tokio::select! {
             status=process.wait()=>return Err(early_host_exit(status)),
-            connected=tokio::time::timeout(Duration::from_secs(15),server.connect())=>{
+            connected=tokio::time::timeout(HOST_CONNECT_TIMEOUT,server.connect())=>{
                 connected.map_err(|_|"El host multimedia no respondió.")?.map_err(|_|"Se cerró el canal multimedia.")?;
             }
         }
@@ -269,7 +273,7 @@ impl MediaBridge {
         let mut reader = BufReader::new(read);
         let ready=tokio::select! {
             status=process.wait()=>return Err(early_host_exit(status)),
-            ready=tokio::time::timeout(Duration::from_secs(10),read_frame(&mut reader))=>{
+            ready=tokio::time::timeout(HOST_READY_TIMEOUT,read_frame(&mut reader))=>{
                 ready.map_err(|_|"El host multimedia no confirmó el inicio.")??.ok_or("El host multimedia se cerró.")?
             }
         };
@@ -732,7 +736,7 @@ fn media_rejection_message(rejection: MediaCommandRejection) -> &'static str {
 }
 async fn serve_scoped<R,W>(mut reader:BufReader<R>,mut writer:W,mut requests:mpsc::Receiver<Request>,events:events::Sender,frames:Option<SharedVideoFrames>,video_namespace:u64,diagnostic_scope:u64,mut video_failure:Option<oneshot::Receiver<String>>)->ControlExit
 where R:AsyncRead+Unpin,W:AsyncWrite+Unpin {
-    serve_scoped_deadline(reader,writer,requests,events,frames,video_namespace,diagnostic_scope,video_failure,Duration::from_secs(35)).await
+    serve_scoped_deadline(reader,writer,requests,events,frames,video_namespace,diagnostic_scope,video_failure,CONTROL_TIMEOUT).await
 }
 async fn serve_scoped_deadline<R,W>(mut reader:BufReader<R>,mut writer:W,mut requests:mpsc::Receiver<Request>,events:events::Sender,frames:Option<SharedVideoFrames>,video_namespace:u64,diagnostic_scope:u64,mut video_failure:Option<oneshot::Receiver<String>>,control_timeout:Duration)->ControlExit
 where R:AsyncRead+Unpin,W:AsyncWrite+Unpin {

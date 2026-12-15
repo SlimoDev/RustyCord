@@ -429,6 +429,66 @@ impl Api {
     pub async fn get_once_bounded(&self, path: &str, limit: usize) -> Result<Value, ServiceError> {
         self.request_attempts(Method::GET, path, None, None, 1, limit).await
     }
+    /// A single explicit selection, never a scan of the account's guilds.
+    pub async fn soundboard_sounds(&self, guild: &str) -> Result<Value, ServiceError> {
+        let path = if guild.is_empty() {
+            "soundboard-default-sounds".to_owned()
+        } else if soundboard_id(guild) {
+            format!("guilds/{guild}/soundboard-sounds")
+        } else {
+            return Err(ServiceError::new("El servidor de sonidos no es válido."));
+        };
+        let mut response = self.get_once_bounded(&path, 512 * 1024).await?;
+        if response.is_array() {
+            return Ok(response);
+        }
+        response.get_mut("items").filter(|items| items.is_array()).map(Value::take)
+            .ok_or_else(|| ServiceError::new("Discord devolvió un catálogo de sonidos no válido."))
+    }
+
+    /// Only sounds from another guild carry source_guild_id. One action, one POST.
+    pub async fn send_soundboard_sound(
+        &self, channel: &str, sound: &str, source: &str,
+    ) -> Result<Value, ServiceError> {
+        if !soundboard_id(channel) || !soundboard_id(sound)
+            || (!source.is_empty() && !soundboard_id(source))
+        {
+            return Err(ServiceError::new("El canal, el sonido o su origen no son válidos."));
+        }
+        let mut body = json!({"sound_id": sound});
+        if !source.is_empty() {
+            body["source_guild_id"] = json!(source);
+        }
+        self.request_attempts(
+            Method::POST, &format!("channels/{channel}/send-soundboard-sound"),
+            Some(body), None, 1, 64 * 1024,
+        ).await
+    }
+    pub async fn create_board_sound(
+        &self, guild: &str, name: &str, volume: f64, emoji: &str, bytes: Vec<u8>,
+    ) -> Result<Value, ServiceError> {
+        use base64::{Engine, engine::general_purpose::STANDARD};
+        let path = board_path(guild, None)?;
+        let mut body = board_fields(name, volume, emoji)?;
+        if bytes.is_empty() || bytes.len() > 512 * 1024 {
+            return Err(ServiceError::new("El sonido debe tener contenido y ocupar como máximo 512 KiB."));
+        }
+        let mime = board_audio_type(&bytes)
+            .ok_or_else(|| ServiceError::new("Selecciona un sonido MP3 u Ogg válido."))?;
+        body["sound"] = Value::String(format!("data:{mime};base64,{}", STANDARD.encode(bytes)));
+        self.request_attempts(Method::POST, &path, Some(body), None, 1, 64 * 1024).await
+    }
+    pub async fn edit_board_sound(
+        &self, guild: &str, id: &str, name: &str, volume: f64, emoji: &str,
+    ) -> Result<Value, ServiceError> {
+        let path = board_path(guild, Some(id))?;
+        let body = board_fields(name, volume, emoji)?;
+        self.request_attempts(Method::PATCH, &path, Some(body), None, 1, 64 * 1024).await
+    }
+    pub async fn delete_board_sound(&self, guild: &str, id: &str) -> Result<Value, ServiceError> {
+        let path = board_path(guild, Some(id))?;
+        self.request_attempts(Method::DELETE, &path, None, None, 1, 64 * 1024).await
+    }
     pub async fn send_sticker(
         &self, channel: &str, sticker: &str, nonce: &str,
     ) -> Result<Value, ServiceError> {
@@ -648,6 +708,68 @@ impl Api {
         result
     }
 }
+fn soundboard_id(id: &str) -> bool {
+    crate::parsing::valid_id(id) && !id.starts_with('0') && id.parse::<u64>().is_ok()
+}
+
+fn board_path(guild: &str, id: Option<&str>) -> Result<String, ServiceError> {
+    if !soundboard_id(guild) || id.is_some_and(|value| !soundboard_id(value)) {
+        return Err(ServiceError::new("El servidor o el sonido no son válidos."));
+    }
+    let path = format!("guilds/{guild}/soundboard-sounds");
+    Ok(match id {
+        Some(id) => format!("{path}/{id}"),
+        None => path,
+    })
+}
+
+fn board_fields(name: &str, volume: f64, emoji: &str) -> Result<Value, ServiceError> {
+    let name = name.trim();
+    let emoji = emoji.trim();
+    if !(2..=32).contains(&name.chars().count()) || name.chars().any(char::is_control) {
+        return Err(ServiceError::new("El nombre del sonido debe tener entre 2 y 32 caracteres."));
+    }
+    if !(0.0..=1.0).contains(&volume) {
+        return Err(ServiceError::new("El volumen del sonido debe estar entre 0 y 100 %."));
+    }
+    // Explicit nulls clear the previous emoji, including when switching its kind.
+    let mut fields = json!({"name":name,"volume":volume,"emoji_id":null,"emoji_name":null});
+    if !emoji.is_empty() {
+        if emoji.len() > 10 && soundboard_id(emoji) {
+            fields["emoji_id"] = json!(emoji);
+        } else if !emoji.is_ascii() && emoji.chars().count() <= 32
+            && !emoji.chars().any(|c| c.is_control() || c.is_whitespace())
+        {
+            fields["emoji_name"] = json!(emoji);
+        } else {
+            return Err(ServiceError::new("Usa un emoji Unicode o el identificador del emoji."));
+        }
+    }
+    Ok(fields)
+}
+
+// Check the container before base64 encoding. Full codec and duration checks
+// belong to the decoder and Discord, never to the user-provided extension.
+fn board_audio_type(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.starts_with(b"OggS\0") {
+        let packet = bytes.get(27 + usize::from(*bytes.get(26)?)..)?;
+        return (packet.starts_with(b"OpusHead") || packet.starts_with(b"\x01vorbis"))
+            .then_some("audio/ogg");
+    }
+    let mut frame = bytes;
+    if bytes.starts_with(b"ID3") {
+        let size = bytes.get(6..10)?.iter().try_fold(0usize, |n, &b| {
+            (b < 128).then_some(n * 128 + usize::from(b))
+        })?;
+        let footer = if bytes[3] == 4 && bytes[5] & 0x10 != 0 { 10 } else { 0 };
+        frame = bytes.get(10 + size + footer..)?;
+    }
+    // MPEG 1, 2 or 2.5 Layer III, valid bitrate and sampling frequency.
+    (frame.len() > 4 && frame[0] == 0xff && frame[1] & 0xe6 == 0xe2
+        && frame[1] & 0x18 != 0x08 && frame[2] & 0xf0 != 0xf0
+        && frame[2] & 0x0c != 0x0c).then_some("audio/mpeg")
+}
+
 pub fn validate_route(base: &Url, path: &str) -> Result<Url, ServiceError> {
     if path.len() > 8192
         || path.starts_with('/')
@@ -734,6 +856,7 @@ mod tests {
     };
 
     struct FixtureReply {
+        expected_request: Option<(&'static str, Option<Value>)>,
         status: u16,
         headers: Vec<(&'static str, &'static str)>,
         body: &'static str,
@@ -745,6 +868,7 @@ mod tests {
     impl FixtureReply {
         fn new(status: u16, body: &'static str) -> Self {
             Self {
+                expected_request: None,
                 status,
                 body,
                 headers: Vec::new(),
@@ -820,6 +944,13 @@ mod tests {
                         assert!(n > 0 && bytes.len() + n < 1024 * 1024);
                         bytes.extend_from_slice(&buffer[..n]);
                     }
+                    if let Some((line, expected_body)) = reply.expected_request {
+                        assert_eq!(headers.lines().next(), Some(line));
+                        let actual_body = (length > 0).then(|| {
+                            serde_json::from_slice::<Value>(&bytes[header_end..]).unwrap()
+                        });
+                        assert_eq!(actual_body, expected_body);
+                    }
                     server_count.fetch_add(1, Ordering::SeqCst);
                     server_seen.notify_one();
                     if let Some(release) = reply.release {
@@ -893,6 +1024,98 @@ mod tests {
             assert!(validate_route(&base, path).is_err(), "{path}")
         }
         assert!(validate_route(&base, "channels/1/messages?content=hello%3Aworld").is_ok())
+    }
+    #[tokio::test]
+    async fn soundboard_catalogues_and_playback_use_distinct_routes_and_scoped_payloads() {
+        let mut defaults = FixtureReply::new(200, r#"[{"sound_id":"1"}]"#);
+        defaults.expected_request = Some(("get /api/v9/soundboard-default-sounds http/1.1", None));
+        let mut guild = FixtureReply::new(200, r#"{"items":[{"sound_id":"70"}]}"#);
+        guild.expected_request = Some(("get /api/v9/guilds/42/soundboard-sounds http/1.1", None));
+        let play = "post /api/v9/channels/55/send-soundboard-sound http/1.1";
+        let mut local = FixtureReply::new(204, "");
+        local.expected_request = Some((play, Some(json!({"sound_id":"1"}))));
+        let mut external = FixtureReply::new(204, "");
+        external.expected_request = Some((play, Some(json!({"sound_id":"70","source_guild_id":"42"}))));
+        let server = FixtureServer::new(vec![defaults, guild, local, external]).await;
+        let api = server.api();
+        assert_eq!(api.soundboard_sounds("").await.unwrap(), json!([{"sound_id":"1"}]));
+        assert_eq!(api.soundboard_sounds("42").await.unwrap(), json!([{"sound_id":"70"}]));
+        api.send_soundboard_sound("55", "1", "").await.unwrap();
+        api.send_soundboard_sound("55", "70", "42").await.unwrap();
+        assert_eq!(server.count.load(Ordering::SeqCst), 4);
+    }
+    #[tokio::test]
+    async fn soundboard_management_limits_writes_to_one_guild_and_clears_old_emoji() {
+        let mut create = FixtureReply::new(200, r#"{"sound_id":"70"}"#);
+        create.expected_request = Some(("post /api/v9/guilds/42/soundboard-sounds http/1.1",
+            Some(json!({"name":"Hola","volume":0.5,"emoji_id":null,"emoji_name":"👋",
+                "sound":"data:audio/mpeg;base64,//uQZAA="}))));
+        let edit_path = "patch /api/v9/guilds/42/soundboard-sounds/70 http/1.1";
+        let mut custom = FixtureReply::new(200, "{}");
+        custom.expected_request = Some((edit_path, Some(json!({"name":"Eco","volume":1.0,
+            "emoji_id":"123456789012","emoji_name":null}))));
+        let mut clear = FixtureReply::new(200, "{}");
+        clear.expected_request = Some((edit_path, Some(json!({"name":"Eco","volume":0.0,
+            "emoji_id":null,"emoji_name":null}))));
+        let mut delete = FixtureReply::new(204, "");
+        delete.expected_request = Some(("delete /api/v9/guilds/42/soundboard-sounds/70 http/1.1", None));
+        let server = FixtureServer::new(vec![create, custom, clear, delete]).await;
+        let api = server.api();
+        let frame = vec![0xff, 0xfb, 0x90, 0x64, 0];
+        assert!(api.delete_board_sound("", "70").await.is_err());
+        assert!(api.delete_board_sound("42", "../7").await.is_err());
+        assert!(api.edit_board_sound("42", "70", "x", 0.2, "").await.is_err());
+        assert!(api.edit_board_sound("42", "70", "Hola", f64::NAN, "").await.is_err());
+        let mut large = frame.clone();
+        large.resize(512 * 1024 + 1, 0);
+        assert!(api.create_board_sound("42", "Hola", 0.5, "", large).await.is_err());
+        assert_eq!(server.count.load(Ordering::SeqCst), 0);
+        let created = api.create_board_sound("42", "Hola", 0.5, "👋", frame).await.unwrap();
+        assert_eq!(created["sound_id"], "70");
+        api.edit_board_sound("42", "70", "Eco", 1.0, "123456789012").await.unwrap();
+        api.edit_board_sound("42", "70", "Eco", 0.0, "").await.unwrap();
+        api.delete_board_sound("42", "70").await.unwrap();
+        assert_eq!(server.count.load(Ordering::SeqCst), 4);
+    }
+    #[test]
+    fn soundboard_audio_header_handles_tags_and_ogg_packet_boundaries() {
+        assert_eq!(board_audio_type(b"ID3\x04\0\0\0\0\0\x02XY\xff\xfb\x90\x64\0"), Some("audio/mpeg"));
+        assert_eq!(board_audio_type(b"ID3\x04\0\0\0\0\0\x20"), None);
+        assert_eq!(board_audio_type(b"OggS\0"), None);
+        let mut ogg = vec![0; 28];
+        ogg[..4].copy_from_slice(b"OggS");
+        ogg[26] = 1;
+        ogg[27] = 8;
+        ogg.extend_from_slice(b"OpusHead");
+        assert_eq!(board_audio_type(&ogg), Some("audio/ogg"));
+        ogg[26] = 255;
+        assert_eq!(board_audio_type(&ogg), None);
+    }
+    #[tokio::test]
+    async fn soundboard_rejects_bad_context_and_never_replays_an_unconfirmed_effect() {
+        let server = FixtureServer::new(vec![
+            FixtureReply::new(200, r#"{"items":null}"#),
+            FixtureReply::new(503, "{}"),
+            FixtureReply::new(204, ""),
+        ]).await;
+        let api = server.api();
+        for bad in ["../1", "0", "01", "18446744073709551616"] {
+            assert!(api.soundboard_sounds(bad).await.is_err());
+            assert!(api.send_soundboard_sound(bad, "1", "").await.is_err());
+            assert!(api.send_soundboard_sound("55", bad, "").await.is_err());
+            assert!(api.send_soundboard_sound("55", "1", bad).await.is_err());
+        }
+        api.set_transport_available(false);
+        assert_eq!(api.send_soundboard_sound("55", "1", "").await.unwrap_err().kind,
+            ErrorKind::TransportUnavailable);
+        assert_eq!(server.count.load(Ordering::SeqCst), 0);
+        api.set_transport_available(true);
+        assert!(api.soundboard_sounds("42").await.is_err());
+        for _ in 0..2 {
+            assert_eq!(api.send_soundboard_sound("55", "1", "").await.unwrap_err().kind,
+                ErrorKind::OutcomeUnknown);
+        }
+        assert_eq!(server.count.load(Ordering::SeqCst), 2);
     }
     #[tokio::test]
     async fn audited_writes_encode_utf8_without_leaking_headers_or_bypassing_deduplication() {

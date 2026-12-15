@@ -36,6 +36,7 @@ impl Controller {
     }
     pub(super) fn sync_transport_gate(&mut self) {
         let suspended = self.transport_suspended();
+        self.board_sync();
         if let Some(api) = &self.api { api.set_transport_available(!suspended); }
         // A voice/viewer lease holds optional admission without pretending that
         // valid Gateway authority or already emitted reads were lost.

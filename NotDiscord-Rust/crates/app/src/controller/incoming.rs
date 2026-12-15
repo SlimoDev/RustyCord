@@ -803,7 +803,8 @@ impl Controller {
                 self.decorate_dms();
                 self.publish();
             }
-            "VOICE_STATE_UPDATE"
+            "VOICE_CHANNEL_EFFECT_SEND"
+            | "VOICE_STATE_UPDATE"
             | "VOICE_SERVER_UPDATE"
             | "STREAM_CREATE"
             | "STREAM_UPDATE"

@@ -1,5 +1,5 @@
-//! Bounded local event audio. No network, account or capture device is used.
-//! A lazy worker submits at most one complete effect and one complete ring.
+//! Event audio stays local. Only the soundboard fetches public Discord clips.
+//! Its cancellable output is independent of notifications and ringing.
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, VecDeque},
@@ -13,6 +13,8 @@ use windows::Win32::{
     System::Threading::{CreateEventW, ResetEvent, WaitForMultipleObjects},
 };
 pub mod import;
+mod soundboard;
+pub(crate) use soundboard::SoundboardPlayer;
 mod playback;
 mod clip_output;
 
@@ -409,6 +411,38 @@ fn local_sound_path(path: &Path) -> Result<PathBuf, String> {
         return Err("Selecciona un archivo WAV en un disco local.".into());
     }
     Ok(resolved)
+}
+/// Validate exactly the bytes selected for upload. Never reopen the path
+/// after decoding and never upload the normalized local playback copy.
+pub(crate) fn read_board_upload(path: &Path) -> Result<Vec<u8>, String> {
+    use std::{io::Read, os::windows::fs::MetadataExt};
+    const MAX_BYTES: u64 = 512 * 1024;
+    let bad_path = "Selecciona un archivo MP3 u OGG/Vorbis normal de un disco local.";
+    let path = local_sound_path(path).map_err(|_| bad_path)?;
+    let ext = path.extension().and_then(|s| s.to_str()).ok_or(bad_path)?;
+    let ogg = ext.eq_ignore_ascii_case("ogg");
+    if !ogg && !ext.eq_ignore_ascii_case("mp3") {
+        return Err(bad_path.into());
+    }
+    let input = std::fs::File::open(&path).map_err(|_| bad_path)?;
+    let meta = input.metadata().map_err(|_| bad_path)?;
+    if !meta.is_file() || meta.file_attributes() & 0x400 != 0 {
+        return Err(bad_path.into());
+    }
+    if !(1..=MAX_BYTES).contains(&meta.len()) {
+        return Err("El sonido debe contener audio y ocupar como máximo 512 KiB.".into());
+    }
+    let mut bytes = Vec::with_capacity(meta.len() as usize);
+    input.take(MAX_BYTES + 1).read_to_end(&mut bytes).map_err(|_| "No se pudo leer el sonido.")?;
+    if bytes.len() as u64 != meta.len() {
+        return Err("El sonido cambió al leerlo. Vuelve a seleccionarlo.".into());
+    }
+    if ogg != bytes.starts_with(b"OggS") {
+        return Err("La extensión no coincide con el formato del sonido.".into());
+    }
+    import::decode_soundboard(bytes.clone(), &tokio_util::sync::CancellationToken::new())
+        .map_err(|_| "Usa un MP3 u OGG/Vorbis válido de hasta 5,2 segundos.")?;
+    Ok(bytes)
 }
 fn read_clip(path: &Path, event: SoundEvent) -> Result<Clip, String> {
     use std::io::Read;
