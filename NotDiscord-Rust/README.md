@@ -1,8 +1,10 @@
-# NotDiscord Rust 0.29.0
+# NotDiscord Rust 0.30.0
 
-[Descargar el instalador de NotDiscord 0.29.0 para Windows x64](https://github.com/SlimoDev/RustyCord/releases/download/NotDiscord-v0.29.0/NotDiscord-Setup-0.29.0.exe). También está disponible desde **Buscar actualizaciones**. El [acta de publicación](evidence/publication-0.29.0.json) identifica el commit compilado, el SHA-256 de la descarga y las comprobaciones realizadas.
+[Descargar el instalador de NotDiscord 0.30.0 para Windows x64](https://github.com/SlimoDev/RustyCord/releases/download/NotDiscord-v0.30.0/NotDiscord-Setup-0.30.0.exe). También está disponible desde **Buscar actualizaciones**. El [acta de publicación](evidence/publication-0.30.0.json) identifica el commit compilado, el SHA-256 de la descarga y las comprobaciones realizadas.
 
 Versión principal para Windows en Rust, rama `NotDiscord`. NotDiscord+ conserva su versión anterior en `codex/notdiscord-plus`; esta entrega no actualiza su rama ni su paquete.
+
+0.30.0 añade **Descargar** a los archivos adjuntos en ambos estilos. Elige **Reproducir** para ver vídeos o escuchar audios compatibles en una ventana de NotDiscord. Puedes leer texto y revisar el código de un HTML sin ejecutar scripts. Consulta los [formatos y límites](docs/adjuntos-0.30.0.md).
 
 0.29.0 incorpora el **Panel de sonidos** en los controles de llamada de ambos estilos. Pulsa el icono de ondas para buscar, escuchar en privado, marcar favoritos o enviar un efecto. El volumen del panel solo afecta a lo que oyes. Con permisos puedes administrar los sonidos del servidor de la llamada. La entrada en frío ahora distingue el tiempo de inicio del motor de cada paso de configuración y conserva la solicitud de voz si falla una vista previa. Consulta las [pruebas y límites](docs/voz-sonidos-0.29.0.md).
 

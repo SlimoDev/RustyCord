@@ -1,10 +1,12 @@
 # Versiones e instalación de NotDiscord
 
-El actualizador ofrece [NotDiscord 0.29.0 para Windows x64](https://github.com/SlimoDev/RustyCord/releases/tag/NotDiscord-v0.29.0). El [acta de publicación](../evidence/publication-0.29.0.json) registra el tamaño y el SHA-256 verificados antes de anunciar el instalador.
+El actualizador ofrece [NotDiscord 0.30.0 para Windows x64](https://github.com/SlimoDev/RustyCord/releases/tag/NotDiscord-v0.30.0). El [acta de publicación](../evidence/publication-0.30.0.json) registra el tamaño y el SHA-256 verificados antes de anunciar el instalador.
 
 Esta entrega actualiza sólo **NotDiscord estándar**. NotDiscord+ conserva su rama,
 ejecutable y accesos directos anteriores; todavía no participa en el actualizador
 ni en la configuración y exclusión bidireccionales nuevas.
+
+0.30.0 añade **Descargar** a los archivos adjuntos en ambos estilos. Elige **Reproducir** para ver vídeos o escuchar audios compatibles en una ventana de NotDiscord. Puedes leer texto y revisar el código de un HTML sin ejecutar scripts. Consulta los [formatos y límites](adjuntos-0.30.0.md).
 
 0.29.0 incorpora el **Panel de sonidos** en los controles de llamada de ambos estilos. Pulsa el icono de ondas para buscar, escuchar en privado, marcar favoritos o enviar un efecto. El volumen del panel solo afecta a lo que oyes. Con permisos puedes administrar los sonidos del servidor de la llamada. La entrada en frío ahora distingue el tiempo de inicio del motor de cada paso de configuración y conserva la solicitud de voz si falla una vista previa. Consulta las [pruebas y límites](voz-sonidos-0.29.0.md).
 
