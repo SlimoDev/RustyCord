@@ -90,27 +90,25 @@ impl NotDiscordUi {
                                 ui.add_enabled(false, egui::Button::new(format!("{label} ▾")))
                                     .on_disabled_hover_text(format!("{INTERACTION_NOTE}\n{}", component.text));
                             }
-                            11 | 12 => {
+                            11..=13 => {
                                 let duplicate = shown_media.iter().any(|known| notdiscord_core::parsing::same_media_resource(known, &component.url));
                                 if !component.url.is_empty() { shown_media.push(&component.url); }
                                 if duplicate { return; }
-                                if component.spoiler {
-                                    ui.collapsing("Mostrar contenido oculto", |ui| self.component_media(ui, component, message));
-                                } else { self.component_media(ui, component, message); }
-                            }
-                            13 => {
-                                if gif_url(&component.url) || component_animation(component, message).is_some() {
-                                    let duplicate = shown_media.iter().any(|known|
-                                        notdiscord_core::parsing::same_media_resource(known, &component.url));
-                                    if duplicate { return; }
-                                    shown_media.push(&component.url);
-                                    if component.spoiler {
-                                        ui.collapsing("Mostrar contenido oculto", |ui| self.component_media(ui, component, message));
-                                    } else { self.component_media(ui, component, message); }
-                                } else {
-                                    let name = if component.text.is_empty() { "Archivo adjunto" } else { &component.text };
-                                    self.received_link(ui, name, &component.url, false);
-                                }
+                                let mut draw = |ui: &mut egui::Ui| {
+                                    if let Some(a) = message.attachments.iter().find(|a|
+                                        notdiscord_core::parsing::attachment_matches_url(a,&component.url)) {
+                                        let image = super::super::attachment_files::is_image(a);
+                                        if image { self.component_media(ui, component, message); }
+                                        self.received_file(ui,message,a,state,image);
+                                    } else if component.kind != 13 || gif_url(&component.url) {
+                                        self.component_media(ui,component,message);
+                                    } else {
+                                        let name = if component.text.is_empty() { "Archivo adjunto" } else { &component.text };
+                                        self.received_link(ui, name, &component.url, false);
+                                    }
+                                };
+                                if component.spoiler { ui.collapsing("Mostrar contenido oculto",draw); }
+                                else { draw(ui); }
                             }
                             14 => { ui.separator(); }
                             _ => {

@@ -653,7 +653,7 @@ pub fn media_identity(value: &str) -> Option<String> {
     }
     let segments = url.path_segments()?.collect::<Vec<_>>();
     if matches!(url.host_str(), Some("cdn.discordapp.com" | "media.discordapp.net"))
-        && segments.len() == 4 && segments[0] == "attachments" && valid_id(segments[1])
+        && segments.len() == 4 && matches!(segments[0], "attachments" | "ephemeral-attachments") && valid_id(segments[1])
         && valid_id(segments[2]) && !segments[3].is_empty() {
         let mut query = url.query_pairs().filter(|(key, _)| !["ex", "is", "hm"].iter().any(|auth| key.eq_ignore_ascii_case(auth)))
             .map(|(key, value)| (key.into_owned(), value.into_owned())).collect::<Vec<_>>();
@@ -667,6 +667,13 @@ pub fn media_identity(value: &str) -> Option<String> {
 }
 pub fn same_media_resource(left: &str, right: &str) -> bool {
     !left.is_empty() && (left == right || media_identity(left).zip(media_identity(right)).is_some_and(|(a, b)| a == b))
+}
+/// A file component may reference the original while chat renders a transformed
+/// proxy. Keep these aliases out of the image cache's rendition identity.
+pub fn attachment_matches_url(file: &ChatAttachment, candidate: &str) -> bool {
+    !candidate.is_empty() && (same_media_resource(&file.url, candidate)
+        || file.download_url.as_deref().is_some_and(|url| same_media_resource(url, candidate))
+        || file.animated && media_descriptor(file).matches_url(candidate))
 }
 /// One logical medium and its metadata-proven download aliases. A public page,
 /// poster and animation rendition are different URLs, not three UI cards.
@@ -794,12 +801,26 @@ pub fn opaque_discord_attachment(value: &str) -> bool {
     })
 }
 
+fn original_attachment_url(id: &str, original: &str) -> Option<String> {
+    if !valid_id(id) || !safe_media_url(original) { return None; }
+    let url = url::Url::parse(original).ok()?;
+    if !matches!(url.host_str(), Some("cdn.discordapp.com" | "media.discordapp.net")) { return None; }
+    let mut path = url.path_segments()?;
+    (matches!(path.next(), Some("attachments" | "ephemeral-attachments"))
+        && path.next().is_some_and(valid_id)
+        && path.next() == Some(id)
+        && path.next().is_some_and(|name| !name.is_empty())
+        && path.next().is_none()).then(|| original.to_owned())
+}
+
 pub fn attachments(value: &Value) -> Vec<ChatAttachment> {
     items(value)
         .iter()
         .take(20)
         .map(|v| {
+            let id = s(v, "id");
             let original = s(v, "url");
+            let download_url = original_attachment_url(&id, &original);
             let proxy = s(v, "proxy_url");
             let ct = s(v, "content_type");
             let gif_mime = ct.split(';').next().is_some_and(|mime| mime.trim().eq_ignore_ascii_case("image/gif"));
@@ -825,7 +846,8 @@ pub fn attachments(value: &Value) -> Vec<ChatAttachment> {
                 ct
             };
             ChatAttachment {
-                id: s(v, "id"),
+                id,
+                download_url,
                 name: s(v, "filename"),
                 url: chosen.clone(),
                 content_type: Some(ct),
@@ -1300,7 +1322,18 @@ pub fn update_message(previous: &ChatMessage, value: &Value) -> ChatMessage {
     if update_files && (display.get("components").is_some() || display.get("embeds").is_some()) {
         let mut components: Vec<_> = previous.components.iter().filter(|component|
             !component.from_embed && display.get("components").is_none()).cloned().collect();
-        components.extend(message_components(&display["components"], display));
+        // A component-only update can still refer to an attachment by filename or ID.
+        // An explicit empty attachment list, however, removes all previous references.
+        let retained;
+        let component_files = if let Some(files) = display.get("attachments") {
+            files
+        } else {
+            retained = Value::Array(m.attachments.iter().filter(|a| valid_id(&a.id)).take(20)
+                .map(|a| serde_json::json!({"id":a.id,"filename":a.name,
+                    "url":a.download_url.as_deref().unwrap_or(&a.url)})).collect());
+            &retained
+        };
+        components.extend(message_rich::components_with_files(&display["components"], display, component_files));
         components.extend(previous.components.iter().filter(|component|
             component.from_embed && display.get("embeds").is_none()).cloned());
         m.components = message_rich::bound_components(components);
@@ -1414,6 +1447,64 @@ pub fn order_dms(items: &mut [NavItem]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn original_attachment_downloads_stay_distinct_from_rendered_proxies() {
+        for (name, mime, width, height) in [
+            ("voice.ogg","audio/ogg",0,0),
+            ("clip.mp4","video/mp4",1920,1080),
+            ("index.html","text/html; charset=utf-8",0,0),
+        ] {
+            let raw = format!("https://cdn.discordapp.com/attachments/10/20/{name}?ex=ffffffff&hm=original");
+            let proxy = format!("https://media.discordapp.net/attachments/10/20/{name}?width=320&hm=preview");
+            let parsed = message(&json!({"id":"30","channel_id":"10","attachments":[{
+                "id":"20","filename":name,"url":raw,"proxy_url":proxy,"content_type":mime,
+                "width":width,"height":height,"size":73452
+            }]}));
+            let file = &parsed.attachments[0];
+            assert_eq!(file.download_url.as_deref(),Some(raw.as_str()));
+            assert_eq!(file.url,proxy);
+            assert_eq!(file.content_type.as_deref(),Some(mime));
+            assert_eq!((file.width,file.height,file.size),(width,height,73452));
+            assert!(!file.animated);
+            assert!(attachment_matches_url(file,&raw));
+            assert!(attachment_matches_url(file,&proxy));
+            assert!(!attachment_matches_url(file,&raw.replace("/20/","/21/")));
+            assert_eq!(update_message(&parsed,&json!({"pinned":true})).attachments,parsed.attachments);
+        }
+    }
+    #[test]
+    fn only_scoped_discord_files_receive_an_original_url_and_legacy_records_load() {
+        let old: ChatAttachment = serde_json::from_value(json!({"Id":"20","Name":"old.txt"})).unwrap();
+        assert!(old.download_url.is_none());
+        let files = attachments(&json!([
+            {"id":"20","url":"https://cdn.discordapp.com/ephemeral-attachments/10/20/clip.webm"},
+            {"id":"21","url":"https://cdn.discordapp.com/attachments/10/22/other.txt"},
+            {"url":"https://cdn.discordapp.com/attachments/10/23/no-id.mp4"},
+            {"id":"24","url":"https://example.org/attachments/10/24/index.html"}
+        ]));
+        assert!(files[0].download_url.is_some());
+        assert!(files[1..].iter().all(|file| file.download_url.is_none()));
+    }
+    #[test]
+    fn component_files_resolve_originals_by_name_and_id_in_partial_updates() {
+        let original="https://cdn.discordapp.com/attachments/10/20/clip.mp4?ex=ffffffff";
+        let components=json!([
+            {"type":13,"file":{"url":"attachment://clip.mp4"}},
+            {"type":12,"items":[{"media":{"attachment_id":"20","proxy_url":"https://media.discordapp.net/attachments/10/20/clip.mp4?width=180"}}]}
+        ]);
+        let parsed=message(&json!({"id":"30","channel_id":"10","flags":32768,"attachments":[{
+            "id":"20","filename":"clip.mp4","url":original,
+            "proxy_url":"https://media.discordapp.net/attachments/10/20/clip.mp4?width=320"
+        }],"components":components}));
+        assert!(parsed.components_v2);
+        assert_eq!(parsed.components.len(),2);
+        assert!(parsed.components.iter().all(|c| c.url == original && attachment_matches_url(&parsed.attachments[0],&c.url)));
+        let updated=update_message(&parsed,&json!({"components":components}));
+        assert_eq!(updated.components,parsed.components);
+        let removed=update_message(&updated,&json!({"components":components,"attachments":[]}));
+        assert!(removed.attachments.is_empty());
+        assert!(removed.components[0].url.is_empty());
+    }
     #[test]
     fn playing_rich_presence_keeps_the_game_detail_in_members_and_compact_labels() {
         let rpc=activity(&json!({"type":0,"name":"RPCS3","application_id":"424004941485572097",

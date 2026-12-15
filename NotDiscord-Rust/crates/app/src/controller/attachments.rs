@@ -30,9 +30,14 @@ impl Controller {
     pub(super) fn complete_attachment_refresh(&self, action: &UiAction, value: &Value) {
         let extra: Value = serde_json::from_str(&action.extra).unwrap_or_default();
         let url = items(value).iter().find(|message| s(message, "id") == action.id)
-            .and_then(|message| items(&message["attachments"]).iter()
-                .find(|attachment| s(attachment, "id") == s(&extra, "attachment"))
-                .map(|attachment| s(attachment, "url")));
+            .and_then(|message| {
+                let display = if message["message_reference"]["type"] == 1 {
+                    &message["message_snapshots"][0]["message"]
+                } else { message };
+                items(&display["attachments"]).iter()
+                    .find(|attachment| s(attachment, "id") == s(&extra, "attachment"))
+                    .map(|attachment| s(attachment, "url"))
+            });
         match url {
             Some(url) if !url.is_empty() => self.attachment_reply(action, &url, ""),
             _ => self.attachment_reply(action, "", "El mensaje ya no contiene este adjunto."),

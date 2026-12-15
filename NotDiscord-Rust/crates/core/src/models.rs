@@ -310,6 +310,9 @@ pub struct ChatAttachment {
     pub id: String,
     pub name: String,
     pub url: String,
+    /// Original signed attachment, independent of the preview proxy or GIF rendition.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub download_url: Option<String>,
     pub content_type: Option<String>,
     pub width: i32,
     pub height: i32,

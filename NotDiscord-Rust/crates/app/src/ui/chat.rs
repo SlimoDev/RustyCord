@@ -857,51 +857,22 @@ impl NotDiscordUi {
                                     if local { self.draw_local_attachments(ui); }
                                     for a in m.attachments.iter().filter(|attachment| !m.deleted && !m.components_v2
                                         && !m.components.iter().any(|component| matches!(component.kind, 11..=13)
-                                            && !component.url.is_empty()
-                                            && (notdiscord_core::parsing::same_media_resource(&component.url, &attachment.url)
-                                                || attachment.animated && notdiscord_core::parsing::media_descriptor(attachment).matches_url(&component.url)))) {
-                                        let image = a
-                                            .content_type
-                                            .as_deref()
-                                            .is_some_and(|t| t.starts_with("image/"))
-                                            || a.width > 0 && a.height > 0;
-                                        if image {
-                                            if a.animated {
-                                                if resources::remember_variants(
-                                                    &a.url, a.animation_url.as_deref().unwrap_or_default(),
-                                                    &a.animation_alternatives, &a.animation_videos,
-                                                    a.preview_url.as_deref().unwrap_or_default(),
-                                                ) {
-                                                    self.pictures.retry(&a.url, 384);
-                                                    self.pictures.retry(&a.url, 1600);
-                                                }
+                                            && notdiscord_core::parsing::attachment_matches_url(attachment,&component.url))) {
+                                        let show_image = super::attachment_files::is_image(a);
+                                        if show_image {
+                                            if a.animated && resources::remember_variants(
+                                                &a.url, a.animation_url.as_deref().unwrap_or_default(),
+                                                &a.animation_alternatives, &a.animation_videos,
+                                                a.preview_url.as_deref().unwrap_or_default(),
+                                            ) {
+                                                self.pictures.retry(&a.url, 384);
+                                                self.pictures.retry(&a.url, 1600);
                                             }
-                                            self.media_card(
-                                                ui,
-                                                &a.url,
-                                                a.preview_url.as_deref().unwrap_or(&a.url),
+                                            self.media_card(ui, &a.url, a.preview_url.as_deref().unwrap_or(&a.url),
                                                 a.animated || notdiscord_core::parsing::direct_animation(&a.url),
-                                                &a.name,
-                                                Some((
-                                                    a.width.max(0) as u32,
-                                                    a.height.max(0) as u32,
-                                                )),
-                                            );
-                                        } else {
-                                            ui.horizontal(|ui| {
-                                                let link = ui.link(format!("📎 {}", a.name));
-                                                context_menu::capture(ui, &link, || context_menu::Target::Link(a.url.clone()));
-                                                if link.clicked() {
-                                                    // Text stays in the app; other types keep their own action.
-                                                    if super::text_viewer::text_attachment(a) { self.open_remote_text(m, a, state); }
-                                                    else { let _ = crate::platform::open_link(&a.url); }
-                                                }
-                                                ui.small(format!(
-                                                    "{:0.1} MiB",
-                                                    a.size as f64 / 1048576.
-                                                ));
-                                            });
+                                                &a.name, Some((a.width.max(0) as u32,a.height.max(0) as u32)));
                                         }
+                                        self.received_file(ui,m,a,state,show_image);
                                     }
                                     if !m.reactions.is_empty() {
                                         ui.horizontal_wrapped(|ui| {
@@ -1812,6 +1783,9 @@ impl NotDiscordUi {
             seen.push(url);
             self.draw_deleted_media_card(ui,url,url,"Imagen conservada",None);
         }
+    }
+    pub(super) fn attachment_context(ui: &egui::Ui, label: &egui::Response, url: &str) {
+        context_menu::capture(ui,label,||context_menu::Target::Link(url.to_owned()));
     }
     fn media_card(
         &mut self,
@@ -6695,6 +6669,32 @@ mod tests {
             heights[1] > heights[0] * 1.3,
             "Reply preview must grow with chat text: {heights:?}"
         );
+    }
+    #[test]
+    fn received_files_offer_the_right_controls_without_loading_media_on_scroll() {
+        let (mut app, ctx, _) = ui_harness();
+        let (_, state) = message_fixture();
+        for (name,mime,control) in [
+            ("clip.mp4","video/mp4","Reproducir"),
+            ("memo.ogg","audio/ogg","Reproducir"),
+            ("page.html","text/html","Ver código"),
+            ("notes.json","application/json","Ver texto"),
+            ("manual.pdf","application/pdf","Descargar"),
+        ] {
+            let mut msg=notdiscord_core::parsing::message(&serde_json::json!({
+                "id":"300","channel_id":"200","author":{"id":"100","username":"Synthetic"},
+                "attachments":[{"id":"20","filename":name,"content_type":mime,"size":1024,"width":320,"height":240,
+                    "url":format!("https://cdn.discordapp.com/attachments/200/20/{name}")}]
+            }));
+            msg.author.avatar_url=None;
+            for discord in [false,true] {
+                app.prefs.discord_layout=discord;
+                let output=message_frame(&mut app,&ctx,&msg,&state,vec![]);
+                let _=painted_text(&output,control);
+                let _=painted_text(&output,"Descargar");
+                assert_eq!(app.pictures.pending_fixture_requests(),0);
+            }
+        }
     }
     #[test]
     fn actual_attachment_child_opens_viewer_without_parent_stealing_click() {

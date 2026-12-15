@@ -12,6 +12,9 @@ mod markdown_cache;
 mod text_budget;
 pub(crate) mod timestamps;
 mod text_viewer;
+mod attachment_files;
+mod attachment_player;
+mod attachment_transfer;
 mod stickers;
 mod txt_import;
 mod sound_settings;
@@ -416,6 +419,7 @@ pub struct NotDiscordUi {
     forward_result: Value,
     viewer: Option<Viewer>,
     text_viewer: Option<text_viewer::TextViewer>,
+    files: attachment_files::Transfers,
     color_editor: Option<appearance::ColorEditor>,
     error: String,
     submissions: HashMap<String, (String, u64)>,
@@ -618,6 +622,7 @@ impl NotDiscordUi {
             forward_result: Value::Null,
             viewer: None,
             text_viewer: None,
+            files: Default::default(),
             color_editor: None,
             error: String::new(),
             submissions: HashMap::new(),
@@ -1026,6 +1031,7 @@ impl NotDiscordUi {
                         self.sound_importer.cancel();
                         self.viewer = None;
                         self.text_viewer = None;
+                        self.files = Default::default();
                         let owned = self.owned_temporary.iter().cloned().collect::<Vec<_>>();
                         self.cleanup_temporary(&owned);
                         self.picker_account = account.into();
@@ -1224,7 +1230,11 @@ impl NotDiscordUi {
                 self.dialog = Some(Dialog::CamerasPreview);
                 self.dialog_error.clear();
             }
-            "attachment-url" => self.receive_attachment_url(&data),
+            "attachment-url" => {
+                if !self.files.refreshed(&data, &self.ctx, &self.state) {
+                    self.receive_attachment_url(&data);
+                }
+            }
             "send-ack" => {
                 let submission = s(&data, "submissionId");
                 let detached = self.sent_drafts.remove(submission).is_some();
@@ -1779,6 +1789,7 @@ impl NotDiscordUi {
         // Reap completed text loads even after their window closes/minimizes;
         // cancellation alone cannot release an active worker's resource lease.
         self.poll_text_jobs();
+        self.files.poll(ctx, &self.state);
         self.updater.poll(ctx,self.preview.is_none());
         crate::platform::remember_root_window(ctx, frame);
         let minimized = hidden || ctx.input(|input| input.viewport().minimized.unwrap_or(false));

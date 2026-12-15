@@ -51,10 +51,16 @@ pub fn rich_embeds(value: &Value) -> Vec<ChatEmbed> {
     out
 }
 
-fn media_link(value: &Value, message: &Value, budget: &mut Budget) -> String {
+fn media_link(value: &Value, attachments: &Value, budget: &mut Budget) -> String {
     let raw = value.get("url").and_then(Value::as_str).unwrap_or("");
+    if let Some(id) = value.get("attachment_id").and_then(Value::as_str).filter(|id| valid_id(id))
+        && let Some(attachment) = items(attachments).iter().take(50)
+            .find(|attachment| attachment.get("id").and_then(Value::as_str) == Some(id))
+        && attachment["url"].as_str().is_some_and(trusted_media) {
+        return budget.link(attachment, "url");
+    }
     if let Some(name) = raw.strip_prefix("attachment://") {
-        if let Some(attachment) = items(&message["attachments"]).iter().take(50)
+        if let Some(attachment) = items(attachments).iter().take(50)
             .find(|attachment| attachment.get("filename").and_then(Value::as_str) == Some(name)) {
             return budget.link(attachment, "url");
         }
@@ -72,7 +78,7 @@ fn media_link(value: &Value, message: &Value, budget: &mut Budget) -> String {
     }
     budget.link(value, "url")
 }
-fn walk(value: &Value, message: &Value, depth: u8, from_embed: bool,
+fn walk(value: &Value, attachments: &Value, depth: u8, from_embed: bool,
     seen: &mut usize, budget: &mut Budget, out: &mut Vec<ChatComponent>) {
     if depth > 4 || *seen >= 40 || out.len() >= 40 || !value.is_object() { return; }
     *seen += 1;
@@ -100,13 +106,13 @@ fn walk(value: &Value, message: &Value, depth: u8, from_embed: bool,
         }
         11 | 13 => {
             let media = &value[if kind == 13 { "file" } else { "media" }];
-            component.url = media_link(media, message, budget);
+            component.url = media_link(media, attachments, budget);
             component.text = budget.text(value, "description", 1024);
         }
         12 => {
             for item in items(&value["items"]).iter().take(10) {
                 if out.len() >= 40 { break; }
-                out.push(ChatComponent { kind: 12, url: media_link(&item["media"], message, budget),
+                out.push(ChatComponent { kind: 12, url: media_link(&item["media"], attachments, budget),
                     text: budget.text(item, "description", 1024), depth, from_embed, spoiler: b(item, "spoiler"), ..Default::default() });
             }
         }
@@ -115,18 +121,21 @@ fn walk(value: &Value, message: &Value, depth: u8, from_embed: bool,
     }
     if kind != 12 { out.push(component); }
     for child in items(&value["components"]).iter().take(40) {
-        walk(child, message, depth + 1, from_embed, seen, budget, out);
+        walk(child, attachments, depth + 1, from_embed, seen, budget, out);
     }
-    if let Some(accessory) = value.get("accessory") { walk(accessory, message, depth + 1, from_embed, seen, budget, out); }
-    if let Some(child) = value.get("component") { walk(child, message, depth + 1, from_embed, seen, budget, out); }
+    if let Some(accessory) = value.get("accessory") { walk(accessory, attachments, depth + 1, from_embed, seen, budget, out); }
+    if let Some(child) = value.get("component") { walk(child, attachments, depth + 1, from_embed, seen, budget, out); }
 }
 pub fn message_components(value: &Value, message: &Value) -> Vec<ChatComponent> {
+    components_with_files(value, message, &message["attachments"])
+}
+pub(super) fn components_with_files(value: &Value, message: &Value, attachments: &Value) -> Vec<ChatComponent> {
     let mut budget = Budget::new(COMPONENT_TEXT);
     let mut out = Vec::new();
     let mut seen = 0;
-    for component in items(value).iter().take(40) { walk(component, message, 0, false, &mut seen, &mut budget, &mut out); }
+    for component in items(value).iter().take(40) { walk(component, attachments, 0, false, &mut seen, &mut budget, &mut out); }
     for embed in items(&message["embeds"]).iter().take(10) {
-        for component in items(&embed["components"]).iter().take(40) { walk(component, message, 0, true, &mut seen, &mut budget, &mut out); }
+        for component in items(&embed["components"]).iter().take(40) { walk(component, attachments, 0, true, &mut seen, &mut budget, &mut out); }
     }
     bound_components(out)
 }

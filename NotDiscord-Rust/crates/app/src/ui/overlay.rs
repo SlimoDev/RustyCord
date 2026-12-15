@@ -147,6 +147,7 @@ impl NotDiscordUi {
         self.draw_sticker_picker(ctx,state);
         self.draw_viewer(ctx);
         self.draw_timestamp_picker(ctx,state);
+        self.draw_transfers(ctx, state);
         self.draw_text_viewer(ctx,state);
         crate::diagnostics::draw(ctx);
     }

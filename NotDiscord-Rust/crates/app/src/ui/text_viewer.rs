@@ -252,7 +252,8 @@ impl NotDiscordUi {
         let Some(account) = state.current_user.as_ref().map(|user| user.id.clone()) else { return; };
         let mut viewer = TextViewer::new(&attachment.name, Source::Remote {
             account, generation: state.notification_generation, channel: message.channel_id.clone(),
-            message: message.id.clone(), attachment: attachment.id.clone(), url: attachment.url.clone(),
+            message: message.id.clone(), attachment: attachment.id.clone(),
+            url: attachment.download_url.clone().unwrap_or_else(||attachment.url.clone()),
         });
         self.close_text_viewer();
         viewer.start(&self.ctx);
