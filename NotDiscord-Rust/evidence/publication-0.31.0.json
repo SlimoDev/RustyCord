@@ -1,0 +1,16 @@
+{
+  "variant": "standard",
+  "version": "0.31.0",
+  "built_commit": "3e762cec0de40e22e20e53822a6f35bcc3c90f73",
+  "release_url": "https://github.com/SlimoDev/RustyCord/releases/tag/NotDiscord-v0.31.0",
+  "asset": "NotDiscord-Setup-0.31.0.exe",
+  "bytes": 120066276,
+  "sha256": "1049192c0122988ea6c026ecbd972205e695dccf8b40e41067627bd6f6658cb7",
+  "executable_sha256": "639dd3dd78dbeb09c1b0aa5fe212115114ccff10816a65acb2fffd9c0bce1b0a",
+  "download_hash_verified": true,
+  "installer_executed": false,
+  "tests_passed": 1246,
+  "tests_failed": 0,
+  "tests_ignored": 12,
+  "live_call_tested": false
+}

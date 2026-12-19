@@ -1,10 +1,12 @@
 # Versiones e instalación de NotDiscord
 
-El actualizador ofrece [NotDiscord 0.30.0 para Windows x64](https://github.com/SlimoDev/RustyCord/releases/tag/NotDiscord-v0.30.0). El [acta de publicación](../evidence/publication-0.30.0.json) registra el tamaño y el SHA-256 verificados antes de anunciar el instalador.
+El actualizador ofrece [NotDiscord 0.31.0 para Windows x64](https://github.com/SlimoDev/RustyCord/releases/tag/NotDiscord-v0.31.0). El [acta de publicación](../evidence/publication-0.31.0.json) registra el tamaño y el SHA-256 verificados antes de anunciar el instalador.
 
 Esta entrega actualiza sólo **NotDiscord estándar**. NotDiscord+ conserva su rama,
 ejecutable y accesos directos anteriores; todavía no participa en el actualizador
 ni en la configuración y exclusión bidireccionales nuevas.
+
+0.31.0 vuelve a ofrecer **Mostrar** cuando otra persona deja de compartir pantalla y vuelve a hacerlo. Puedes leer y enviar mensajes mientras se recupera el visor si el chat sigue conectado. Si se pierde la conexión del chat, **Reintentar conexión** se habilita al finalizar la espera sin depender del cierre del visor. Si abres el servidor de la llamada, se muestra su chat por defecto. Si eliges otro canal, se recuerda durante esa llamada. Pulsa **Volver** en el panel inferior para volver a su chat.
 
 0.30.0 añade **Descargar** a los archivos adjuntos en ambos estilos. Elige **Reproducir** para ver vídeos o escuchar audios compatibles en una ventana de NotDiscord. Puedes leer texto y revisar el código de un HTML sin ejecutar scripts. Consulta los [formatos y límites](adjuntos-0.30.0.md).
 
