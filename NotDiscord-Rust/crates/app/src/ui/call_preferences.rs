@@ -14,7 +14,7 @@ struct Visibility {
     extensions: BTreeMap<String,serde_json::Value>,
 }
 impl Default for Visibility {
-    fn default() -> Self { Self { private_shown: true, server_shown: false, extensions:BTreeMap::new() } }
+    fn default() -> Self { Self { private_shown: true, server_shown: true, extensions:BTreeMap::new() } }
 }
 #[derive(Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -32,12 +32,12 @@ fn load(ctx: &egui::Context, directory: &Path, account: &str) -> (bool,bool) {
     if let Some(cached) = ctx.data(|data|data.get_temp::<Cached>(cache_id()))
         .filter(|cached|cached.directory == directory && cached.account == account) { return cached.value; }
     let document: Document = crate::storage::read_json(&directory.join("navigation.json"), 4 * 1024 * 1024);
-    let value = document.values.get(&key(account)).map(|value|(value.private_shown,value.server_shown)).unwrap_or((true,false));
+    let value = document.values.get(&key(account)).map(|value|(value.private_shown,value.server_shown)).unwrap_or((true,true));
     ctx.data_mut(|data|data.insert_temp(cache_id(),Cached {directory:directory.into(),account:account.into(),value}));
     value
 }
 pub(super) fn shown(ctx: &egui::Context, directory: &Path, account: &str, server: bool) -> bool {
-    let value = if account.is_empty() { (true,false) } else { load(ctx,directory,account) };
+    let value = if account.is_empty() { (true,true) } else { load(ctx,directory,account) };
     if server { value.1 } else { value.0 }
 }
 pub(super) fn set_shown(ctx: &egui::Context, directory: &Path, account: &str, server: bool, shown: bool) -> Result<(),String> {

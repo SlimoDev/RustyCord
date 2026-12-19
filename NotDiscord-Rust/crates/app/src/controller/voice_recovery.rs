@@ -114,10 +114,13 @@ mod tests {
     async fn gateway_resume_keeps_an_independent_healthy_uplink() {
         let (mut c, calls, mut wire, owner) = fixture();
         c.state.screen_sharing = true;
-        c.state.connection_phase = ConnectionPhase::Recovering;
-        pump(&mut c).await;
-        c.state.connection_phase = ConnectionPhase::Synchronized;
-        pump(&mut c).await;
+        for phase in [ConnectionPhase::Recovering, ConnectionPhase::Cooldown,
+            ConnectionPhase::RetryAvailable, ConnectionPhase::Recovering, ConnectionPhase::Synchronized] {
+            c.state.connection_phase = phase;
+            c.sync_transport_gate();
+            pump(&mut c).await;
+            assert!(c.state.voice_connected && c.state.screen_sharing);
+        }
         assert!(c.state.voice_connected && c.state.screen_sharing);
         assert!(calls.lock().unwrap().is_empty() && wire.try_recv().is_err());
         owner.abort();
@@ -1257,7 +1260,7 @@ impl Controller {
         let Some(gateway) = self.gateway.as_ref().filter(|gateway| gateway.is_ready()) else {
             return VoiceRejoinState::WaitingForGateway;
         };
-        if self.transport_suspended() {
+        if self.media_transport_suspended() {
             return VoiceRejoinState::WaitingForGateway;
         }
         if !gateway.recovery_wait().is_zero() || self.sends.retry_in_flight() {
@@ -1420,23 +1423,8 @@ impl Controller {
             self.publish();
         }
         // The voice socket and encrypted UDP session have their own liveness
-        // signals. A short Gateway RESUME must not tear down a healthy share.
+        // signals. Even a parked Gateway must not tear down a healthy share.
         // Windows suspend and terminal Gateway owner loss are handled separately.
-        if matches!(self.state.connection_phase, ConnectionPhase::Cooldown | ConnectionPhase::RetryAvailable)
-            && self.voice_lifecycle.transport_recovery.as_ref().is_none_or(|r| r.phase == Phase::Restored)
-            && self.state.voice_connected
-            && self.begin_transport_recovery(
-                Mode::Resume,
-                "Se interrumpió la conexión principal de Discord.".into(),
-            )
-        {
-            let recovery = self.voice_lifecycle.transport_recovery.as_mut().unwrap();
-            recovery.media_work(
-                WorkKind::Suspend,
-                "suspendVoice",
-                json!({"mediaSession":recovery.media_session}),
-            );
-        }
         let Some(recovery) = self.voice_lifecycle.transport_recovery.as_ref() else {
             return Ok(());
         };

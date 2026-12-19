@@ -664,7 +664,7 @@ impl Controller {
         if info["rejoin"] != true {
             return Ok(None);
         }
-        if self.transport_suspended() || self.voice_lifecycle.rejoin_permissions_changed
+        if self.media_transport_suspended() || self.voice_lifecycle.rejoin_permissions_changed
             || self.gateway.as_ref().is_none_or(|gateway| !gateway.is_ready() || !gateway.recovery_wait().is_zero())
         {
             return Err("La conexión o los permisos cambiaron mientras se comprobaba la llamada. Vuelve a intentarlo.".into());
@@ -868,7 +868,7 @@ impl Controller {
         }
         if join_only {
             self.joinable_incoming_call(id, instance, false)?;
-            if self.transport_suspended() { return Err(super::connection::OFFLINE.into()); }
+            if self.media_transport_suspended() { return Err(super::connection::OFFLINE.into()); }
         }
         self.gateway.as_ref().ok_or("La conexión aún no está preparada.")?;
         self.api()?;
@@ -905,7 +905,7 @@ impl Controller {
             }
             return Ok(());
         }
-        if self.transport_suspended() || self.voice_lifecycle.rejoin.is_some()
+        if self.media_transport_suspended() || self.voice_lifecycle.rejoin.is_some()
             && self.voice_rejoin_state() == VoiceRejoinState::Cooldown
         {
             return Err(super::connection::OFFLINE.into());
@@ -1545,13 +1545,16 @@ impl Controller {
             }
             // The Gateway may have gone offline during a cold media startup.
             // No join was written yet, so do not arm ringing or schedule a leave.
-            let Some(gateway) = self.gateway.clone().filter(|g| g.is_ready() && !self.transport_suspended()) else {
+            let Some(gateway) = self.gateway.clone().filter(|g| g.is_ready() && !self.media_transport_suspended()) else {
                 self.clear_voice_preflight();
                 return Err("La conexión con Discord cambió durante el inicio de voz. Vuelve a unirte cuando se restablezca.".into());
             };
             self.voice_channel = action.id.clone();
             self.wait_voice_join(VoiceJoinPhase::Gateway, 15);
             self.voice_guild = guild;
+            if !rejoining {
+                self.call_chat_choice = None;
+            }
             self.voice_lifecycle.rejoin = None;
             if let Some((acl, raw)) = verified_acl {
                 self.voice_lifecycle.active_acl=Some(acl);
@@ -2063,7 +2066,7 @@ impl Controller {
                     let owner=s(state,"user_id");if owner==self.me()||!parsing::valid_id(&owner){continue;}
                     let key=self.stream_key_for(&owner);
                     if state["self_stream"]==false {self.end_screen_publication(&key,false).await?;}
-                    else if state["self_stream"]==true {let fresh=self.call_people.get(&owner).is_none_or(|p|!p.screen_sharing);self.track_screen_offer(&key,"",fresh);}
+                    else if state["self_stream"]==true {self.track_screen_offer(&key,"",true);}
                 }
             }
             if let Some(call) = self
@@ -3422,8 +3425,10 @@ impl Controller {
                     let left=value.get("channel_id").is_some()&&channel!=self.voice_channel;
                     if left||value.get("self_stream")==Some(&Value::Bool(false)){self.end_screen_publication(&key,left).await?;}
                     else if value.get("self_stream")==Some(&Value::Bool(true)) {
-                        let new=self.call_people.get(&id).is_none_or(|p|!p.screen_sharing);
-                        self.track_screen_offer(&key,"",new);
+                        // STREAM_UPDATE can already have set screen_sharing.
+                        // The publication lifecycle, not that UI flag, decides
+                        // whether this ordered announcement starts a new one.
+                        self.track_screen_offer(&key,"",true);
                     }
                 }
                 if id!=self.me() && parsing::valid_id(&id) && !self.voice_channel.is_empty()
@@ -3628,12 +3633,20 @@ impl Controller {
                     match value["reason"].as_str() {
                         Some("stream_full")=>self.block_screen_view(&key,"La transmisión alcanzó su límite de espectadores.").await?,
                         Some("unauthorized")=>self.block_screen_view(&key,"Discord no autorizó esta suscripción de pantalla.").await?,
-                        _=>self.finish_watch(&key).await?,
+                        _=>{
+                            self.finish_watch(&key).await?;
+                            self.voice_lifecycle.stream_identities.remove(&key);
+                            self.voice_lifecycle.sources.await_offer(&key);
+                        }
                     }
                 } else if !expected && let Some((channel,owner))=super::incoming::incoming_stream_identity(&key)
                     &&channel==self.voice_channel&&owner!=self.me() {
                     if self.voice_lifecycle.sources.revision(&key).is_none(){self.track_screen_offer(&key,"",false);}
                     self.block_screen_view(&key,"La publicación de pantalla ya no está confirmada como disponible.").await?;
+                    if !matches!(value["reason"].as_str(),Some("stream_full"|"unauthorized")) {
+                        self.voice_lifecycle.stream_identities.remove(&key);
+                        self.voice_lifecycle.sources.await_offer(&key);
+                    }
                 }
                 // The publisher's VOICE_STATE self_stream, not a viewer's
                 // subscription teardown, controls whether its screen is offered.

@@ -188,6 +188,56 @@ fn local_and_remote_sources_start_as_avatars_and_source_restarts_need_another_ex
 }
 
 #[test]
+fn remote_reshare_offers_show_even_if_the_gallery_missed_the_withdrawal() {
+    for discord_layout in [false,true] {
+        for draw_withdrawal in [false,true] {
+            let (mut app,ctx,mut commands,mut state)=invitation_fixture();
+            app.prefs.discord_layout=discord_layout;
+            state.call_participants.push(CallParticipant {
+                user:Person {id:"300".into(),name:"Sharing peer".into(),..Default::default()},
+                screen_sharing:true,screen_announcement_known:true,..Default::default()
+            });
+            for round in 0..2 {
+                for _ in 0..3 {invitation_frame(&mut app,&ctx,&state,vec![],450.,850.);}
+                let offer=invitation_frame(&mut app,&ctx,&state,vec![],450.,850.);
+                let show=voice_text_rect(&offer,"Pantalla · Mostrar").center();
+                assert!(commands.try_recv().is_err(),"a new share must not start playback");
+                for pressed in [true,false] {
+                    invitation_frame(&mut app,&ctx,&state,voice_pointer(show,pressed,egui::PointerButton::Primary),450.,850.);
+                }
+                let sent=commands.try_recv().unwrap();
+                assert_eq!((sent.kind.as_str(),sent.id.as_str(),sent.channel_id.as_str(),sent.text.as_str()),
+                    ("view-incoming-media","300","200","screen"));
+                let extra=serde_json::from_str::<Value>(&sent.extra).unwrap();
+                assert_eq!(extra["visible"],true);
+                assert_eq!(extra["voiceAttempt"],7);
+                assert!(commands.try_recv().is_err());
+                if round==1 {break;}
+
+                state.call_participants[1].viewing="screen".into();
+                state.call_videos.push(CallVideo {id:10,user_id:"300".into(),kind:"screen".into(),
+                    status:"playing".into(),active:true,view_requested:true,..Default::default()});
+                let playing=invitation_frame(&mut app,&ctx,&state,vec![],450.,850.);
+                voice_text_rect(&playing,"Pantalla · Dejar de ver");
+                state.call_videos.clear();
+                let rebuilding=invitation_frame(&mut app,&ctx,&state,vec![],450.,850.);
+                voice_text_rect(&rebuilding,"Pantalla · Dejar de ver");
+                state.call_participants[1].viewing.clear();
+                if draw_withdrawal {
+                    state.call_participants[1].screen_sharing=false;
+                    state.call_participants[1].screen_view_unavailable=true;
+                    let ended=invitation_frame(&mut app,&ctx,&state,vec![],450.,850.);
+                    assert!(!ended.shapes.iter().any(|shape|matches!(&shape.shape,egui::Shape::Text(text)
+                        if text.galley.job.text.starts_with("Pantalla · "))));
+                    state.call_participants[1].screen_sharing=true;
+                    state.call_participants[1].screen_view_unavailable=false;
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn requested_watch_survives_its_first_native_id_and_retry_rearms_source_identity() {
     let (mut app,ctx,mut commands,mut state)=invitation_fixture();
     state.call_participants=vec![CallParticipant {user:Person {id:"300".into(),name:"Sharing peer".into(),..Default::default()},

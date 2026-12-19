@@ -1,8 +1,8 @@
-//! Hand-controlled HTTP reads for actor integration tests. No external endpoint.
+//! Hand-controlled HTTP for actor integration tests. No external endpoint.
 use serde_json::Value;
 use std::{net::SocketAddr, time::Duration};
 use tokio::{
-    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     net::TcpListener,
     sync::{mpsc, oneshot},
     task::JoinHandle,
@@ -16,6 +16,7 @@ pub(super) struct LoopbackHttp {
 
 pub(super) struct Request {
     pub(super) path: String,
+    pub(super) post: Option<Value>,
     response: oneshot::Sender<(u16, Value, Option<u64>)>,
 }
 
@@ -31,6 +32,12 @@ impl Request {
 
 impl LoopbackHttp {
     pub(super) async fn start() -> Self {
+        Self::listen(false).await
+    }
+    pub(super) async fn with_message_posts() -> Self {
+        Self::listen(true).await
+    }
+    async fn listen(allow_messages: bool) -> Self {
         let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
         let address = listener.local_addr().unwrap();
         let (sender, requests) = mpsc::channel(8);
@@ -42,16 +49,27 @@ impl LoopbackHttp {
                 let mut line = String::new();
                 if reader.read_line(&mut line).await.unwrap() == 0 { continue; }
                 let mut words = line.split_whitespace();
-                assert_eq!(words.next(), Some("GET"));
+                let post = words.next() == Some("POST");
                 let path = words.next().unwrap().to_owned();
                 assert!(path.starts_with("/api/v9/"));
+                assert!(line.starts_with("GET ") || (post && allow_messages && path.ends_with("/messages")));
+                let mut length = 0;
                 // Discard headers, including the fixture credential.
                 loop {
                     line.clear();
                     if reader.read_line(&mut line).await.unwrap() == 0 || line == "\r\n" { break; }
+                    if let Some((name, value)) = line.split_once(':') && name.eq_ignore_ascii_case("content-length") {
+                        length = value.trim().parse::<usize>().unwrap();
+                    }
                 }
+                let post = if post {
+                    assert!((1..=16384).contains(&length));
+                    let mut bytes = vec![0; length];
+                    reader.read_exact(&mut bytes).await.unwrap();
+                    Some(serde_json::from_slice(&bytes).unwrap())
+                } else { None };
                 let (response, reply) = oneshot::channel();
-                if sender.send(Request { path, response }).await.is_err() { return; }
+                if sender.send(Request { path, post, response }).await.is_err() { return; }
                 let Ok((status, data, wait)) = reply.await else { continue; };
                 let extra = wait.map(|n| format!("Retry-After: {n}\r\n")).unwrap_or_default();
                 let body = data.to_string();

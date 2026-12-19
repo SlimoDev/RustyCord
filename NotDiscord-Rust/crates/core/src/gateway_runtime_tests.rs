@@ -952,7 +952,7 @@ async fn parked_owner_coalesces_stale_clicks_and_resumes_on_one_explicit_request
 }
 
 #[tokio::test]
-async fn plan_dic02_media_lease_release_recalculates_retry_offer_and_wait() {
+async fn chat_retries_once_after_cooldown_even_while_invalidated_media_retires() {
     for part in [RecoveryPart::Voice, RecoveryPart::Viewer] {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let recovery = Arc::new(RecoverySignal::default());
@@ -972,12 +972,9 @@ async fn plan_dic02_media_lease_release_recalculates_retry_offer_and_wait() {
 
         let waiting = wait_phase(&mut output, ConnectionPhase::Cooldown).await;
         assert_eq!(waiting.offer, None);
-        assert_eq!(waiting.wait, Duration::ZERO, "a live lease has no completion deadline");
+        assert!(!waiting.wait.is_zero());
+        assert!(!lease.is_current());
         for _ in 0..10 { assert!(!recovery.request(0)); }
-        assert!(tokio::time::timeout(Duration::from_millis(120), listener.accept()).await.is_err());
-        assert!(!lease.finish(false), "the Gateway loss invalidated the active lease");
-        let extended = wait_phase(&mut output, ConnectionPhase::Cooldown).await;
-        assert!(!extended.wait.is_zero(), "real closure begins a new minimum wait");
         let offer = stopped(&mut output).await;
         assert!(tokio::time::timeout(Duration::from_millis(30), listener.accept()).await.is_err(),
             "earlier clicks did not queue a socket");
@@ -986,6 +983,7 @@ async fn plan_dic02_media_lease_release_recalculates_retry_offer_and_wait() {
         wait_phase(&mut output, ConnectionPhase::Recovering).await;
         let mut next = tokio::time::timeout(Duration::from_secs(2), loopback(&listener)).await.unwrap();
         handshake(&mut next, 6).await;
+        assert!(!lease.finish(false), "late media failure must not affect the new connection");
         assert!(tokio::time::timeout(Duration::from_millis(30), listener.accept()).await.is_err());
         cancel.cancel();
         tokio::time::timeout(Duration::from_secs(2), task).await.unwrap().unwrap();

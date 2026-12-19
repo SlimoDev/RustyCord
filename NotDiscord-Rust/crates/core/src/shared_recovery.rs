@@ -29,6 +29,9 @@ struct Episode {
 struct State {
     next: u64,
     episode: Option<Episode>,
+    // A stale media worker must retire before another can start. It cannot
+    // hold the chat reconnect offer or mutate a newer Gateway episode.
+    retiring_media: Option<(u64, RecoveryPart)>,
     available: bool,
     established_once: bool,
     gateway_ready: bool,
@@ -43,6 +46,7 @@ impl Default for State {
         Self {
             next: 0,
             episode: None,
+            retiring_media: None,
             available: false,
             established_once: false,
             gateway_ready: false,
@@ -92,6 +96,13 @@ impl RecoveryBudget {
         // permission to append another Gateway/voice/viewer burst.
         if state.episode.is_some() {
             Self::fail(&mut state, now);
+            if let Some(episode) = &mut state.episode
+                && let Some(part @ (RecoveryPart::Voice | RecoveryPart::Viewer)) = episode.active
+            {
+                let id = episode.id;
+                episode.active = None;
+                state.retiring_media = Some((id, part));
+            }
         }
     }
     fn refresh(state: &mut State, now: Instant) {
@@ -131,7 +142,7 @@ impl RecoveryBudget {
         let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
         Self::refresh(&mut state, now);
         if part == RecoveryPart::Gateway && state.gateway_ready
-            || part != RecoveryPart::Gateway && !state.gateway_ready
+            || part != RecoveryPart::Gateway && (!state.gateway_ready || state.retiring_media.is_some())
             || state.blocked_until.is_some_and(|until| now < until)
         {
             return None;
@@ -213,6 +224,10 @@ impl RecoveryBudget {
     }
     fn finish(&self, id: u64, part: RecoveryPart, success: bool, now: Instant) -> bool {
         let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        if state.retiring_media == Some((id, part)) {
+            state.retiring_media = None;
+            return false;
+        }
         let Some(episode) = &mut state.episode else {
             return false;
         };
@@ -342,16 +357,18 @@ mod tests {
         let voice = budget.try_part(RecoveryPart::Voice, now).unwrap();
         budget.gateway_lost(now);
         assert!(!voice.is_current());
-        assert!(
-            budget
-                .manual_gateway(now + Duration::from_secs(31))
-                .is_none(),
-            "cooldown cannot release a still-live media lease"
-        );
+        assert!(budget.manual_gateway(now).is_none());
+        let later = now + Duration::from_secs(31);
+        let gateway = budget.manual_gateway(later).unwrap();
+        assert!(budget.manual_gateway(later).is_none());
+        budget.gateway_ready(later);
+        assert!(gateway.finish(true));
+        assert!(budget.try_part(RecoveryPart::Viewer, later).is_none());
+        assert!(budget.try_part(RecoveryPart::Voice, later).is_none());
         assert!(!voice.finish(true));
-        budget.gateway_ready(now);
-        assert!(budget.try_part(RecoveryPart::Viewer, now).is_none());
-        assert!(budget.try_part(RecoveryPart::Gateway, now).is_none());
+        assert!(budget.wait(later).is_zero());
+        assert!(budget.try_part(RecoveryPart::Gateway, later).is_none());
+        assert!(budget.try_part(RecoveryPart::Voice, later).unwrap().finish(true));
     }
     #[test]
     fn first_failed_open_has_no_auto_attempt_and_stability_rearms_only_after_real_completion() {

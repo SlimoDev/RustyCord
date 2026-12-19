@@ -68,12 +68,23 @@ async fn guild_voice_loss_home_resume_history_and_scoped_capture() {
         "resumeEligible":true,"retainedNative":true,"reason":{"code":"VOICE_SOCKET_NETWORK"}})).await.unwrap();
     c.act(UiAction::id("guild", "")).await.unwrap();
     assert_eq!(c.state.selected_channel_id, "700");
-    assert_eq!(c.state.chat_load, ChatLoad::Pending);
+    assert_eq!(c.state.chat_load, ChatLoad::Loading);
     for _ in 0..12 {
         c.tick_voice_recovery().await.unwrap();
         tokio::task::yield_now().await;
     }
-    assert!(http.try_next().is_none());
+    // A healthy Gateway admits chat even before voice has resumed.
+    let meta = http.next().await;
+    assert_eq!(meta.path, "/api/v9/channels/700");
+    meta.reply(200, json!({"id":"700","type":1,"recipients":[{"id":"101","username":"peer"}]}));
+    deliver(&mut c, &mut replies, "__view-read").await;
+    let history = http.next().await;
+    assert!(history.path.starts_with("/api/v9/channels/700/messages?"));
+    history.reply(200, json!([{"id":"901","channel_id":"700","content":"history during recovery",
+        "timestamp":"2026-12-02T12:00:00Z","author":{"id":"101","username":"peer"}}]));
+    deliver(&mut c, &mut replies, "__view-read").await;
+    assert_eq!(c.state.chat_load, ChatLoad::Loaded);
+    assert_eq!(c.state.messages[0].content, "history during recovery");
     let connected = json!({"event":"voiceState","mediaSession":10,"state":"connected",
         "transportGeneration":1,"transportReady":true,"encryptionReady":true,"cameraAvailable":true});
     let mut stale = connected.clone();
@@ -86,17 +97,9 @@ async fn guild_voice_loss_home_resume_history_and_scoped_capture() {
     assert_eq!(c.state.call_started_at, Some(started));
     assert_eq!((c.voice_attempt, c.voice_lifecycle.native_voice), (7, Some(10)));
 
-    let meta = http.next().await;
-    assert_eq!(meta.path, "/api/v9/channels/700");
-    meta.reply(200, json!({"id":"700","type":1,"recipients":[{"id":"101","username":"peer"}]}));
-    deliver(&mut c, &mut replies, "__view-read").await;
-    let history = http.next().await;
-    assert!(history.path.starts_with("/api/v9/channels/700/messages?"));
-    history.reply(200, json!([{"id":"901","channel_id":"700","content":"history after recovery",
-        "timestamp":"2026-12-02T12:00:00Z","author":{"id":"101","username":"peer"}}]));
-    deliver(&mut c, &mut replies, "__view-read").await;
+    assert!(http.try_next().is_none());
     assert_eq!(c.state.chat_load, ChatLoad::Loaded);
-    assert_eq!(c.state.messages[0].content, "history after recovery");
+    assert_eq!(c.state.messages[0].content, "history during recovery");
     assert_eq!(c.state.call_channel_id, "200");
 
     c.act(UiAction::new("share")).await.unwrap();

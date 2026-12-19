@@ -419,6 +419,82 @@ async fn a_new_publication_reusing_the_key_survives_the_old_viewer_stop_ack_and_
 }
 
 #[tokio::test]
+async fn repeated_screen_on_the_same_key_can_be_watched_in_dm_group_and_guild() {
+    for kind in ["dm", "group", "guild"] {
+        for explicit_end in [false, true] {
+            let mut f = CallFixture::new();
+            if kind == "guild" {
+                f.c.voice_guild = "500".into();
+                f.c.state.selected_guild_id = "500".into();
+                let permissions: u64 = (1<<9) | (1<<10) | (1<<16) | (1<<20) | (1<<21);
+                f.c.guild_raw = json!({"id":"500","roles":[{"id":"500","permissions":permissions.to_string()}]});
+                f.c.guild_acl = Some(GuildAccess::from_values(&f.c.guild_raw, &json!({}), &f.c.me()));
+                f.c.channels.insert("200".into(), json!({"id":"200","guild_id":"500","type":2,"permission_overwrites":[]}));
+            } else {
+                f.c.state.direct_messages.push(NavItem { id: "200".into(), kind: kind.into(), ..Default::default() });
+                f.c.state.incoming_calls.push(IncomingCall {
+                    channel_id: "200".into(), kind: kind.into(),
+                    call_participants: vec![f.c.call_people["300"].clone()], ..Default::default()
+                });
+            }
+            f.c.refresh_call();
+            let key = f.c.stream_key_for("300");
+            let old = f.c.voice_lifecycle.sources.revision(&key).unwrap();
+            let peer = |sharing| json!({"user_id":"300","channel_id":"200","self_stream":sharing});
+            if explicit_end {
+                f.c.voice_dispatch("VOICE_STATE_UPDATE", &peer(false)).await.unwrap();
+                // An intervening update can set the presentation flag before
+                // the positive publisher announcement arrives.
+                f.c.voice_dispatch("STREAM_UPDATE", &json!({"stream_key":key,"paused":false})).await.unwrap();
+            } else {
+                f.c.voice_dispatch("STREAM_DELETE", &json!({"stream_key":key,"reason":"unknown"})).await.unwrap();
+                f.c.voice_dispatch("VOICE_STATE_UPDATE", &json!({"user_id":"300","self_mute":true})).await.unwrap();
+            }
+            assert!(!f.c.view_source_available("200","300","screen"));
+            assert_eq!(f.c.voice_lifecycle.sources.revision(&key), Some(old));
+            if kind == "group" {
+                f.c.voice_call_dispatch("CALL_UPDATE", &json!({"channel_id":"200","voice_states":[{"user_id":"100"},peer(true)]})).await.unwrap();
+            } else {
+                f.c.voice_dispatch("VOICE_STATE_UPDATE", &peer(true)).await.unwrap();
+            }
+            let new = f.c.voice_lifecycle.sources.revision(&key).unwrap();
+            assert_ne!(new, old, "{kind}, explicit_end={explicit_end}");
+            assert!(f.c.view_source_available("200","300","screen"));
+            if kind != "guild" {
+                let remote = f.c.state.incoming_calls[0].call_participants.iter().find(|p| p.user.id == "300").unwrap();
+                assert!(remote.screen_sharing && !remote.screen_view_unavailable);
+            }
+            f.c.voice_dispatch("VOICE_STATE_UPDATE", &peer(true)).await.unwrap();
+            assert_eq!(f.c.voice_lifecycle.sources.revision(&key), Some(new));
+            assert!(f.wire.try_recv().is_err(), "the viewer must opt into the new publication");
+            f.receiver(81);
+            let mut watch = UiAction::id("watch-stream", "300"); watch.channel_id = "200".into();
+            f.c.media_action(&watch).await.unwrap();
+            assert_eq!(f.payload(20).await["d"]["stream_key"], key);
+            f.finish("watch-gateway-start").await;
+            assert_eq!(f.c.voice_lifecycle.watches[&key]["publication"], new);
+            f.voice_and_camera_survive();
+        }
+    }
+}
+
+#[tokio::test]
+async fn reannouncing_during_a_viewer_retry_retires_the_old_selection() {
+    let mut f = CallFixture::new();
+    f.watching();
+    let old = f.c.voice_lifecycle.sources.revision(SCREEN).unwrap();
+    f.c.voice_dispatch("STREAM_DELETE", &json!({"stream_key":SCREEN,"reason":"unknown"})).await.unwrap();
+    assert!(f.c.voice_lifecycle.view_recovery.is_some());
+    f.c.voice_dispatch("VOICE_STATE_UPDATE", &json!({"user_id":"300","self_stream":true})).await.unwrap();
+    assert!(f.c.voice_lifecycle.view_recovery.is_none());
+    assert!(!f.c.viewing_source("300", "screen"));
+    assert!(f.c.view_source_available("200","300","screen"));
+    assert_ne!(f.c.voice_lifecycle.sources.revision(SCREEN), Some(old));
+    assert!(f.wire.try_recv().is_err());
+    f.voice_and_camera_survive();
+}
+
+#[tokio::test]
 async fn full_or_unauthorized_subscriptions_become_a_notice_without_retry_control_or_error_video() {
     for (reason, expected_notice) in [("stream_full", "límite"), ("unauthorized", "no autorizó")] {
         let mut f = CallFixture::new(); f.watching();
@@ -427,6 +503,7 @@ async fn full_or_unauthorized_subscriptions_become_a_notice_without_retry_contro
         assert!(f.c.call_people["300"].screen_sharing, "a failed viewer subscription does not falsify publisher metadata");
         assert!(f.c.call_people["300"].screen_view_unavailable);
         assert!(f.c.state.status.contains(expected_notice), "{}", f.c.state.status);
+        f.c.voice_dispatch("VOICE_STATE_UPDATE", &json!({"user_id":"300","self_stream":true})).await.unwrap();
         assert_eq!(f.c.voice_lifecycle.sources.phase(SCREEN), Some(stream_sources::Phase::Unavailable));
         assert!(f.c.voice_lifecycle.view_recovery.is_none());
         let mut retry = UiAction::id("watch-stream", "300"); retry.channel_id = "200".into();

@@ -1488,7 +1488,13 @@ impl NotDiscordUi {
                     }
                     let unavailable = matches!(remembered.as_deref(),Some("camera")) && !camera_available
                         || matches!(remembered.as_deref(),Some("screen")) && !screen_available;
-                    if unavailable {
+                    if !incoming && !participant.is_self && !retry_waiting
+                        && remembered.as_deref()==Some("screen") && automatic=="screen" {
+                        // Once confirmed, follow the actor's watch intent. The gallery
+                        // can miss a withdrawal between two shares by the same peer.
+                        ui.ctx().data_mut(|data| {data.get_temp_mut_or_default::<HashMap<String,String>>(
+                            egui::Id::new("participant-media-selection")).remove(&key);});
+                    } else if unavailable {
                         // Drawing a snapshot cannot tear down reception. Only
                         // publisher withdrawal/leave or an explicit user action
                         // invalidates the actor's independent viewer intent.

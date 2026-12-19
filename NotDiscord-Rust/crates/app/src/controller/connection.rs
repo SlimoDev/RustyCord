@@ -30,16 +30,16 @@ impl Controller {
         if self.state.signed_in {self.state.connection=summary.reason.label().into();}
     }
     pub(super) fn transport_suspended(&self) -> bool {
-        self.state.connection_phase.suspended()
-            || self.recovery.power_suspended
-            || self.voice_lifecycle.recovery_pending()
+        self.state.connection_phase.suspended() || self.recovery.power_suspended
+    }
+    pub(super) fn media_transport_suspended(&self) -> bool {
+        self.transport_suspended() || self.voice_lifecycle.recovery_pending()
     }
     pub(super) fn sync_transport_gate(&mut self) {
         let suspended = self.transport_suspended();
         self.board_sync();
         if let Some(api) = &self.api { api.set_transport_available(!suspended); }
-        // A voice/viewer lease holds optional admission without pretending that
-        // valid Gateway authority or already emitted reads were lost.
+        // An independent voice or viewer recovery does not invalidate chat HTTP tickets.
         if self.state.connection_phase.suspended() { self.suspend_presence_changes(); self.suspend_call_discovery(); }
         if suspended { self.read_acks.discard_pending(); }
         let was_suspended = std::mem::replace(&mut self.recovery.transport_closed, suspended);
@@ -107,10 +107,9 @@ impl Controller {
             self.recovery.restart = None;
             return;
         }
-        let recovering_media = self.voice_lifecycle.recovery_pending();
         let Some(restart) = &mut self.recovery.restart else { return; };
         let now = tokio::time::Instant::now();
-        let deadline = if recovering_media || self.recovery.power_suspended {
+        let deadline = if self.recovery.power_suspended {
             None
         } else if let Some(owner) = &restart.owner {
             owner.recovery_restart_at(restart.baseline)

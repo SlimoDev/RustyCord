@@ -15,12 +15,12 @@ mod tests {
     };
 
     #[tokio::test]
-    async fn plan_dic02_home_preserves_voice_and_loads_dm_or_group_after_receiver_retires() {
+    async fn home_loads_and_sends_in_dm_or_group_while_receiver_recovers_or_retires() {
         for (channel, kind) in [("42", 1), ("43", 3)] {
             for warm_cache in [false, true] {
                 for cancelled in [false, true] {
                     let (mut c, _, mut replies) = Controller::test_fixture_with_replies();
-                    let mut http = LoopbackHttp::start().await;
+                    let mut http = LoopbackHttp::with_message_posts().await;
                     session(&mut c, &http);
                     let (gateway, mut wire, worker) = GatewayHandle::offline_recorder(SafetyGate::default());
                     c.gateway = Some(gateway.clone());
@@ -41,19 +41,11 @@ mod tests {
                     c.act(UiAction::id("guild", "")).await.unwrap();
                     assert_eq!(c.state.selected_channel_id, channel);
                     assert_eq!(c.state.messages.len(), usize::from(warm_cache));
-                    assert_eq!(c.state.chat_load, ChatLoad::Pending);
-                    assert!(http.try_next().is_none());
-
+                    assert_eq!(c.state.chat_load, ChatLoad::Loading);
                     if cancelled {
                         c.cancel_screen_recovery();
-                        assert!(c.transport_suspended());
-                        c.complete_source_close(&UiAction {
-                            id: "receiver".into(), text: c.voice_lifecycle.receiver_close_sequence.to_string(),
-                            ..Default::default()
-                        }, &json!({"closed":true})).unwrap();
-                    } else {
-                        c.screen_recovery_succeeded(key);
                     }
+                    assert!(c.media_transport_suspended());
                     assert!(!c.transport_suspended());
                     let metadata = http.next().await;
                     assert_eq!(metadata.path, format!("/api/v9/channels/{channel}"));
@@ -65,6 +57,31 @@ mod tests {
                     deliver(&mut c, next_reply(&mut replies).await).await;
                     assert_eq!(c.state.chat_load, ChatLoad::Loaded);
                     assert_eq!(c.state.messages[0].id, "101");
+                    let send = UiAction {
+                        kind: "send-prepared".into(), text: "fixture".into(), channel_id: channel.into(),
+                        extra: json!({"submissionId":"0123456789abcdef0123456789abcdef","paths":[]}).to_string(),
+                        ..Default::default()
+                    };
+                    c.act(send.clone()).await.unwrap();
+                    c.act(send).await.unwrap();
+                    let request = http.next().await;
+                    assert_eq!(request.path, format!("/api/v9/channels/{channel}/messages"));
+                    let body = request.post.as_ref().unwrap();
+                    assert_eq!(body["enforce_nonce"], true);
+                    assert_eq!(body["nonce"], "0123456789abcdef01234567");
+                    request.reply(200, json!({"id":"102","channel_id":channel,"author":{"id":"1"},
+                        "nonce":"0123456789abcdef01234567","content":"fixture"}));
+                    deliver(&mut c, next_reply(&mut replies).await).await;
+                    if cancelled {
+                        c.complete_source_close(&UiAction {
+                            id: "receiver".into(), text: c.voice_lifecycle.receiver_close_sequence.to_string(),
+                            ..Default::default()
+                        }, &json!({"closed":true})).unwrap();
+                    } else {
+                        c.screen_recovery_succeeded(key);
+                    }
+                    assert!(!c.media_transport_suspended());
+                    assert!(http.try_next().is_none());
                     assert_eq!(c.voice_channel, "20");
                     assert!(c.state.voice_connected);
                     while let Ok(frame) = wire.try_recv() { assert_ne!(frame["op"], 4); }
@@ -81,7 +98,19 @@ pub(super) struct ShareClose {
 }
 impl Controller {
     pub(super) fn track_screen_offer(&mut self,key:&str,identity:&str,new_publication:bool) {
-        self.voice_lifecycle.sources.announce(key,identity,new_publication);
+        let revision = self.voice_lifecycle.sources.announce(key,identity,new_publication);
+        // A pending retry belongs to the previous publication. A different
+        // publication on the same key requires a new viewer selection.
+        if self.voice_lifecycle.view_recovery.as_ref().is_some_and(|r|
+            r.key == key && !r.started && Some(r.revision) != revision)
+        {
+            self.cancel_view_recovery_for(key);
+            if let Some((channel,owner)) = super::super::incoming::incoming_stream_identity(key) {
+                let view = format!("{channel}:{owner}");
+                self.voice_lifecycle.view_intents.retain(|k,p| k != &view || p.kind != "screen");
+                self.voice_lifecycle.pending_views.retain(|k,p| k != &view || p.kind != "screen");
+            }
+        }
     }
     pub(super) fn project_screen_availability(&mut self) {
         let offers=self.call_people.iter().filter(|(_,p)|p.screen_sharing).map(|(owner,_)|self.stream_key_for(owner)).collect::<Vec<_>>();
@@ -95,6 +124,13 @@ impl Controller {
             let key=if guild.is_empty(){format!("call:{channel}:{owner}")}else{format!("guild:{guild}:{channel}:{owner}")};
             person.screen_view_unavailable=self.voice_lifecycle.sources.blocked(&key)&&!(owner==&me&&preparing);
         }
+        for call in self.state.incoming_calls.iter_mut().filter(|call| call.channel_id == channel) {
+            for person in &mut call.call_participants {
+                if let Some(current) = self.call_people.get(&person.user.id) {
+                    person.screen_view_unavailable = current.screen_view_unavailable;
+                }
+            }
+        }
     }
     pub(super) async fn end_screen_publication(&mut self,key:&str,participant_left:bool)->Result<(),String> {
         let Some((channel,owner))=super::super::incoming::incoming_stream_identity(key) else{return Ok(());};
@@ -102,6 +138,7 @@ impl Controller {
         if self.voice_lifecycle.sources.revision(key).is_none()
             && self.call_people.get(&owner).is_some_and(|p|p.screen_sharing) {self.track_screen_offer(key,"",false);}
         let ended=self.voice_lifecycle.sources.end(key);
+        self.voice_lifecycle.stream_identities.remove(key);
         self.cancel_view_recovery_for(key);
         let view=format!("{channel}:{owner}");
         self.voice_lifecycle.pending_views.retain(|k,p|k!=&view||p.kind!="screen");

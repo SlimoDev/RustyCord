@@ -4,7 +4,14 @@ use std::collections::HashMap;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Phase { Active, Recovering, Unavailable, Ended }
 #[derive(Clone, Debug)]
-struct Publication { revision:u64, identity:String, phase:Phase }
+struct Publication {
+    revision: u64,
+    identity: String,
+    phase: Phase,
+    // An unsolicited DELETE alone cannot prove the publisher stopped.
+    // A subsequent ordered publisher announcement can resolve that ambiguity.
+    awaiting_offer: bool,
+}
 #[derive(Default)]
 pub(super) struct Sources { next:u64, entries:HashMap<String,Publication> }
 impl Sources {
@@ -14,13 +21,19 @@ impl Sources {
         if let Some(old)=self.entries.get_mut(key) {
             let changed=!identity.is_empty()&&!old.identity.is_empty()&&old.identity!=identity;
             if old.identity.is_empty()&&!identity.is_empty(){old.identity=identity.into();}
-            if !changed && !(old.phase==Phase::Ended&&new_publication) {return Some(old.revision);}
+            let reopened = new_publication && (old.phase == Phase::Ended || old.awaiting_offer);
+            if !changed && !reopened {return Some(old.revision);}
         } else if self.entries.len()>=256 {return None;}
         self.next=self.next.wrapping_add(1).max(1);
-        self.entries.insert(key.into(),Publication {revision:self.next,identity:identity.into(),phase:Phase::Active});
+        self.entries.insert(key.into(),Publication {revision:self.next,identity:identity.into(),phase:Phase::Active,awaiting_offer:false});
         Some(self.next)
     }
     pub(super) fn revision(&self,key:&str)->Option<u64> {self.entries.get(key).map(|p|p.revision)}
+    pub(super) fn await_offer(&mut self, key: &str) {
+        if let Some(p) = self.entries.get_mut(key) {
+            p.awaiting_offer = true;
+        }
+    }
     pub(super) fn phase(&self,key:&str)->Option<Phase> {self.entries.get(key).map(|p|p.phase)}
     pub(super) fn blocked(&self,key:&str)->bool {matches!(self.phase(key),Some(Phase::Ended|Phase::Unavailable))||self.phase(key).is_none()&&self.entries.len()>=256}
     pub(super) fn recover(&mut self,key:&str)->Option<u64> {
@@ -30,11 +43,11 @@ impl Sources {
     }
     pub(super) fn recovered(&mut self,key:&str,revision:u64)->bool {
         let Some(p)=self.entries.get_mut(key).filter(|p|p.revision==revision&&p.phase==Phase::Recovering) else {return false;};
-        p.phase=Phase::Active;true
+        p.phase=Phase::Active;p.awaiting_offer=false;true
     }
     pub(super) fn unavailable(&mut self,key:&str,revision:u64)->bool {
         let Some(p)=self.entries.get_mut(key).filter(|p|p.revision==revision&&p.phase!=Phase::Ended) else {return false;};
-        p.phase=Phase::Unavailable;true
+        p.phase=Phase::Unavailable;p.awaiting_offer=false;true
     }
     /// Returns the semantic transition exactly once, including when a decoder
     /// was never opened or an ambiguous subscription failed earlier.

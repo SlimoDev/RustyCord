@@ -101,14 +101,14 @@ impl Controller {
                 .call_people
                 .get(&self.me())
                 .is_some_and(|p| p.server_mute)
-            && !self.transport_suspended()
+            && !self.media_transport_suspended()
             && self.gateway.as_ref().is_some_and(|g| g.is_ready())
             && bits & required == required;
         (allowed, allowed && bits & (1 << 45) != 0)
     }
     fn board_management(&self) -> (bool, bool) {
         if !self.voice_lifecycle.board.source.is_empty()
-            || self.transport_suspended()
+            || self.media_transport_suspended()
             || !self.state.voice_connected
         {
             return (false, false);
@@ -214,7 +214,7 @@ impl Controller {
     }
     pub(in crate::controller) fn board_sync(&mut self) {
         if self.voice_lifecycle.board.playing
-            && (!self.board_audible() || self.transport_suspended())
+            && (!self.board_audible() || self.media_transport_suspended())
         {
             self.voice_lifecycle.board.stop();
         }
@@ -295,7 +295,7 @@ impl Controller {
             }
             _ => {}
         }
-        if !self.state.voice_connected || self.transport_suspended() {
+        if !self.state.voice_connected || self.media_transport_suspended() {
             return Err("Espera a que se restablezca la conexión de voz.".into());
         }
         let api = self.api()?;
@@ -423,7 +423,7 @@ impl Controller {
 
     pub(super) fn board_effect(&mut self, v: &Value) {
         if !self.board_audible()
-            || self.transport_suspended()
+            || self.media_transport_suspended()
             || s(v, "channel_id") != self.voice_channel
             || s(v, "guild_id") != self.voice_guild
         {

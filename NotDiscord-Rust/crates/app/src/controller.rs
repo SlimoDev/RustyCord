@@ -122,6 +122,8 @@ pub struct Controller {
     restore_channel: String,
     resolved_notification_channel: Option<(u64, Value)>,
     last_guild_channels: HashMap<String, String>,
+    // Current call channel -> chat selected during that call. Session only.
+    call_chat_choice: Option<(String, String)>,
     last_private_channel: String,
     thread_catalog: channel_catalog::ThreadCatalog,
     reading_channel: String,
@@ -317,6 +319,7 @@ impl Controller {
             restore_channel: String::new(),
             resolved_notification_channel: None,
             last_guild_channels: HashMap::new(),
+            call_chat_choice: None,
             last_private_channel: String::new(),
             thread_catalog: channel_catalog::ThreadCatalog::default(),
             reading_channel: String::new(),
@@ -541,6 +544,7 @@ impl Controller {
         self.reset_navigation();
         self.state.selected_channel_id=channel.into();
         self.last_guild_channels.insert(self.state.selected_guild_id.clone(),channel.into());
+        self.remember_call_chat(channel);
         self.state.channel_name=nav.name;
         self.state.selected_channel_kind=nav.kind;
         self.state.can_pin_messages=nav.can_pin;
@@ -1005,6 +1009,7 @@ impl Controller {
         self.friend_pending.clear();
         self.restore_channel.clear();
         self.last_guild_channels.clear();
+        self.call_chat_choice = None;
         self.thread_catalog = channel_catalog::ThreadCatalog::default();
         self.guild_load.clear();
         self.reading_channel.clear();
@@ -1257,6 +1262,37 @@ impl Controller {
             .map(|acl| acl.evaluate(value, self.channels.get(&s(value, "parent_id"))))
             .unwrap_or_default()
     }
+    fn in_call_guild(&self) -> bool {
+        !self.voice_channel.is_empty() && !self.voice_guild.is_empty()
+            && self.voice_guild == self.state.selected_guild_id
+    }
+    fn remember_call_chat(&mut self, channel: &str) {
+        if self.in_call_guild() {
+            self.call_chat_choice = (channel != self.voice_channel)
+                .then(|| (self.voice_channel.clone(), channel.to_owned()));
+        }
+    }
+    fn readable_guild_chat(&self, id: &str) -> Option<String> {
+        self.state.channels.iter().find(|item| item.id == id
+            && matches!(item.kind.as_str(), "text" | "thread" | "voice" | "stage")
+            && item.access.as_ref().is_some_and(|a| a.can_view && a.can_read_history))
+            .map(|item| item.id.clone())
+    }
+    fn guild_entry_chat(&self) -> Option<String> {
+        if self.in_call_guild() && (self.state.voice_connected || self.state.voice_connecting) {
+            if let Some((call, choice)) = &self.call_chat_choice
+                && call == &self.voice_channel
+                && let Some(chat) = self.readable_guild_chat(choice)
+            {
+                return Some(chat);
+            }
+            if let Some(chat) = self.readable_guild_chat(&self.voice_channel) {
+                return Some(chat);
+            }
+        }
+        let remembered = self.last_guild_channels.get(&self.state.selected_guild_id);
+        preferred_guild_channel(&self.state.channels, remembered.map_or("", String::as_str))
+    }
     pub(super) fn recover_guild_navigation(&mut self) -> Result<(), String> {
         if self.state.selected_guild_id.is_empty() {
             return Ok(());
@@ -1267,12 +1303,11 @@ impl Controller {
         if self.guild_load.is_loading(&self.state.selected_guild_id) {
             return Ok(());
         }
-        let candidate =
-            preferred_guild_channel(&self.state.channels, &self.state.selected_channel_id);
-        if candidate.as_deref() == Some(self.state.selected_channel_id.as_str()) {
+        // Channel deltas must not redirect a reader away from a valid voice chat.
+        if self.readable_guild_chat(&self.state.selected_channel_id).is_some() {
             return Ok(());
         }
-        if let Some(id) = candidate {
+        if let Some(id) = self.guild_entry_chat() {
             self.select_channel(&id)
         } else {
             self.reset_navigation();
@@ -1312,7 +1347,8 @@ impl Controller {
             self.guild_acl = None;
         }
         self.state.selected_channel_id = id.into();
-        if !is_dm && !self.state.selected_guild_id.is_empty() {
+        if !is_dm && !self.state.selected_guild_id.is_empty()
+            && nav.as_ref().is_some_and(|item| matches!(item.kind.as_str(), "text" | "thread")) {
             self.last_guild_channels
                 .insert(self.state.selected_guild_id.clone(), id.into());
         }
@@ -1545,15 +1581,19 @@ impl Controller {
                     && action.id == self.voice_channel
                     && (self.state.voice_connected || self.state.voice_connecting)
                 {
-                    let channel = if self.voice_guild.is_empty() {
-                        self.voice_channel.clone()
-                    } else if self.voice_guild == self.state.selected_guild_id {
-                        self.state.selected_channel_id.clone()
-                    } else {
+                    if !self.voice_guild.is_empty() && self.voice_guild != self.state.selected_guild_id {
                         self.select_guild(&self.voice_guild.clone())?;
+                        self.call_chat_choice = None;
                         return Ok(());
-                    };
-                    if !channel.is_empty() { self.select_channel(&channel)?; }
+                    }
+                    if self.voice_guild.is_empty() || self.readable_guild_chat(&self.voice_channel).is_some() {
+                        self.select_channel(&self.voice_channel.clone())?;
+                        self.call_chat_choice = None;
+                    } else if self.guild_load.is_loading(&self.voice_guild) {
+                        self.call_chat_choice = None;
+                    } else {
+                        return Err("No tienes acceso al chat de esta llamada.".into());
+                    }
                 }
                 return Ok(());
             }
@@ -1645,7 +1685,12 @@ impl Controller {
         match action.kind.as_str() {
             "guild" => self.select_guild(&action.id)?,
             "reject-call" => self.reject_call(&action)?,
-            "channel" => self.select_channel_at(&action.id, &action.extra)?,
+            "channel" => {
+                self.select_channel_at(&action.id, &action.extra)?;
+                if self.readable_guild_chat(&action.id).is_some() {
+                    self.remember_call_chat(&action.id);
+                }
+            }
             "chat-visibility" => self.report_chat_visibility(&action)?,
             "call-invite" => self.invite_private_call(&action)?,
             "member-demand" => {
@@ -2167,19 +2212,14 @@ impl Controller {
                 self.rebuild_channels();
                 self.publish();
                 self.subscribe().await;
-                let remembered = if explicit.is_empty() {
-                    self.last_guild_channels
-                        .get(&self.state.selected_guild_id)
-                        .cloned()
-                        .unwrap_or_default()
-                } else {
-                    explicit.clone()
-                };
                 let target = if !explicit.is_empty() {
                     self.state.channels.iter().find(|channel|channel.id==explicit).map(|channel|channel.id.clone())
-                } else { preferred_guild_channel(&self.state.channels, &remembered) };
+                } else { self.guild_entry_chat() };
                 if let Some(channel) = target {
                     self.select_channel(&channel)?;
+                    if !explicit.is_empty() && self.readable_guild_chat(&channel).is_some() {
+                        self.remember_call_chat(&channel);
+                    }
                 } else if !explicit.is_empty() {
                     return Err("La conversación exacta de la notificación ya no está disponible.".into());
                 } else {

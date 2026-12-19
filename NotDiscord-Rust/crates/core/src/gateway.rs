@@ -358,7 +358,7 @@ impl GatewayHandle {
             && self.inner.recovery.request(offer)
     }
     /// Deadline for a replacement after this owner's receiver was closed.
-    /// A live media lease postpones the offer until it actually completes.
+    /// Respect both server and local cooldowns even if a media worker is retiring.
     pub fn recovery_restart_at(&self, baseline: Instant) -> Option<Instant> {
         let previous = *self.inner.recovery.not_before.lock().unwrap_or_else(|error| error.into_inner());
         self.inner.recovery.budget.manual_gateway_at(previous.map_or(baseline, |at| at.max(baseline)))

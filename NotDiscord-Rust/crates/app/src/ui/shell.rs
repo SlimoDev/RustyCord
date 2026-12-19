@@ -3101,7 +3101,8 @@ impl NotDiscordUi {
             Color32::from_rgb(18, 99, 68)
         };
         let return_to_call = !state.call_channel_id.is_empty()
-            && (state.view != "chat" || !super::voice::call_panel_visible(state));
+            && (state.view != "chat" || state.selected_channel_id != state.call_channel_id
+                || !super::voice::call_panel_visible(state));
         ui.horizontal(|ui| {
             let right = if return_to_call { 68. } else { 0. };
             let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width() - right, if desktop { 20. } else { 24. }), egui::Sense::hover());
@@ -4191,6 +4192,63 @@ mod shell_tests {
             let (spacious_flags, spacious) = nav_metrics(&live, false, true, desktop);
             assert!(compact < standard && standard < spacious);
             assert_ne!(standard_flags, spacious_flags, "row cache must invalidate on density changes");
+        }
+    }
+    #[test]
+    fn voice_chat_opens_by_default_and_footer_returns_from_text_in_the_same_guild() {
+        let (mut app, mut commands) = harness();
+        let mut state = state();
+        state.current_user.as_mut().unwrap().id = "100".into();
+        state.view = "chat".into();
+        state.voice_connected = true;
+        state.call_guild_id = "500".into();
+        state.selected_guild_id = "500".into();
+        state.call_channel_id = "200".into();
+        state.selected_channel_id = "200".into();
+        state.selected_channel_kind = "voice".into();
+        assert!(!crate::ui::voice::call_chat_hidden(&app.ctx, &state, &app.data_dir));
+        crate::ui::call_preferences::set_shown(&app.ctx, &app.data_dir, "100", true, false).unwrap();
+        assert!(crate::ui::voice::call_chat_hidden(&egui::Context::default(), &state, &app.data_dir));
+        state.selected_channel_id = "201".into();
+        state.selected_channel_kind = "text".into();
+        assert!(!crate::ui::voice::call_chat_hidden(&app.ctx, &state, &app.data_dir));
+        extracted_frame(&mut app, &state, vec![]);
+        let output = extracted_frame(&mut app, &state, vec![]);
+        let pos = text(&output, "Volver ↗").unwrap();
+        for pressed in [true, false] {
+            extracted_frame(&mut app, &state, pointer(pos, egui::PointerButton::Primary, pressed));
+        }
+        let action = std::iter::from_fn(|| commands.try_recv().ok())
+            .find(|a| a.kind == "return-active-call").unwrap();
+        assert_eq!(action.id, "200");
+    }
+    #[test]
+    fn chat_retry_is_visible_and_clickable_during_a_healthy_call() {
+        for desktop in [false, true] {
+            for width in [640., 1280.] {
+                let (mut app, mut commands) = harness();
+                app.prefs.discord_layout = desktop;
+                let mut state = state();
+                state.voice_connected = true;
+                state.connection_phase = ConnectionPhase::RetryAvailable;
+                state.connection_retry_offer = Some(42);
+                let ctx = app.ctx.clone();
+                let mut draw = |events| ctx.run(egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, 700.))),
+                    events, ..Default::default()
+                }, |ctx| app.draw_shell(ctx, &state));
+                draw(vec![]);
+                let output = draw(vec![]);
+                let pos = text(&output, "Reintentar conexión").expect("missing chat retry during a call");
+                for pressed in [true, false] {
+                    draw(pointer(pos, egui::PointerButton::Primary, pressed));
+                }
+                let mut retries = Vec::new();
+                while let Ok(action) = commands.try_recv() {
+                    if action.kind == "connection-retry" { retries.push(action.extra); }
+                }
+                assert_eq!(retries, ["42"], "desktop={desktop} width={width}");
+            }
         }
     }
     #[test]

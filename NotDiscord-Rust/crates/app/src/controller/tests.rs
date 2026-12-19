@@ -406,6 +406,84 @@ fn revoked_or_deleted_remembered_channel_falls_back_and_empty_guild_clears_conte
 }
 
 #[tokio::test]
+async fn guild_entry_follows_the_call_until_a_chat_is_chosen_and_return_targets_voice() {
+    let (mut c, _) = Controller::test_fixture();
+    selected(&mut c);
+    c.state.connection_phase = ConnectionPhase::Cooldown;
+    c.state.guilds = ["10","11"].into_iter().map(|id| NavItem {
+        id:id.into(), kind:"guild".into(), ..Default::default()
+    }).collect();
+    c.last_guild_channels.insert("10".into(),"102".into());
+    c.voice_channel = "103".into();
+    c.voice_guild = "10".into();
+    c.state.voice_connected = true;
+    c.voice_attempt = 7;
+    async fn enter(c: &mut Controller, guild: &str) {
+        c.act(UiAction::id("guild",guild)).await.unwrap();
+        c.complete(UiAction::id("__guild",guild),json!({
+            "guild":{"id":guild,"owner_id":"1","roles":[]},"member":{"user":{"id":"1"},"roles":[]},
+            "channels":[{"id":format!("{guild}1"),"guild_id":guild,"type":0,"name":"First"},
+                        {"id":format!("{guild}2"),"guild_id":guild,"type":0,"name":"Second"},
+                        {"id":format!("{guild}3"),"guild_id":guild,"type":2,"name":"Voice"}]
+        })).await.unwrap();
+    }
+    enter(&mut c,"10").await;
+    assert_eq!(c.state.selected_channel_id,"103");
+    c.recover_guild_navigation().unwrap();
+    assert_eq!(c.state.selected_channel_id,"103");
+    c.act(UiAction::id("channel","101")).await.unwrap();
+    enter(&mut c,"11").await;
+    assert_eq!(c.state.selected_channel_id,"111");
+    c.act(UiAction::id("channel","112")).await.unwrap();
+    c.voice_attempt += 1;
+    enter(&mut c,"10").await;
+    assert_eq!(c.state.selected_channel_id,"101");
+    let mut back = UiAction::id("return-active-call","103");
+    back.extra = c.voice_attempt.to_string();
+    back.channel_id = c.generation.to_string();
+    c.act(back.clone()).await.unwrap();
+    assert_eq!(c.state.selected_channel_id,"103");
+    c.act(UiAction::id("channel","102")).await.unwrap();
+    enter(&mut c,"11").await;
+    assert_eq!(c.state.selected_channel_id,"112");
+    c.act(back).await.unwrap();
+    assert_eq!(c.state.selected_guild_id,"10");
+    enter(&mut c,"10").await;
+    assert_eq!(c.state.selected_channel_id,"103");
+    c.voice_channel.clear();
+    c.voice_guild.clear();
+    c.state.voice_connected = false;
+    enter(&mut c,"10").await;
+    assert_eq!(c.state.selected_channel_id,"102");
+    assert!(c.media.is_none() && c.gateway.is_none());
+}
+
+#[test]
+fn guild_call_default_respects_revocation_and_never_opens_an_unrelated_voice_channel() {
+    let (mut c, _) = Controller::test_fixture();
+    c.state.selected_guild_id = "10".into();
+    c.voice_guild = "10".into();
+    c.voice_channel = "97".into();
+    c.state.voice_connected = true;
+    c.state.channels = vec![guild_channel("91","voice",true,true),
+        guild_channel("97","voice",true,false),guild_channel("98","text",false,false),
+        guild_channel("99","text",true,true)];
+    c.remember_call_chat("98");
+    assert_eq!(c.guild_entry_chat().as_deref(),Some("99"));
+    c.state.channels[1] = guild_channel("97","voice",true,true);
+    assert_eq!(c.guild_entry_chat().as_deref(),Some("97"));
+    c.remember_call_chat("99");
+    c.voice_channel = "91".into();
+    assert_eq!(c.guild_entry_chat().as_deref(),Some("91"));
+    c.state.voice_connected = false;
+    assert_eq!(c.guild_entry_chat().as_deref(),Some("99"));
+    c.state.voice_connecting = true;
+    assert_eq!(c.guild_entry_chat().as_deref(),Some("91"));
+    c.state.selected_guild_id = "11".into();
+    assert_eq!(c.guild_entry_chat().as_deref(),Some("99"));
+}
+
+#[tokio::test]
 async fn startup_restores_guild_but_ignores_saved_channel_and_selects_first_accessible_text() {
     let (mut c, _) = Controller::test_fixture();
     selected(&mut c);
