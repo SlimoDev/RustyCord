@@ -782,7 +782,22 @@ pub fn ready_metadata(data: &Value) -> Value {
         voice_budget = voice_budget.saturating_sub(source.len());
         Some(json!({"guild_id":guild_id,"partial":!complete,"states":values}))
     }).collect::<Vec<_>>();
-    json!({"presences":presences,"settings":settings,"read_states":reads,"guild_voice_states":guild_voice_states,"self_status":if settings_proto::valid_presence(&status){status}else{String::new()}})
+    // READY_SUPPLEMENTAL may contain only voice states. Keep its separately
+    // delivered READY permissions until a real channel or role change.
+    let me = s(&data["user"], "id");
+    let mut voice_channels = serde_json::Map::new();
+    let mut remaining = 4096;
+    for (index, guild) in items(&data["guilds"]).iter().take(500).enumerate() {
+        if remaining == 0 || me.is_empty() { break; }
+        let Some(channels) = guild["channels"].as_array() else { continue; };
+        let mut visible = crate::access::GuildAccess::visible_voice_channels(
+            guild, channels, items(&data["merged_members"][index]), &me,
+        );
+        visible.truncate(remaining);
+        remaining -= visible.len();
+        if !visible.is_empty() { voice_channels.insert(s(guild, "id"), json!(visible)); }
+    }
+    json!({"presences":presences,"settings":settings,"read_states":reads,"guild_voice_states":guild_voice_states,"visible_voice_channels":voice_channels,"self_status":if settings_proto::valid_presence(&status){status}else{String::new()}})
 }
 #[cfg(test)]
 mod tests {

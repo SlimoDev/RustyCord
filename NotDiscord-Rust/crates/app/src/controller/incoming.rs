@@ -231,6 +231,7 @@ impl Controller {
         }
         let me=self.me();
         self.observe_voice_rejoin_permissions(kind, &value);
+        self.observe_friend_voice_access(kind, &value, &me);
         self.read_index.observe(kind,&value,&me);
         let known_channel=self.channels.contains_key(&s(&value,"id"));
         self.guild_load.observe(kind,&value,&me,known_channel);

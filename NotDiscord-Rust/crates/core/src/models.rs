@@ -825,6 +825,9 @@ pub struct AppSnapshot {
     pub guild_settings: Option<crate::guild_settings::GuildSettings>,
     pub member_moderation: Option<crate::member_moderation::MemberModeration>,
     pub guild_voice_members: Vec<crate::guild_settings::GuildVoiceMember>,
+    /// Derived for this frame only. Never persist other people's voice presence.
+    #[serde(skip)]
+    pub friends_in_voice: std::collections::HashSet<String>,
     pub guild_nicknames: HashMap<String, String>,
     pub search_people: Vec<Person>,
     pub guild_members_partial: bool,

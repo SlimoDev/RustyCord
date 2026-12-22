@@ -62,7 +62,10 @@ fn try_sources(
             if cancelled() {
                 return Err(CANCELLED.into());
             }
-            if attempted.len() == MAX_ATTEMPTS {
+            // A full catalog of expired URLs must still leave one attempt
+            // for a replacement that is declared by the provider page.
+            let reserve = usize::from(gif_page(key) && metadata.is_some());
+            if attempted.len() >= MAX_ATTEMPTS - reserve {
                 break;
             }
             if !attempted.insert(url.clone()) {
@@ -231,6 +234,24 @@ mod tests {
             remember_variants(key, "", &[], &[], "https://media.tenor.com/fixed.gif");
             assert_eq!(candidates(key)[0], proxy);
         }
+    }
+
+    #[test]
+    fn seven_expired_variants_still_leave_one_slot_for_fresh_page_media() {
+        let page = page();
+        let urls: Vec<_> = (0..7).map(|i| format!("https://static.klipy.com/stale-{i}.gif")).collect();
+        let videos = ["https://static.klipy.com/v1.mp4".into(), "https://static.klipy.com/v2.mp4".into()];
+        remember_variants(&page, &urls[0], &urls[1..4], &videos, &urls[6]);
+        let mut calls = vec![];
+        let updated = "https://static.klipy.com/current.gif";
+        let result = try_sources(&page, &|| false, |url| {
+            calls.push(url.to_owned());
+            if url == updated { Ok(frames(2)) } else { Err(status_error(StatusCode::NOT_FOUND).unwrap()) }
+        }, || Ok(updated.into())).unwrap();
+        assert_eq!(result.frames.len(), 2);
+        assert_eq!(calls.len(), MAX_ATTEMPTS);
+        assert_eq!(calls.last().unwrap(), updated);
+        assert_eq!(known_animation(&page).as_deref(), Some(updated));
     }
 
     #[test]

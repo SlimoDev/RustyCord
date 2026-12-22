@@ -512,6 +512,83 @@ mod tests {
         task.abort();
     }
     #[tokio::test]
+    async fn system_idle_request_follows_the_call_not_window_focus_or_the_chat_gateway() {
+        let (mut c, _, _, owner) = fixture();
+        c.poll_power_events().await;
+        assert!(c.power.call_request_active());
+        c.state.connection_phase = ConnectionPhase::Cooldown;
+        c.poll_power_events().await;
+        assert!(c.power.call_request_active());
+        c.observe_voice_power(PowerEvent::Suspend { episode: 1 });
+        c.poll_power_events().await;
+        assert!(!c.power.call_request_active());
+        c.observe_voice_power(PowerEvent::Resume {
+            episode: 1, source: crate::platform::power::ResumeSource::Automatic,
+        });
+        c.poll_power_events().await;
+        assert!(c.power.call_request_active());
+        c.voice_channel.clear();
+        c.poll_power_events().await;
+        assert!(!c.power.call_request_active());
+        owner.abort();
+    }
+    #[tokio::test(start_paused = true)]
+    async fn dead_udp_during_sleep_retires_before_one_fresh_request_in_either_ack_order() {
+        for ack_first in [false, true] {
+            let (mut c, _, _, owner) = fixture();
+            let (media, calls) = MediaBridge::fake(|command, _| match command {
+                "suspendVoice" => Err("session already gone".into()),
+                "disconnect" => Ok(json!({"state":"disconnected"})),
+                other => panic!("unexpected {other}"),
+            });
+            c.media = Some(media);
+            c.observe_voice_power(PowerEvent::Suspend { episode: 1 });
+            if ack_first { pump(&mut c).await; }
+            c.media_event(json!({"event":"voiceState","state":"error","mediaSession":10,
+                "transportGeneration":0,"recoveryClass":"fresh-candidate","reason":{"code":"UDP_FAILED"}})).await.unwrap();
+            pump(&mut c).await;
+            tokio::time::advance(Duration::from_secs(1800)).await;
+            pump(&mut c).await;
+            assert_eq!(*calls.lock().unwrap(), ["suspendVoice", "disconnect"]);
+            assert!(c.voice_lifecycle.transport_recovery.as_ref().unwrap().permit.is_none());
+            c.observe_voice_power(PowerEvent::Resume {
+                episode: 1, source: crate::platform::power::ResumeSource::Automatic,
+            });
+            // An offline recorder cannot receive READY after suspend. Substitute
+            // a newly synchronized fixture only after the real wake transition.
+            let (gateway, mut wire, writer) = GatewayHandle::offline_recorder(SafetyGate::default());
+            c.gateway = Some(gateway);
+            c.connection_changed(notdiscord_core::gateway::ConnectionChange::new(
+                ConnectionPhase::Synchronized, Duration::ZERO, true,
+            ));
+            pump(&mut c).await;
+            let join = wire.try_recv().unwrap();
+            assert_eq!(join["op"], 4);
+            assert_eq!(join["d"]["channel_id"], "2");
+            assert!(wire.try_recv().is_err());
+            assert_eq!(*calls.lock().unwrap(), ["suspendVoice", "disconnect"]);
+            owner.abort();
+            writer.abort();
+        }
+    }
+    #[tokio::test(start_paused = true)]
+    async fn missing_credentials_after_a_fresh_request_recheck_only_an_established_call() {
+        for established in [true, false] {
+            let (mut c, _, mut wire, owner) = fixture();
+            c.api = Some(Api::new("synthetic-rejoin-credential".into()).unwrap());
+            if !established { c.state.call_started_at = None; }
+            c.media_event(json!({"event":"voiceState","state":"error","mediaSession":10,
+                "transportGeneration":0,"recoveryClass":"fresh-candidate","reason":{"code":"UDP_FAILED"}})).await.unwrap();
+            pump(&mut c).await;
+            assert_eq!(wire.try_recv().unwrap()["op"], 4);
+            tokio::time::advance(ATTEMPT_LIMIT + Duration::from_secs(1)).await;
+            pump(&mut c).await;
+            assert_eq!(c.voice_lifecycle.transport_recovery.as_ref().unwrap().rejoin_after.is_some(), established);
+            assert!(wire.try_recv().is_err());
+            owner.abort();
+        }
+    }
+    #[tokio::test]
     async fn duplicate_power_notices_wait_for_gateway_and_do_not_add_resume_attempts() {
         let (mut c, calls, mut wire, task) = fixture();
         c.state.connection_phase = ConnectionPhase::Recovering;
@@ -786,6 +863,8 @@ pub(super) struct VoiceRecovery {
     eligible: bool,
     power_episode: Option<u64>,
     power_suspended: bool,
+    // A failed suspend ACK can race the native session's final event.
+    suspend_error_until: Option<Instant>,
     deadline: Instant,
     reason: String,
     media: MediaBridge,
@@ -925,6 +1004,7 @@ impl Controller {
             eligible: false,
             power_episode: None,
             power_suspended: false,
+            suspend_error_until: None,
             deadline: Instant::now() + WAIT_LIMIT,
             reason,
             media,
@@ -1110,6 +1190,18 @@ impl Controller {
                 }
                 recovery.transport_generation = generation;
             }
+            // The native transport can die between the Windows suspend
+            // notification and its ACK. A dead session cannot emit a later
+            // resumeEligible. Change routes only before spending the permit.
+            if terminal && recovery.phase == Phase::Waiting && recovery.mode == Mode::Resume
+                && recovery.permit.is_none() && fresh_candidate(value)
+                && value["mediaSession"].as_u64() == Some(recovery.media_session)
+            {
+                recovery.mode = Mode::Fresh;
+                recovery.suspend_error_until = None;
+                recovery.ready = None;
+                recovery.reason = safe_reason(value);
+            }
             recovery.eligible = value["resumeEligible"] == true;
             if terminal && recovery.mode == Mode::Fresh {
                 recovery.eligible = true;
@@ -1178,6 +1270,7 @@ impl Controller {
             return;
         }
         recovery.phase = Phase::Stopping;
+        self.voice_lifecycle.join_wait = None;
         recovery.ready = None;
         recovery.eligible = false;
         recovery.reason = format!("{} {}", recovery.reason, message);
@@ -1305,6 +1398,9 @@ impl Controller {
                 }
                 self.recovery.power_episode = episode;
                 self.recovery.power_suspended = true;
+                // Windows may clear the request on explicit sleep. Even when
+                // both notifications arrive in one tick, acquire a new handle.
+                self.power.set_call_active(false);
                 self.cancel_scheduled_rejoin();
                 diagnostics::record(
                     Component::Controller,
@@ -1392,6 +1488,9 @@ impl Controller {
                 }
                 recovery.power_suspended = false;
                 recovery.deadline = Instant::now() + WAIT_LIMIT;
+                if recovery.suspend_error_until.is_some() {
+                    recovery.suspend_error_until = Some(Instant::now() + Duration::from_secs(2));
+                }
                 self.state.call_status_label =
                     "Esperando conexión para recuperar la llamada…".into();
                 self.refresh_call();
@@ -1414,6 +1513,13 @@ impl Controller {
                 break;
             };
             self.observe_voice_power(event);
+        }
+        let in_call = self.state.signed_in && !self.recovery.power_suspended
+            && !self.voice_channel.is_empty() && self.voice_lifecycle.leaving.is_none()
+            && (self.state.voice_connected
+                || self.state.voice_connecting && self.state.call_started_at.is_some());
+        if !self.power.set_call_active(in_call) {
+            diagnostics::record(Component::Controller, Code::CallPowerUnavailable, DiagnosticPhase::Start, 0);
         }
     }
     pub(in crate::controller) async fn tick_voice_recovery(&mut self) -> Result<(), String> {
@@ -1499,7 +1605,17 @@ impl Controller {
             let recovery = self.voice_lifecycle.transport_recovery.as_mut().unwrap();
             if !matches!(recovery.phase, Phase::Stopping | Phase::Retiring) {
                 match (kind, result) {
+                    // A terminal event already retired the session. Disconnect
+                    // all owners below and require that ACK before joining.
+                    (WorkKind::Suspend, _) if recovery.mode == Mode::Fresh
+                        && recovery.phase == Phase::Waiting && recovery.permit.is_none() => {}
                     (WorkKind::Suspend, Ok(value)) if value["suspended"] == true => {}
+                    (WorkKind::Suspend, Err(_)) if recovery.phase == Phase::Waiting => {
+                        // Let the ordered voiceState event identify a lost UDP
+                        // transport. A failed command alone cannot authorize a join.
+                        recovery.eligible = false;
+                        recovery.suspend_error_until = Some(Instant::now() + Duration::from_secs(2));
+                    }
                     (WorkKind::CloseOld, Ok(value)) if value["state"] == "disconnected" => {
                         recovery.phase = Phase::Waiting;
                         recovery.fresh_closed = true;
@@ -1576,8 +1692,18 @@ impl Controller {
             );
             return Ok(());
         }
+        if !recovery.power_suspended && let Some(until) = recovery.suspend_error_until {
+            if Instant::now() >= until {
+                self.stop_transport_recovery("El motor no confirmó la suspensión de la llamada.");
+            }
+            return Ok(());
+        }
         if !recovery.power_suspended && Instant::now() >= recovery.deadline {
-            if recovery.phase == Phase::Resuming {
+            // A same-channel update can go unanswered after transport loss.
+            // Only an established call with no new connection attempt may
+            // enter the existing single delayed, permission-checked rejoin.
+            if recovery.phase == Phase::Resuming || (recovery.phase == Phase::FreshWaiting
+                && !self.voice_started && recovery.work.is_none() && self.state.call_started_at.is_some()) {
                 self.schedule_rejoin_after_resume();
             } else {
                 self.stop_transport_recovery("La recuperación no terminó dentro de su plazo. No se emitirá otra conexión automáticamente.");

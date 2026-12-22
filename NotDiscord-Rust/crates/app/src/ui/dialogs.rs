@@ -700,6 +700,49 @@ mod tests {
         assert!(view.variants.is_empty());
     }
     #[test]
+    fn recent_gallery_uses_updated_favorite_media_without_mutating_history_or_requesting_catalog() {
+        let (mut app, _, mut commands) = super::super::tests::harness();
+        let state = super::super::tests::signed_in("synthetic-gif-owner");
+        let page = format!("https://tenor.com/view/recent-{}", uuid::Uuid::new_v4());
+        let old = "https://media.tenor.com/old.gif";
+        let fresh = "https://media.tenor.com/updated.gif";
+        let video = "https://media.tenor.com/watch.mp4";
+        let poster = "https://media.tenor.com/poster.jpg";
+        let item = PickerValue { value: page.clone(), image_url: poster.into(), animation_url: old.into(), ..Default::default() };
+        app.picker_history.gif_recent.push(item);
+        app.receive_gif_favorite_page(GifPage {
+            items: vec![
+                GifItem { url: page.clone(), thumbnail_url: poster.into(), animation_url: fresh.into(),
+                    variants: GifVariants { videos: vec![video.into()], ..Default::default() }, ..Default::default() },
+                GifItem { url: "https://tenor.com/view/unrelated".into(), thumbnail_url: poster.into(),
+                    animation_url: "https://media.tenor.com/unrelated.gif".into(), ..Default::default() }
+            ], ..Default::default()
+        });
+        let mut view = GifPickerView { mode: GifMode::Recent, local_dirty: true, ..Default::default() };
+        app.rebuild_local_gif_items(&mut view, &state);
+        assert_eq!(view.items.len(), 1);
+        let item = &view.items[0];
+        assert_eq!(item.value, page);
+        assert_eq!(item.animation_url, fresh);
+        assert_eq!(view.variants[&page].videos, [video]);
+        assert_eq!(app.picker_history.gif_recent[0].animation_url, old);
+        assert_eq!(gif_thumbnail_source(item, view.variants.get(&page), |s| s == poster), Some(fresh));
+        assert!(commands.try_recv().is_err());
+    }
+    #[test]
+    fn expired_posters_can_reach_the_page_without_reselecting_stale_animation() {
+        let page = format!("https://tenor.com/view/retry-{}", uuid::Uuid::new_v4());
+        let old = "https://media.tenor.com/stale.gif";
+        let poster = "https://media.tenor.com/expired.jpg";
+        let item = PickerValue { value: page.clone(), image_url: poster.into(), animation_url: old.into(), ..Default::default() };
+        resources::remember_source(&page, old);
+        assert_eq!(gif_thumbnail_source(&item, None, |_| false), Some(poster));
+        assert_eq!(gif_thumbnail_source(&item, None, |s| s == poster), Some(old));
+        assert_eq!(gif_thumbnail_source(&item, None, |_| true), Some(page.as_str()));
+        assert_eq!(resources::known_animation(&page), None);
+        assert!(!resources::remember_source(&page, old));
+    }
+    #[test]
     fn gif_gallery_fixture_paints_without_network_or_catalog_commands() {
         let (mut app, _, mut commands) = super::super::tests::harness();
         let ctx = app.ctx.clone();
@@ -2164,7 +2207,7 @@ impl NotDiscordUi {
             .on_hover_cursor(egui::CursorIcon::PointingHand)
             .on_hover_text(format!("{}\n{username}", person.name))
     }
-    fn gif_lookup_command(&mut self) {
+    fn gif_lookup_command(&mut self, refresh: bool) {
         let scope=self.paint_scope.clone();
         let opening=uuid::Uuid::new_v4().to_string();
         let stamp=crate::pickers::CatalogRequest{owner:scope.owner.clone(),generation:scope.generation,opening:opening.clone(),
@@ -2172,7 +2215,7 @@ impl NotDiscordUi {
         self.gif_favorites_opening=opening;
         self.gif_favorites=GifFavorites::Loading;
         self.send("picker-history","","",serde_json::json!({"owner":scope.owner,"generation":scope.generation}).to_string(),"");
-        self.send("gif-catalog","","",serde_json::to_string(&stamp).unwrap_or_default(),"");
+        self.send("gif-catalog",if refresh { "refresh-links" } else { "" },"",serde_json::to_string(&stamp).unwrap_or_default(),"");
     }
     /// One demand per session, or one explicit check. Hovering and repainting
     /// only reach this guard; the read itself is a single request.
@@ -2180,7 +2223,7 @@ impl NotDiscordUi {
         if !self.paint_scope.suspended && self.gif_favorites != GifFavorites::Loading
             && (check || self.gif_favorites == GifFavorites::Unknown)
         {
-            self.gif_lookup_command();
+            self.gif_lookup_command(check);
         }
     }
     pub(super) fn gif_favorite_state(&self,value:&PickerValue)->GifFavorite{
@@ -2362,14 +2405,15 @@ impl NotDiscordUi {
         }
     }
 
-    fn rebuild_local_gif_items(&self, view: &mut GifPickerView) {
+    fn rebuild_local_gif_items(&self, view: &mut GifPickerView, state: &AppSnapshot) {
         if !std::mem::take(&mut view.local_dirty) {
             return;
         }
+        if !matches!(view.mode, GifMode::Recent | GifMode::Favorites) { return; }
+        view.variants.clear();
         let mut values = match view.mode {
             GifMode::Recent => self.picker_history.gif_recent.clone(),
             GifMode::Favorites => {
-                view.variants.clear();
                 let mut values: Vec<_> = self.remote_gif_favorites.iter().map(|item| {
                     let value = gif_picker_value(item);
                     if let Some(variants) = item.get("Variants")
@@ -2394,6 +2438,41 @@ impl NotDiscordUi {
         };
         let mut seen = HashSet::new();
         values.retain(|value| seen.insert(value.descriptor().logical_id));
+        // A recent entry persists only its original link and two renditions.
+        // Enrich this view from current metadata without rewriting history or
+        // conflating unrelated pages that happen to use the same thumbnail.
+        let index: HashMap<_,_> = values.iter().enumerate()
+            .map(|(i, item)| (item.descriptor().logical_id, i)).collect();
+        if view.mode == GifMode::Recent {
+            for remote in &self.remote_gif_favorites {
+                let item = gif_picker_value(remote);
+                if let Some(&i) = index.get(&item.descriptor().logical_id) {
+                    let variants = remote.get("Variants")
+                        .and_then(|v| serde_json::from_value::<GifVariants>(v.clone()).ok())
+                        .unwrap_or_default();
+                    merge_gif_renditions(&mut values[i], &mut view.variants, &item, variants);
+                }
+            }
+        }
+        let mut in_chat = std::collections::HashSet::new();
+        for file in state.messages.iter().rev().flat_map(|m| m.attachments.iter())
+            .filter(|file| file.animated).take(96)
+        {
+            let descriptor = notdiscord_core::parsing::media_descriptor(file);
+            if let Some(&i) = index.get(&descriptor.logical_id) && in_chat.insert(i) {
+                let item = PickerValue {
+                    value: file.url.clone(),
+                    image_url: descriptor.poster_url.unwrap_or_default(),
+                    animation_url: descriptor.animation_url.unwrap_or_default(),
+                    ..Default::default()
+                };
+                let variants = GifVariants {
+                    alternatives: file.animation_alternatives.clone(),
+                    videos: file.animation_videos.clone(),
+                };
+                merge_gif_renditions(&mut values[i], &mut view.variants, &item, variants);
+            }
+        }
         view.items = values;
     }
 
@@ -2585,7 +2664,7 @@ impl NotDiscordUi {
         let mut action = None;
         let mut choice = None;
         let mut playback_action = None;
-        self.rebuild_local_gif_items(&mut picker.gif_view);
+        self.rebuild_local_gif_items(&mut picker.gif_view, state);
         let view = &mut picker.gif_view;
         if !self.prefs.allow_gif_playback || view.playback.as_ref().is_some_and(|playback| {
             !view.items.iter().any(|item| item.value == playback.value)
@@ -2594,7 +2673,7 @@ impl NotDiscordUi {
         }
         let discord_layout = self.prefs.discord_layout;
         let hover_preview = self.prefs.gif_hover_preview && self.prefs.animate_visuals()
-            && !scope.suspended && self.viewer.is_none();
+            && !scope.suspended && self.viewer.is_none() && view.playback.is_none();
         if !hover_preview { self.pictures.stop_picker_hover(); }
         if open {
             let size = if discord_layout { egui::vec2(514., 618.) } else { egui::vec2(712., 584.) };
@@ -2664,14 +2743,13 @@ impl NotDiscordUi {
                         } else if count > 0 && !discord_layout {
                             ui.label(RichText::new(count.to_string()).color(self.theme.muted));
                         }
-                        if !matches!(view.mode, GifMode::Favorites | GifMode::Categories)
-                            && !scope.suspended
+                        if view.mode != GifMode::Categories && !view.pending && !scope.suspended
                         {
                             if self.gif_favorites == GifFavorites::Loading {
                                 ui.label(RichText::new("Consultando guardados…").color(self.theme.muted));
-                            } else if self.gif_favorites != GifFavorites::Ready
-                                && ui.small_button("Comprobar guardados")
-                                    .on_hover_text("Consulta los guardados de Discord para habilitar las estrellas.")
+                            } else if (self.gif_favorites != GifFavorites::Ready || matches!(view.mode, GifMode::Recent | GifMode::Favorites))
+                                && ui.small_button(if self.gif_favorites == GifFavorites::Ready { "Actualizar enlaces" } else { "Comprobar guardados" })
+                                    .on_hover_text("Vuelve a consultar los guardados de Discord para actualizar las estrellas y los enlaces disponibles.")
                                     .clicked()
                             {
                                 self.ensure_gif_favorites(true);
@@ -2686,10 +2764,24 @@ impl NotDiscordUi {
                             }
                         });
                     }
-                    if let Some(failure) = view.playback.as_ref()
-                        .and_then(|playback| self.pictures.gif_error(&playback.source, resources::GifSurface::Picker))
+                    if let Some(playback) = view.playback.as_ref()
+                        && let Some(failure) = self.pictures.gif_error(&playback.source, resources::GifSurface::Picker)
                     {
-                        ui.add(egui::Label::new(failure).truncate()).on_hover_text(failure);
+                        ui.horizontal_wrapped(|ui| {
+                            if ui.add_enabled(!scope.suspended && !self.pictures.visuals_suspended(), egui::Button::new("Reintentar GIF").small()).clicked()
+                                && let Some(item) = view.items.iter().find(|item| item.value == playback.value)
+                                && let Some(source) = gif_picker_animation(item)
+                            {
+                                view.remember_item(item);
+                                playback_action = Some(GifPickerPlayback { value: item.value.clone(), source: source.into() });
+                            }
+                            if crate::pickers::safe_link(&playback.value) && ui.small_button("Abrir original").clicked()
+                                && crate::platform::open_link(&playback.value).is_err()
+                            {
+                                self.error = "No se pudo abrir el enlace del GIF.".into();
+                            }
+                            ui.add(egui::Label::new(failure).truncate()).on_hover_text(failure);
+                        });
                     }
                     let footer = if view.has_more { 40. } else { 0. };
                     let height = (ui.available_height() - footer).clamp(1., if discord_layout { 478. } else { 432. });
@@ -2751,7 +2843,9 @@ impl NotDiscordUi {
                                                         }
                                                     } else {
                                                         let item = &view.items[index];
-                                                        let source = gif_thumbnail_source(item);
+                                                        let source = gif_thumbnail_source(item, view.variants.get(&item.value), |url| {
+                                                            self.pictures.preview_link_expired(url, GIF_PREVIEW_SIDE)
+                                                        });
                                                         let title = if item.name.is_empty() { "GIF" } else { &item.name };
                                                         let playback_source = view.playback.as_ref()
                                                             .filter(|playing| playing.value == item.value && self.viewer.is_none())
@@ -3553,15 +3647,74 @@ fn gif_gallery_grid(width: f32, compact: bool, discord_layout: bool) -> (usize, 
     (columns, tile, height)
 }
 
-fn gif_thumbnail_source(value: &PickerValue) -> Option<&str> {
-    [
-        value.image_url.as_str(),
-        value.animation_url.as_str(),
-        value.value.as_str(),
-    ]
-    .into_iter()
-    .find_map(crate::pickers::thumbnail)
-    .or_else(|| crate::pickers::is_page(&value.value).then_some(value.value.as_str()))
+fn merge_gif_renditions(
+    item: &mut PickerValue,
+    sets: &mut HashMap<String, GifVariants>,
+    fresh: &PickerValue,
+    variants: GifVariants,
+) {
+    use notdiscord_core::parsing::{animation_rendition, gif_video_rendition, same_media_resource, prefer_media_url};
+    if !same_media_resource(&item.value, &fresh.value) { return; }
+    let mut merged = GifVariants::default();
+    let previous = sets.remove(&item.value).unwrap_or_default();
+    if let Some(image) = crate::pickers::thumbnail(&fresh.image_url) {
+        item.image_url = if same_media_resource(&item.image_url, image) {
+            prefer_media_url(&item.image_url, image).to_owned()
+        } else {
+            image.to_owned()
+        };
+    }
+    let old = item.animation_url.clone();
+    if animation_rendition(&fresh.animation_url) {
+        item.animation_url = if same_media_resource(&old, &fresh.animation_url) {
+            prefer_media_url(&old, &fresh.animation_url).to_owned()
+        } else {
+            fresh.animation_url.clone()
+        };
+    }
+    for url in std::iter::once(fresh.animation_url.clone())
+        .chain(variants.alternatives).chain([fresh.value.clone(), old]).chain(previous.alternatives)
+    {
+        if url != item.animation_url && url != item.value && animation_rendition(&url)
+            && !merged.alternatives.contains(&url) {
+            merged.alternatives.push(url);
+            if merged.alternatives.len() == 3 { break; }
+        }
+    }
+    for url in variants.videos.into_iter().chain(previous.videos) {
+        if gif_video_rendition(&url) && !merged.videos.contains(&url) {
+            merged.videos.push(url);
+            if merged.videos.len() == 2 { break; }
+        }
+    }
+    if !merged.is_empty() { sets.insert(item.value.clone(), merged); }
+}
+
+fn gif_thumbnail_source<'a>(
+    value: &'a PickerValue,
+    variants: Option<&'a GifVariants>,
+    expired: impl Fn(&str) -> bool,
+) -> Option<&'a str> {
+    // Use at most two additional advertised images and then the provider
+    // page. A pending, rate-limited or deferred request never advances.
+    let mut stale = [""; 3];
+    let mut count = 0;
+    for candidate in [value.image_url.as_str(), value.animation_url.as_str(), value.value.as_str()]
+        .into_iter().chain(variants.into_iter().flat_map(|v| v.alternatives.iter().take(3).map(String::as_str)))
+        .filter_map(crate::pickers::thumbnail)
+    {
+        if stale.contains(&candidate) { continue; }
+        if !expired(candidate) { return Some(candidate); }
+        stale[count] = candidate;
+        count += 1;
+        if count == stale.len() { break; }
+    }
+    if crate::pickers::is_page(&value.value) {
+        if count > 0 { resources::forget_expired_posters(&value.value, &stale[..count]); }
+        Some(&value.value)
+    } else {
+        count.checked_sub(1).map(|i| stale[i])
+    }
 }
 
 fn gif_picker_animation(value: &PickerValue) -> Option<&str> {

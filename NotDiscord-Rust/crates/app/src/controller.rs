@@ -4,6 +4,7 @@ use incoming::snowflake_greater;
 mod deleted_logs;
 pub(crate) mod presence;
 mod observed_calls;
+mod friend_voice;
 mod profile_editor;
 mod reaction_users;
 mod attachments;
@@ -122,6 +123,7 @@ pub struct Controller {
     restore_channel: String,
     resolved_notification_channel: Option<(u64, Value)>,
     last_guild_channels: HashMap<String, String>,
+    friend_voice: friend_voice::VisibleChannels,
     // Current call channel -> chat selected during that call. Session only.
     call_chat_choice: Option<(String, String)>,
     last_private_channel: String,
@@ -319,6 +321,7 @@ impl Controller {
             restore_channel: String::new(),
             resolved_notification_channel: None,
             last_guild_channels: HashMap::new(),
+            friend_voice: Default::default(),
             call_chat_choice: None,
             last_private_channel: String::new(),
             thread_catalog: channel_catalog::ThreadCatalog::default(),
@@ -573,6 +576,7 @@ impl Controller {
         if let Ok(mut slot) = self.latest_snapshot.lock() {
             let mut snapshot=self.state.clone();
             presence::project_self(&mut snapshot);
+            self.friend_voice.project(&mut snapshot);
             snapshot.upload_limit=self.upload_limit();
             snapshot.call_discovery_uncertain = self.visible_call_discovery_uncertain();
             snapshot.call_discovery_confirmed = self.visible_call_discovery_confirmed();
@@ -855,6 +859,7 @@ impl Controller {
         }
     }
     fn reset_session_view(&mut self) {
+        self.friend_voice = Default::default();
         self.stickers = Default::default();
         self.ram_history_reload = None;
         self.observed_calls = Default::default();
@@ -2186,6 +2191,7 @@ impl Controller {
                 self.guild_raw = value["guild"].clone();
                 self.state.chat_load = ChatLoad::Loaded;
                 self.self_member = value["member"].clone();
+                self.loaded_voice_channels(&value);
                 self.seed_guild_nicknames();
                 self.guild_acl = Some(GuildAccess::from_values(
                     &self.guild_raw,

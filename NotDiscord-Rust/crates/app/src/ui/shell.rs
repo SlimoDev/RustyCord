@@ -327,6 +327,25 @@ fn own_game(state: &AppSnapshot) -> Option<&str> {
         && matches!(state.self_presence.as_str(), "online" | "idle" | "dnd") && !state.custom_activity_label.trim().is_empty())
         .then_some(state.custom_activity_label.as_str())
 }
+/// A shared voice session is independent of the base presence and of DM
+/// ringing. Reserve only part of the name line, keeping row geometry stable.
+fn friend_voice_badge(
+    ui: &mut egui::Ui, rect: egui::Rect, state: &AppSnapshot, user: &str,
+) -> egui::Rect {
+    if rect.width() < 48. || !state.friends_in_voice.contains(user) { return rect; }
+    let label = rect.width() >= 134.;
+    let badge = rect.with_min_x(rect.right() - if label { 62. } else { 21. });
+    let color = presence_color("online");
+    ui.painter().rect_filled(badge.shrink2(egui::vec2(0., 1.)), 8., color.gamma_multiply(0.18));
+    let center = badge.left_center() + egui::vec2(10.5, 0.);
+    super::icons::paint_call(ui.painter(), egui::Rect::from_center_size(center, Vec2::splat(13.)), color);
+    if label {
+        fitted_text(ui, badge.with_min_x(badge.left() + 21.), "En voz", 12., color);
+    }
+    ui.interact(badge, ui.id().with(("friend-voice", user)), egui::Sense::hover())
+        .on_hover_text("En llamada en un servidor en común");
+    rect.with_max_x(badge.left() - 4.)
+}
 pub(super) fn member_game(state:&AppSnapshot,id:&str,presence:&str,activities:&[PresenceActivity])->String {
     if matches!(presence,"offline"|"invisible") {return String::new();}
     let is_self=state.current_user.as_ref().is_some_and(|user|user.id==id);
@@ -2634,6 +2653,9 @@ impl NotDiscordUi {
                 + if item.has_active_call { 16. } else { 0. };
             let mut top = rect.center().y - text_height / 2.;
             let name_rect = egui::Rect::from_min_size(egui::pos2(left, top), egui::vec2(width, 20.));
+            let name_rect = if item.kind == "dm" {
+                friend_voice_badge(ui, name_rect, state, &item.recipient_id)
+            } else { name_rect };
             self.identity_with_font(ui, name_rect, &item.name, name_font, text_color, item.recipient_server_tag.as_deref());
             theme::highlighted_control_feedback(&response);
             top += 20.;
@@ -3420,6 +3442,9 @@ impl NotDiscordUi {
             egui::vec2(width, 21.),
         );
         let name_color = self.readable_role(member.role_color);
+        let name_rect = if state.view == "friends" {
+            friend_voice_badge(ui, name_rect, state, &member.user.id)
+        } else { name_rect };
         let tag = known.filter(|person| person.server_tag.is_some() || person.server_tag_removed)
             .unwrap_or(&member.user).server_tag.as_deref();
         self.fitted_identity(ui, name_rect, &name, name_size, name_color, tag);
@@ -4249,6 +4274,31 @@ mod shell_tests {
                 }
                 assert_eq!(retries, ["42"], "desktop={desktop} width={width}");
             }
+        }
+    }
+    #[test]
+    fn friend_voice_is_additive_to_dm_and_friends_status_in_both_styles() {
+        for desktop in [false, true] {
+            let (mut app, _) = harness();
+            app.prefs.discord_layout = desktop;
+            let mut s = state();
+            s.friends_in_voice.insert("person".into());
+            s.user_presences.insert("person".into(), notdiscord_core::models::UserPresence {
+                status: "idle".into(), custom_status: "Estado base".into(), ..Default::default()
+            });
+            let dm = NavItem {id:"23".into(), kind:"dm".into(), recipient_id:"person".into(),
+                name:"Persona".into(), presence:"idle".into(), subtitle:"Estado base".into(), ..Default::default()};
+            let ctx = app.ctx.clone();
+            let output = ctx.run(Default::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| app.nav_row(ui, &dm, &s));
+            });
+            assert!(text(&output, "En voz").is_some());
+            assert!(text(&output, "Estado base").is_some());
+            let people = frame(&mut app, &s, Vec::new(), 1., false);
+            assert!(text(&people, "En voz").is_some());
+            s.friends_in_voice.clear();
+            let people = frame(&mut app, &s, Vec::new(), 2., false);
+            assert!(text(&people, "En voz").is_none());
         }
     }
     #[test]

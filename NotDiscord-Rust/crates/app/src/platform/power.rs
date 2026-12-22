@@ -73,7 +73,52 @@ fn next_event(latest:u64,delivered:&mut u64)->Option<PowerEvent> {
     Some(PowerEvent::Resume {episode,source:if latest&3==2 {ResumeSource::Automatic}else{ResumeSource::User}})
 }
 
+// A process handle can be released from a different Tokio worker. Only the
+// system idle timer is affected. Display blanking and locking remain enabled.
+#[cfg(not(test))]
+struct CallRequest(std::os::windows::io::OwnedHandle);
+
+#[cfg(not(test))]
+impl CallRequest {
+    fn acquire() -> Option<Self> {
+        use std::os::windows::io::{FromRawHandle, OwnedHandle};
+        use windows::Win32::System::{
+            Power::{PowerCreateRequest, PowerRequestSystemRequired, PowerSetRequest},
+            Threading::{POWER_REQUEST_CONTEXT_SIMPLE_STRING, REASON_CONTEXT, REASON_CONTEXT_0},
+        };
+        let mut reason: Vec<_> = "NotDiscord tiene una llamada de voz activa.\0".encode_utf16().collect();
+        let context = REASON_CONTEXT {
+            Version: 0,
+            Flags: POWER_REQUEST_CONTEXT_SIMPLE_STRING,
+            Reason: REASON_CONTEXT_0 { SimpleReasonString: windows::core::PWSTR(reason.as_mut_ptr()) },
+        };
+        // PowerCreateRequest copies the reason. Own the handle even if setting
+        // the request fails, and never increment the request count twice.
+        let handle = unsafe { PowerCreateRequest(&context) }.ok()?;
+        let owned = unsafe { OwnedHandle::from_raw_handle(handle.0) };
+        unsafe { PowerSetRequest(handle, PowerRequestSystemRequired) }.ok()?;
+        Some(Self(owned))
+    }
+}
+#[cfg(not(test))]
+impl Drop for CallRequest {
+    fn drop(&mut self) {
+        use std::os::windows::io::AsRawHandle;
+        use windows::Win32::{Foundation::HANDLE, System::Power::{PowerClearRequest, PowerRequestSystemRequired}};
+        // Windows may have cleared it already during an explicit suspend.
+        let _ = unsafe { PowerClearRequest(HANDLE(self.0.as_raw_handle()), PowerRequestSystemRequired) };
+    }
+}
+#[cfg(test)]
+struct CallRequest;
+#[cfg(test)]
+impl CallRequest {
+    fn acquire() -> Option<Self> { Some(Self) }
+}
+
 pub struct PowerMonitor {
+    call_request: Option<CallRequest>,
+    retry_at: Option<std::time::Instant>,
     latest:Arc<AtomicU64>,
     delivered:u64,
     status:Arc<AtomicU8>,
@@ -85,6 +130,7 @@ pub struct PowerMonitor {
 impl PowerMonitor {
     pub fn new()->Self {
         let monitor=Self {latest:Arc::new(AtomicU64::new(0)),delivered:0,
+            call_request:None, retry_at:None,
             status:Arc::new(AtomicU8::new(STARTING)),
             #[cfg(not(test))] stop:None,
             #[cfg(not(test))] worker:None,
@@ -101,6 +147,26 @@ impl PowerMonitor {
         next_event(self.latest.load(Ordering::Acquire),&mut self.delivered)
     }
     pub fn failed(&self)->bool {self.status.load(Ordering::Acquire)==FAILED}
+    /// Returns false only on the first failed acquisition of a continuous call.
+    pub fn set_call_active(&mut self, active: bool) -> bool {
+        self.update_request(active, std::time::Instant::now(), CallRequest::acquire)
+    }
+    fn update_request(&mut self, active: bool, now: std::time::Instant,
+        acquire: impl FnOnce() -> Option<CallRequest>) -> bool {
+        if !active {
+            self.call_request = None;
+            self.retry_at = None;
+        } else if self.call_request.is_none() && self.retry_at.is_none_or(|at| now >= at) {
+            self.call_request = acquire();
+            if self.call_request.is_none() {
+                return self.retry_at.replace(now + std::time::Duration::from_secs(60)).is_some();
+            }
+            self.retry_at = None;
+        }
+        true
+    }
+    #[cfg(test)]
+    pub(crate) fn call_request_active(&self) -> bool { self.call_request.is_some() }
 }
 impl Default for PowerMonitor {fn default()->Self {Self::new()}}
 impl Drop for PowerMonitor {
@@ -205,6 +271,18 @@ mod native {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn idle_request_retries_boundedly_and_is_released_at_hangup() {
+        let mut monitor = PowerMonitor::new();
+        let now = std::time::Instant::now();
+        assert!(!monitor.update_request(true, now, || None));
+        assert!(monitor.update_request(true, now, || panic!("retry loop")));
+        assert!(monitor.update_request(true, now + std::time::Duration::from_secs(61), || Some(CallRequest)));
+        assert!(monitor.update_request(true, now, || panic!("double acquisition")));
+        assert!(monitor.call_request_active());
+        monitor.set_call_active(false);
+        assert!(!monitor.call_request_active());
+    }
     #[test]
     fn only_documented_power_notifications_create_typed_events() {
         assert_eq!(parse(POWER_BROADCAST,SUSPEND),Some(Notification::Suspend));

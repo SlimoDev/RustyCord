@@ -40,6 +40,49 @@ fn member_list_hash(input: &[u8]) -> u32 {
     hash^(hash>>16)
 }
 impl GuildAccess {
+    /// Project only visible voice channel IDs from an already received catalogue.
+    /// Do not carry an unselected guild's member lists or roles into the UI.
+    pub fn visible_voice_channels(
+        guild: &Value, channels: &[Value], members: &[Value], me: &str,
+    ) -> Vec<String> {
+        let id = s(guild, "id");
+        if !crate::parsing::valid_id(&id) || !crate::parsing::valid_id(me)
+            || b(guild, "unavailable") || channels.len() > 2000
+        {
+            return Vec::new();
+        }
+        let owner = s(guild, "owner_id") == me || s(&guild["properties"], "owner_id") == me;
+        let member = members.iter().chain(items(&guild["members"])).take(3000).find(|m| {
+            m["user"]["id"].as_str().or_else(|| m["user_id"].as_str()) == Some(me)
+        });
+        let roles_known = member.is_some_and(|m| m["roles"].as_array().is_some_and(|roles| {
+            roles.len() <= 500 && roles.iter().all(|id| id.as_str().is_some_and(crate::parsing::valid_id))
+        }));
+        let acl = Self::from_values(guild, member.unwrap_or(&Value::Null), me);
+        channels.iter().filter_map(|channel| {
+            let channel_id = channel["id"].as_str()?;
+            if !matches!(channel["type"].as_i64(), Some(2 | 13))
+                || !crate::parsing::valid_id(channel_id)
+                || channel.get("guild_id").is_some_and(|g| g != &id)
+            {
+                return None;
+            }
+            if !owner {
+                let rules = channel["permission_overwrites"].as_array()?;
+                if rules.len() > 1000 || !roles_known && !rules.is_empty()
+                    || rules.iter().any(|rule| {
+                        !matches!(rule["type"].as_i64(), Some(0 | 1))
+                            || !rule["id"].as_str().is_some_and(crate::parsing::valid_id)
+                            || !rule["deny"].as_str().is_some_and(|bits| bits.parse::<u64>().is_ok())
+                    })
+                    || !acl.evaluate(channel, None).can_view
+                {
+                    return None;
+                }
+            }
+            Some(channel_id.to_owned())
+        }).take(256).collect()
+    }
     pub fn has_role(&self, id: &str) -> bool {
         !id.is_empty() && self.role_ids.contains(id)
     }

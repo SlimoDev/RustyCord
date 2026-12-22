@@ -166,6 +166,12 @@ impl Controller {
         }
         let endpoint = pickers::endpoint(&request.mode, &request.query, request.limit)?;
         self.gif_state.cancel_opening(&request.opening);
+        if action.id == "refresh-links" && request.mode == "favorites"
+            && !self.transport_suspended() && self.gif_state.removals.is_empty()
+        {
+            // Keep coalescing active requests and don't invalidate pending changes.
+            self.gif_state.cache.retain(|entry| entry.mode != "favorites");
+        }
         if self.reply_gif_if_available(&request) {
             return Ok(());
         }

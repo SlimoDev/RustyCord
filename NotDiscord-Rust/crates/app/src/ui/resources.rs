@@ -24,6 +24,7 @@ mod webp_animation;
 #[path = "resources/animation_clock.rs"]
 mod animation_clock;
 pub use gif_source::{known_animation, remember_source, remember_variants, resolved_url};
+pub(super) use gif_source::forget_expired_posters;
 #[cfg(test)]
 use gif_source::media_from_html;
 #[path = "resources/deleted_preview.rs"]
@@ -555,9 +556,13 @@ fn download_spool(
     limit: u64,
     cancelled: impl Fn() -> bool,
 ) -> Result<(EncodedSpool, reqwest::header::HeaderMap), String> {
-    let url = gif_source::resolve(url,gif_source::Want::Poster,&cancelled)?;
-    let response = gif_source::follow(&url, &cancelled)?;
+    let source = gif_source::resolve(url,gif_source::Want::Poster,&cancelled)?;
+    let response = gif_source::follow(&source, &cancelled)?;
     if let Some(error) = http_image_error(response.status()) {
+        if !cancelled() && matches!(response.status().as_u16(), 401 | 403 | 404 | 410)
+            && notdiscord_core::parsing::gif_page(url) {
+            gif_source::invalidate(url, &source, &error);
+        }
         return Err(error);
     }
     let length = response.content_length();
@@ -1412,6 +1417,12 @@ impl Pictures {
         self.failed.remove(&key);
         self.failures.retry(key);
         self.custom_animations.retry(url);
+    }
+    pub(super) fn preview_link_expired(&self, url: &str, width: u32) -> bool {
+        self.failed.get(&image_key(url, width)).is_some_and(|(_, error)| {
+            [reqwest::StatusCode::FORBIDDEN, reqwest::StatusCode::NOT_FOUND]
+                .into_iter().any(|status| http_image_error(status).as_ref() == Some(error))
+        })
     }
     pub(super) fn retry_preview(&mut self, url: &str, width: u32) {
         if !self.pending.contains(&image_key(url, width)) {

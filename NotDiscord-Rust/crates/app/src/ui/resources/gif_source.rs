@@ -142,6 +142,9 @@ pub(super) fn invalidate(page: &str, source: &str, error: &str) {
         .lock()
         .unwrap_or_else(|error| error.into_inner());
     if let Some(entry) = entries.get_mut(page) {
+        if entry.preferred.as_deref() == Some(source) {
+            entry.preferred = None;
+        }
         if entry.sources.animation.as_deref() == Some(source) {
             entry.sources.animation = None;
             entry.failed_rendition = Some(source.into());
@@ -150,6 +153,21 @@ pub(super) fn invalidate(page: &str, source: &str, error: &str) {
         if entry.sources.poster.as_deref() == Some(source) {
             entry.sources.poster = None;
         }
+    }
+}
+/// Once the gallery has already tried a CDN URL, a provider page must not
+/// redirect the same preview request back to that cached dead rendition.
+pub(in crate::ui) fn forget_expired_posters(page: &str, stale: &[&str]) {
+    let mut entries = cache().entries.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(entry) = entries.get_mut(page) else { return; };
+    if entry.sources.poster.as_deref().is_some_and(|s| stale.contains(&s)) {
+        entry.sources.poster = None;
+    }
+    if entry.sources.animation.as_deref().is_some_and(|s| stale.contains(&s)) {
+        entry.failed_rendition = entry.sources.animation.take();
+    }
+    if entry.preferred.as_deref().is_some_and(|s| stale.contains(&s)) {
+        entry.preferred = None;
     }
 }
 pub fn resolved_url(value: &str) -> Option<String> {
