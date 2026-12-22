@@ -1,8 +1,10 @@
-# NotDiscord Rust 0.31.0
+# NotDiscord Rust 0.32.0
 
-[Descargar el instalador de NotDiscord 0.31.0 para Windows x64](https://github.com/SlimoDev/RustyCord/releases/download/NotDiscord-v0.31.0/NotDiscord-Setup-0.31.0.exe). También está disponible desde **Buscar actualizaciones**. El [acta de publicación](evidence/publication-0.31.0.json) identifica el commit compilado, el SHA-256 de la descarga y las comprobaciones realizadas.
+[Descargar el instalador de NotDiscord 0.32.0 para Windows x64](https://github.com/SlimoDev/RustyCord/releases/download/NotDiscord-v0.32.0/NotDiscord-Setup-0.32.0.exe). También está disponible desde **Buscar actualizaciones**. El [acta de publicación](evidence/publication-0.32.0.json) identifica el commit compilado, el SHA-256 de la descarga y las comprobaciones realizadas.
 
 Versión principal para Windows en Rust, rama `NotDiscord`. NotDiscord+ conserva su versión anterior en `codex/notdiscord-plus`; esta entrega no actualiza su rama ni su paquete.
+
+0.32.0 muestra **En voz** junto al estado de tus amigos cuando están en un canal visible de un servidor en común. El selector de GIF intenta recuperar miniaturas y animaciones con enlaces alternativos del mismo GIF. En Recientes puedes usar **Actualizar enlaces**. Durante una llamada, NotDiscord pide a Windows que evite el reposo automático por inactividad y permite el bloqueo de pantalla. Si el equipo entra en suspensión, intenta recuperar la llamada al despertar.
 
 0.31.0 vuelve a ofrecer **Mostrar** cuando otra persona deja de compartir pantalla y vuelve a hacerlo. Puedes leer y enviar mensajes mientras se recupera el visor si el chat sigue conectado. Si se pierde la conexión del chat, **Reintentar conexión** se habilita al finalizar la espera sin depender del cierre del visor. Si abres el servidor de la llamada, se muestra su chat por defecto. Si eliges otro canal, se recuerda durante esa llamada. Pulsa **Volver** en el panel inferior para volver a su chat.
 
