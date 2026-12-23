@@ -1,10 +1,12 @@
 # Versiones e instalación de NotDiscord
 
-El actualizador ofrece [NotDiscord 0.32.0 para Windows x64](https://github.com/SlimoDev/RustyCord/releases/tag/NotDiscord-v0.32.0). El [acta de publicación](../evidence/publication-0.32.0.json) registra el tamaño y el SHA-256 verificados antes de anunciar el instalador.
+El actualizador ofrece [NotDiscord 0.33.0 para Windows x64](https://github.com/SlimoDev/RustyCord/releases/tag/NotDiscord-v0.33.0). El [acta de publicación](../evidence/publication-0.33.0.json) registra el tamaño y el SHA-256 verificados antes de anunciar el instalador.
 
 Esta entrega actualiza sólo **NotDiscord estándar**. NotDiscord+ conserva su rama,
 ejecutable y accesos directos anteriores; todavía no participa en el actualizador
 ni en la configuración y exclusión bidireccionales nuevas.
+
+0.33.0 añade **Ajustes → Perfiles** en ambos estilos. También puedes entrar desde **Ver mi perfil → Editar perfil**. Previsualiza el nombre visible, los pronombres, el avatar, el banner y su color. Recorta imágenes estáticas PNG, JPEG o WebP. La subida de un banner requiere Nitro. El estado y la biografía se pueden guardar por separado. Para cambiar el nombre de usuario único, abre Discord desde el editor y confirma el cambio allí.
 
 0.32.0 muestra **En voz** junto al estado de tus amigos cuando están en un canal visible de un servidor en común. El selector de GIF intenta recuperar miniaturas y animaciones con enlaces alternativos del mismo GIF. En Recientes puedes usar **Actualizar enlaces**. Durante una llamada, NotDiscord pide a Windows que evite el reposo automático por inactividad y permite el bloqueo de pantalla. Si el equipo entra en suspensión, intenta recuperar la llamada al despertar.
 
