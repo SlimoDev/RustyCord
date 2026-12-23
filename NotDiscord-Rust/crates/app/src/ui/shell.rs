@@ -3997,7 +3997,11 @@ impl NotDiscordUi {
                     ui, rect, name, 27., self.theme.ink,
                     if webhook { None } else { person.server_tag.as_deref() },
                 );
-                ui.label(RichText::new(format!("@{}", person.username)).color(self.theme.muted));
+                let handle = match details.filter(|d| d.user.id == person.id && !webhook && !d.pronouns.is_empty()) {
+                    Some(d) => format!("@{}  ·  {}", person.username, d.pronouns),
+                    None => format!("@{}", person.username),
+                };
+                ui.label(RichText::new(handle).color(self.theme.muted));
                 if webhook || person.is_bot {
                     ui.label(RichText::new(if webhook { "WEBHOOK" } else { "BOT / APLICACIÓN" }).small().strong().color(self.theme.accent));
                 }

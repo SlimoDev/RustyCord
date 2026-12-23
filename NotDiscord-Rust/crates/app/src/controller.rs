@@ -706,9 +706,15 @@ impl Controller {
         if matches!(action.kind.as_str(), "voice" | "join-call" | "call-dm" | "call-dm-video" | "video-call") {
             self.report_voice_error(&error);
         }
-        if matches!(action.kind.as_str(), "profile-editor-load" | "save-profile-bio" | "custom-status") {
+        if matches!(action.kind.as_str(), "profile-editor-load" | "save-profile-bio" | "custom-status" | "save-profile-field") {
+            let kind = match action.kind.as_str() {
+                "profile-editor-load" => "load",
+                "save-profile-bio" => "bio",
+                "custom-status" => "status",
+                _ => "field",
+            };
             self.data(if action.kind=="profile-editor-load" {"profile-editor-loaded"} else {"profile-edit-result"},
-                json!({"owner":self.me(),"token":action.id,"kind":if action.kind=="profile-editor-load" {"load"} else if action.kind=="save-profile-bio" {"bio"} else {"status"},"error":error}));
+                json!({"owner":self.me(),"token":action.id,"kind":kind,"error":error}));
         }
         if action.kind == "send-prepared" {
             self.send_rejected(action,&error);
@@ -2587,6 +2593,7 @@ fn is_network_mutation(kind: &str) -> bool {
             | "status"
             | "custom-status"
             | "save-profile-bio"
+            | "save-profile-field"
             | "custom-activity"
             | "activity-toggle"
             | "create-invite"

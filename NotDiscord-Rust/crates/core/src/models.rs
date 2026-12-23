@@ -272,6 +272,8 @@ pub struct ProfileDetails {
     pub created_at: Option<Timestamp>,
     pub friends_since: Option<Timestamp>,
     pub bio: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub pronouns: String,
     pub presence: String,
     pub custom_status: String,
     pub custom_status_emoji: Option<StatusEmoji>,

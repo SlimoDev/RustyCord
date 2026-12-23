@@ -174,6 +174,7 @@ pub(super) fn deferred_while_offline(kind: &str) -> bool {
         | "forward" | "forward-message" | "forward-many" | "add-friend" | "accept-friend"
         | "remove-friend" | "open-dm" | "add-group" | "group-add" | "mark-read" | "close-dm"
         | "mute-channel" | "mute-dm" | "custom-status" | "save-profile-bio" | "create-invite"
+        | "save-profile-field" | "profile-editor-load"
         | "member-moderation" | "remove-group-member" | "older" | "present"
         | "jump-message" | "pins" | "search" | "forward-channels" | "dm-sidebar-profile"
         | "group-members" | "members-more")

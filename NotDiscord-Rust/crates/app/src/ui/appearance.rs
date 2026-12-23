@@ -3,6 +3,22 @@ use super::*;
 mod display;
 mod slider;
 
+// Keep existing section IDs stable for the download-limit shortcut and the
+// performance sampler. Profiles is never opened by a stale or unknown ID.
+const PROFILE_PAGE: usize = 5;
+const SETTINGS_PAGES: [(usize, &str); 6] = [
+    (0, "Interfaz"),
+    (PROFILE_PAGE, "Perfiles"),
+    (1, "Colores"),
+    (2, "Multimedia"),
+    (3, "Actividad"),
+    (performance::PAGE, "Rendimiento"),
+];
+
+fn settings_section_id() -> egui::Id {
+    egui::Id::new("appearance-section")
+}
+
 fn settings_layer() -> egui::LayerId {
     egui::LayerId::new(egui::Order::Foreground, egui::Id::new("settings-dialog"))
 }
@@ -112,6 +128,9 @@ impl NotDiscordUi {
 
     pub(super) fn clear_appearance_preview(ctx: &egui::Context) {
         ctx.data_mut(|data| {
+            if data.get_temp::<usize>(settings_section_id()) == Some(PROFILE_PAGE) {
+                data.remove::<usize>(settings_section_id());
+            }
             data.remove::<f32>(settings_opening_zoom_id());
             data.remove::<Palette>(settings_palette_id());
             slider::Setting::clear(data);
@@ -220,6 +239,17 @@ impl NotDiscordUi {
         }
         false
     }
+    pub(super) fn open_profile_settings(&mut self) {
+        if self.settings_backup.is_none() {
+            self.settings_backup = Some(self.prefs.clone());
+        }
+        self.ctx.data_mut(|data| {
+            data.remove::<bool>(egui::Id::new("settings-focus-image-limit"));
+            data.insert_temp(settings_section_id(), PROFILE_PAGE);
+        });
+        self.dialog = Some(Dialog::Settings);
+    }
+
     pub(super) fn draw_appearance_settings(
         &mut self,
         ctx: &egui::Context,
@@ -257,19 +287,22 @@ impl NotDiscordUi {
             .default_pos(bounds.center() - (initial + egui::vec2(32., 80.)) * 0.5)
             .constrain_to(bounds.shrink(8.)).resizable(true).collapsible(false)
             .show(ctx, |ui| {
-                let pages = ["Interfaz", "Colores", "Multimedia", "Actividad", "Rendimiento"];
-                let section_id = egui::Id::new("appearance-section");
+                let section_id = settings_section_id();
                 let mut page = ctx.data(|d| {
                     if d.get_temp::<bool>(egui::Id::new("settings-focus-image-limit")).unwrap_or(false) {
                         2
                     } else {
-                        d.get_temp::<usize>(section_id).unwrap_or(0).min(pages.len()-1)
+                        d.get_temp::<usize>(section_id)
+                            .filter(|id| SETTINGS_PAGES.iter().any(|(page, _)| id == page)).unwrap_or(0)
                     }
                 });
-                let sidebar = self.prefs.discord_layout && ui.available_width() >= 630. && ui.available_height() >= 340.;
+                let sidebar = self.prefs.discord_layout && ui.available_width() >= 630. && ui.available_height() >= 412.;
                 if !sidebar { ui.horizontal_wrapped(|ui| {
-                    for (i, title) in pages.into_iter().enumerate() {
-                        if theme::tab(ui, &self.theme, title, page == i).clicked() { page = i; }
+                    for (i, title) in SETTINGS_PAGES {
+                        let response = theme::tab(ui, &self.theme, title, page == i);
+                        #[cfg(test)]
+                        if i == PROFILE_PAGE { ctx.data_mut(|d| d.insert_temp(egui::Id::new("settings-profiles-tab"), response.rect)); }
+                        if response.clicked() { page = i; }
                     }
                     self.draw_voice_settings_shortcut(ui);
                 }); }
@@ -282,8 +315,10 @@ impl NotDiscordUi {
                             ui.set_min_height((area_height - 20.).max(0.));
                             ui.label(theme::author_text("APLICACIÓN", 12.).color(self.theme.muted));
                             ui.add_space(8.);
-                            for (i, name) in pages.into_iter().enumerate() {
+                            for (i, name) in SETTINGS_PAGES {
                                 let (rect, response) = ui.allocate_exact_size(egui::vec2(138., 34.), egui::Sense::click());
+                                #[cfg(test)]
+                                if i == PROFILE_PAGE { ctx.data_mut(|d| d.insert_temp(egui::Id::new("settings-profiles-tab"), rect)); }
                                 response.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, true, page == i, name));
                                 if response.clicked() { page = i; }
                                 if page == i || response.hovered() || response.has_focus() {
@@ -301,7 +336,7 @@ impl NotDiscordUi {
                 ui.set_width(ui.available_width());
                 ctx.data_mut(|d| d.insert_temp(section_id, page));
                 ui.add_space(8.);
-                let footer = if ui.available_width() < 380. { 104. } else { 60. };
+                let footer = if page != PROFILE_PAGE && ui.available_width() < 380. { 104. } else { 60. };
                 // Account for wrapped tabs and the window title in the same logical
                 // coordinate space as the opening zoom.
                 let body_height = (area_height + 60. - footer).clamp(36., if sidebar { 540. } else { 516. });
@@ -370,6 +405,7 @@ impl NotDiscordUi {
                         }
                         ui.separator();
                     }
+                    PROFILE_PAGE => self.profile_settings(ui, state),
                     performance::PAGE => self.draw_performance(ui),
                     _ => {
                         theme::toggle_row(ui,&self.theme,"Notificaciones de Windows",
@@ -390,6 +426,17 @@ impl NotDiscordUi {
                 });
                 });
                 ui.separator();
+                // Discord edits have their own confirmation. The local settings
+                // transaction remains untouched when navigating back and forth.
+                if page == PROFILE_PAGE {
+                    let back = ui.button("Volver a Interfaz");
+                    #[cfg(test)]
+                    ctx.data_mut(|d| d.insert_temp(egui::Id::new("settings-profiles-back"), back.rect));
+                    if back.clicked() {
+                        ctx.data_mut(|d| d.insert_temp(section_id, 0usize));
+                    }
+                    return;
+                }
                 ui.horizontal_wrapped(|ui| {
                     let reset = ui.button("Restablecer");
                     if reset.clicked() {
@@ -582,6 +629,56 @@ mod tests {
 
     fn settings_to_global(ctx: &egui::Context) -> egui::emath::TSTransform {
         ctx.layer_transform_to_global(settings_layer()).unwrap_or_default()
+    }
+
+    #[test]
+    fn profiles_tab_needs_a_click_and_preserves_interface_drafts_in_both_layouts() {
+        for desktop in [false, true] {
+            for (width, height, zoom) in [(1280., 800., 1.), (760., 650., 4.)] {
+                let (mut app, _, mut commands) = super::super::tests::harness();
+                let ctx = app.ctx.clone();
+                let mut state = super::super::tests::signed_in("100");
+                state.connection_phase = ConnectionPhase::Synchronized;
+                app.state = state.clone();
+                app.prefs.discord_layout = desktop;
+                app.prefs.zoom = zoom;
+                app.theme = Theme::from_preferences(&app.prefs);
+                app.theme.apply(&ctx, &app.prefs);
+                app.settings_backup = Some(app.prefs.clone());
+                let edited = !app.prefs.reduce_motion;
+                app.prefs.reduce_motion = edited;
+                app.dialog = Some(Dialog::Settings);
+                let bounds = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, height) / zoom);
+                let frame = |app: &mut NotDiscordUi, events| {
+                    let _ = ctx.run(egui::RawInput { screen_rect: Some(bounds), events, ..Default::default() }, |ctx| {
+                        app.draw_modal_barrier(ctx);
+                        app.draw_dialog(ctx, &state);
+                    });
+                };
+                let click = |app: &mut NotDiscordUi, key: &str| {
+                    let rect = ctx.data(|data| data.get_temp::<egui::Rect>(egui::Id::new(key))).unwrap();
+                    let target = settings_to_global(&ctx) * rect;
+                    assert!(bounds.expand(1.).contains_rect(target), "{key} clipped at zoom {zoom}: {target:?}");
+                    let pos = target.center();
+                    frame(app, vec![egui::Event::PointerMoved(pos)]);
+                    for pressed in [true, false] { frame(app, vec![pointer_button(pos, pressed)]); }
+                    for _ in 0..4 { frame(app, vec![]); }
+                };
+                for _ in 0..6 { frame(&mut app, vec![]); }
+                assert!(app.profile_editor.is_none());
+                click(&mut app, "settings-profiles-tab");
+                assert_eq!(ctx.data(|d| d.get_temp::<usize>(settings_section_id())), Some(PROFILE_PAGE));
+                click(&mut app, "settings-profiles-back");
+                assert_eq!(ctx.data(|d| d.get_temp::<usize>(settings_section_id())), Some(0));
+                assert_eq!(app.prefs.reduce_motion, edited);
+                assert_eq!(app.settings_backup.as_ref().unwrap().reduce_motion, !edited);
+                assert!(!std::iter::from_fn(|| commands.try_recv().ok()).any(|a| a.kind == "ui-settings" || a.kind.starts_with("save-")));
+                app.open_profile_settings();
+                assert_eq!(ctx.data(|d| d.get_temp::<usize>(settings_section_id())), Some(PROFILE_PAGE));
+                NotDiscordUi::clear_appearance_preview(&ctx);
+                assert_ne!(ctx.data(|d| d.get_temp::<usize>(settings_section_id())), Some(PROFILE_PAGE));
+            }
+        }
     }
 
     include!("appearance/slider_tests.rs");

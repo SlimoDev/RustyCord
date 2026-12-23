@@ -508,6 +508,9 @@ pub fn profile_details(
         else if p.user.name.is_empty() {p.user.name="Usuario".into();}
     }
     update_profile_banner(value, &mut p);
+    if let Some(pronouns) = value["user_profile"].get("pronouns") {
+        p.pronouns = limited(pronouns.as_str().unwrap_or(""), 40);
+    }
     p.created_at = account_created_at(&p.user.id);
     if let Some(bio)=value["user_profile"].get("bio").or_else(||value["user"].get("bio"))
         .or_else(||p.user.is_bot.then(||value["application"].get("description")).flatten()) {
@@ -1903,6 +1906,11 @@ mod tests {
             bio:"Known bio".into(),mutual_guilds_available:true,mutual_guilds:vec![NavItem{id:"500".into(),name:"Known guild".into(),..Default::default()}],..Default::default()};
         let partial=profile_details(&json!({"user":{"id":"200"}}),&fallback,&[],&[]);
         assert_eq!(partial.user,fallback.user);assert_eq!(partial.bio,"Known bio");assert_eq!(partial.mutual_guilds,fallback.mutual_guilds);
+        let named=profile_details(&json!({"user":{"id":"200"},"user_profile":{"pronouns":"ella"}}),&fallback,&[],&[]);
+        assert_eq!(named.pronouns, "ella");
+        let wrong=profile_details(&json!({"user":{"id":"999"},"user_profile":{"pronouns":null}}),&named,&[],&[]);
+        assert_eq!(wrong.pronouns, "ella");
+        assert!(profile_details(&json!({"user":{"id":"200"},"user_profile":{"pronouns":""}}),&named,&[],&[]).pronouns.is_empty());
         let described=profile_details(&json!({"user":{"id":"200"},"application":{"description":"Description supplied with this profile"}}),&fallback,&[],&[]);
         assert_eq!(described.bio,"Description supplied with this profile");
         let changed=profile_details(&json!({"user":{"id":"200","global_name":null,"username":"renamed","bot":true,"avatar":null},"user_profile":{"bio":""},"mutual_guilds":null}),&fallback,&[],&[]);

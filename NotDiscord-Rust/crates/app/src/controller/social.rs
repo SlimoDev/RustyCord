@@ -168,7 +168,9 @@ impl Controller {
         Ok(true)
     }
     pub(super) async fn social_action(&mut self, mut action: UiAction) -> Result<bool, String> {
-        if self.profile_editor_action(action.clone())? {return Ok(true);}
+        if matches!(action.kind.as_str(), "profile-editor-load" | "save-profile-bio" | "custom-status" | "save-profile-field") {
+            return self.profile_editor_action(action);
+        }
         // Reviewing/joining an invite is delegated to Discord's website. These
         // local actions must also work while authenticated network work is paused.
         if matches!(action.kind.as_str(), "invite-preview" | "invite-accept") {
